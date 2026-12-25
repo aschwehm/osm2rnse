@@ -1,4 +1,7 @@
-# Upstream PR Draft for `jroark/rnse`: Q2 8-bpp Fill Stride, `0xAA` Alpha-Map Copy, and `alpha_target` Scoping
+# Upstream PR Notes for `jroark/rnse`: Q2 8-bpp Fill Stride, `0xAA` Alpha-Map Copy, and `alpha_target` Scoping
+
+> **Status: Resolved upstream in [`jroark/rnse` PR #34](https://github.com/jroark/rnse/pull/34) (`9de417c` / `b80d6fd`).**
+> All three Q2 rendering fixes below were independently merged into `jroark/rnse` `main`. Users cloning current `jroark/rnse` do not need to apply `scripts/rnse_q2_fixes.patch`; it is kept here only for reproducing runs against older checkouts.
 
 - **Target Repository:** `jroark/rnse`
 - **Patch File:** [`scripts/rnse_q2_fixes.patch`](../scripts/rnse_q2_fixes.patch) (clean `git diff` against `vendor/rnse`)

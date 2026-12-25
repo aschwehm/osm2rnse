@@ -40,8 +40,8 @@ You need to supply the firmware yourself.
 
 ## Upstream emulator patches
 
-Rendering fixes found along the way (Q2 graphics engine):
+Rendering fixes found along the way (Q2 graphics engine — now merged upstream in [`jroark/rnse` PR #34](https://github.com/jroark/rnse/pull/34); the patch is only needed for older checkouts):
 
 - [scripts/rnse_q2_fixes.patch](../scripts/rnse_q2_fixes.patch): the patch itself
-- [RNSE_Q2_PATCH.md](RNSE_Q2_PATCH.md): why each change is needed
-- [UPSTREAM_RNSE_PR.md](UPSTREAM_RNSE_PR.md): upstream pull request draft
+- [RNSE_Q2_PATCH.md](RNSE_Q2_PATCH.md): why each change was needed
+- [UPSTREAM_RNSE_PR.md](UPSTREAM_RNSE_PR.md): upstream status and verification notes
