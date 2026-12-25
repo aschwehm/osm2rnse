@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "osm2rnse"
+version = "0.0.1a3"
+description = "Build KIWI (JIS D 0810) navigation discs for the Audi RNS-E 193 from OpenStreetMap data"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_LICENSES.md"]
+keywords = ["openstreetmap", "kiwi", "jis-d-0810", "navigation", "rns-e"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Programming Language :: Python :: 3",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
+]
+requires-python = ">=3.11"
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/aschwehm/osm2rnse"
+Repository = "https://github.com/aschwehm/osm2rnse"
+Issues = "https://github.com/aschwehm/osm2rnse/issues"
+
+[project.scripts]
+osm2rnse = "osm2rnse.cli:main"
+osm2rnse-gui = "osm2rnse.gui:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+osm2rnse = ["assets/fonts/*.woff2"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

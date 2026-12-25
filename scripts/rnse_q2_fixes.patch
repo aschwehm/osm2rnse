@@ -1,0 +1,125 @@
+diff --git a/src/dev/q2.rs b/src/dev/q2.rs
+index 718e05b..d71e9ed 100644
+--- a/src/dev/q2.rs
++++ b/src/dev/q2.rs
+@@ -141,6 +141,8 @@ pub struct Q2 {
+     pub trace: bool,
+     /// The work buffer: one entry per pixel, `WORK` pixels each way.
+     work: Vec<bool>,
++    /// Target surface in force when 0xab was given.
++    alpha_target: u32,
+     /// Alpha surface (address, width) named by command 0xab.  It stays
+     /// in force across lists: the firmware sometimes sends the 0xab
+     /// commands of several pieces of text in one list and their blends
+@@ -150,7 +152,7 @@ pub struct Q2 {
+ 
+ impl Default for Q2 {
+     fn default() -> Q2 {
+-        Q2 { regs: [0; 0x40], pending: false, lists: 0, unknown: BTreeMap::new(), trace: false, work: Vec::new(), alpha: None }
++        Q2 { regs: [0; 0x40], pending: false, lists: 0, unknown: BTreeMap::new(), trace: false, work: Vec::new(), alpha: None, alpha_target: 0 }
+     }
+ }
+ 
+@@ -266,10 +268,11 @@ impl Q2 {
+         self.regs[off >> 2]
+     }
+ 
+-    /// Bytes per pixel of the surfaces: the firmware sets RCLR to zero
+-    /// for its 8-bit surfaces and to 0x0036_0000 for the 16-bit ones.
++    /// Bytes per pixel of the surfaces: the firmware sets RCLR high word
++    /// (bits 31:16) to zero for its 8-bit alpha surfaces (e.g. 0 or 1)
++    /// and non-zero (e.g. 0x0036_0000) for the 16-bit ones.
+     fn pixel_size(&self) -> u32 {
+-        if self.reg(RCLR) == 0 { 1 } else { 2 }
++        if self.reg(RCLR) >> 16 == 0 { 1 } else { 2 }
+     }
+ 
+     /// Interrupt request line.
+@@ -326,6 +329,8 @@ impl Q2 {
+         let mut pc = self.reg(DLSAR);
+         let mut status = SR_TRAP;
+         let mut alpha = self.alpha;
++        // The alpha surface belongs to the target it was named for.
++        let mut alpha_target = self.alpha_target;
+         for _ in 0..MAX_WORDS {
+             let op = mem.r32(pc);
+             let arg = |i: u32| mem.r32(pc + 4 * i);
+@@ -546,7 +551,7 @@ impl Q2 {
+                                     if cover == 0 {
+                                         continue;
+                                     }
+-                                    let total = match alpha {
++                                    let total = match alpha.filter(|_| alpha_target == self.reg(RSAR)) {
+                                         Some((surface, stride)) => (mem.pixel(surface, ty * stride + tx, 1) as u32).max(cover),
+                                         None => 255,
+                                     };
+@@ -643,10 +648,51 @@ impl Q2 {
+                         }
+                     }
+                     alpha = Some((surface, stride));
++                    alpha_target = self.reg(RSAR);
+                     pc += 28;
+                 }
+-                // Ends what 0xab began (same rectangle).
++                // Ends what 0xab began (same rectangle) and copies blended by the source's alpha map.
+                 0xaa => {
++                    // Copy blended by the source's alpha map: point of the map, point of the source, size, target.
++                    let (ax, ay) = xy(arg(1));
++                    let (sx, sy) = xy(arg(2));
++                    let (w, h) = (arg(3) as i32 + 1, arg(4) as i32 + 1);
++                    let (ox, oy) = xy(self.reg(LCOR));
++                    let (dx, dy) = xy(arg(5));
++                    let (dx, dy) = (dx + ox, dy + oy);
++                    let (x0, y0, x1, y1) = self.clip(op);
++                    let (dst, dstride) = (self.reg(RSAR), self.reg(DSTRR) as i32);
++                    let (src, sstride) = (self.reg(SSAR), self.reg(SSTRR) as i32);
++                    let (map, mstride) = (self.reg(SASAR), self.reg(SASTRR) as i32);
++                    if self.trace {
++                        eprintln!("[q2] aa alpha copy {}x{} at {},{} mode {:06x} from {:08x}/{} map {:08x}/{} to {:08x}/{} RCLR {:08x}", w, h, dx, dy, op & 0xff_ffff, src, sstride, map, mstride, dst, dstride, self.reg(RCLR));
++                    }
++                    if self.pixel_size() == 2 {
++                        for y in 0..h.min(4096) {
++                            for x in 0..w.min(4096) {
++                                let (tx, ty) = (dx + x, dy + y);
++                                if tx < x0 || tx > x1 || ty < y0 || ty > y1 {
++                                    continue;
++                                }
++                                let cover = mem.pixel(map, (ay + y) * mstride + ax + x, 1) as u32;
++                                if cover == 0 {
++                                    continue;
++                                }
++                                let p = mem.pixel(src, (sy + y) * sstride + sx + x, 2) as u32;
++                                let total = match alpha.filter(|_| alpha_target == self.reg(RSAR)) {
++                                    Some((surface, stride)) => (mem.pixel(surface, ty * stride + tx, 1) as u32).max(cover),
++                                    None => 255,
++                                };
++                                let keep = total - cover;
++                                let old = mem.pixel(dst, ty * dstride + tx, 2) as u32;
++                                let mixed = (0..3).fold(0, |v, i| {
++                                    let shift = 5 * i;
++                                    v | (((p >> shift & 31) * cover + (old >> shift & 31) * keep + total / 2) / total) << shift
++                                });
++                                mem.set_pixel(dst, ty * dstride + tx, 2, mixed as u16);
++                            }
++                        }
++                    }
+                     alpha = None;
+                     pc += 24;
+                 }
+@@ -687,7 +733,7 @@ impl Q2 {
+                             // Where the surface has alpha values, 0xab has
+                             // already laid this coverage over them: what
+                             // was there before counts by the rest.
+-                            let total = match alpha {
++                            let total = match alpha.filter(|_| alpha_target == self.reg(RSAR)) {
+                                 Some((surface, stride)) => (mem.pixel(surface, ty * stride + tx, 1) as u32).max(cover),
+                                 None => 255,
+                             };
+@@ -719,6 +765,7 @@ impl Q2 {
+             }
+         }
+         self.alpha = alpha;
++        self.alpha_target = alpha_target;
+         self.regs[SR >> 2] |= status;
+     }
+ 

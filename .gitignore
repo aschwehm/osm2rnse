@@ -1,0 +1,50 @@
+# Large binaries, vendor clones, proprietary firmware, map images & build outputs
+# NEVER commit firmware dumps, DVD/ISO images, KIWI binaries or OSM extracts to GitLab!
+vendor/
+fixtures/
+out/
+.venv/
+target/
+
+*.iso
+*.ISO
+*.bin
+*.BIN
+*.kwi
+*.KWI
+*.pbf
+*.PBF
+*.img
+*.IMG
+*.raw
+*.dump
+
+# Python / Rust / C++ build artifacts
+__pycache__/
+*.py[cod]
+*.so
+*.o
+*.a
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+
+# Impeccable temporary mocks, build measurements & review screenshots
+
+# Editor / OS
+.DS_Store
+*.swp
+*~
+
+# Packaging, logs, archives and proprietary disc content
+*.egg-info/
+*.whl
+*.spec
+*.log
+*.zip
+*.gpkg
+*.CMP
+*.cmp
+*.IDX
+*.idx

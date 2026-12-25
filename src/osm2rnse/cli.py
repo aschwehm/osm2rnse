@@ -1,0 +1,207 @@
+"""CLI entry point for osm2rnse."""
+
+from __future__ import annotations
+
+import argparse
+import tempfile
+import time
+from pathlib import Path
+
+from osm2rnse.countries import COUNTRIES
+from osm2rnse.iso_builder import build_iso, compress_disc_files
+from osm2rnse.kiwi_geo import tile_dataset
+from osm2rnse.kiwi_writer import build_kiwi_disc_files
+from osm2rnse.osm_reader import BBox, read_osm
+from osm2rnse.sd_builder import build_sd_image
+
+
+def parse_bbox(raw: str) -> BBox:
+    parts = [p.strip() for p in raw.split(",")]
+    if len(parts) != 4:
+        raise argparse.ArgumentTypeError("Expected --bbox min_lon,min_lat,max_lon,max_lat")
+    min_lon, min_lat, max_lon, max_lat = (float(x) for x in parts)
+    if min_lon >= max_lon or min_lat >= max_lat:
+        raise argparse.ArgumentTypeError("Invalid --bbox: min must be < max")
+    return (min_lon, min_lat, max_lon, max_lat)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="osm2rnse",
+        description="Compile OpenStreetMap (.osm.pbf or .gpkg) into an Audi RNS-E 193 KIWI DVD-ISO.",
+    )
+    parser.add_argument("input", type=Path, help="Input .osm.pbf or .gpkg file")
+    parser.add_argument("-o", "--output", type=Path, required=True, help="Output .iso or .img path")
+    parser.add_argument(
+        "--format",
+        choices=("auto", "iso", "sd"),
+        default="auto",
+        help="Output container format: iso, sd (MBR + FAT16 + 0x96), or auto from extension (default: auto)",
+    )
+    parser.add_argument(
+        "--sd-image",
+        type=Path,
+        default=None,
+        help="Optional additional SD card .img path (MBR + FAT16 + 0x96) when -o writes an .iso",
+    )
+    parser.add_argument(
+        "--sd-fat-mb",
+        type=int,
+        default=16,
+        help="FAT16 Partition 1 size in MiB for SD card images (16..2000, default: 16)",
+    )
+    parser.add_argument(
+        "--bbox",
+        type=parse_bbox,
+        default=None,
+        help="Optional WGS84 bounding box: min_lon,min_lat,max_lon,max_lat",
+    )
+    parser.add_argument("--title", default="OSM2RNSE", help="KIWI disc title (default: OSM2RNSE)")
+    parser.add_argument(
+        "--country",
+        choices=("auto", *COUNTRIES),
+        default="auto",
+        help="Country of the whole map, or auto to tell every place's country from its position (default: auto)",
+    )
+    parser.add_argument(
+        "--no-routing",
+        action="store_true",
+        help="Build map-only disc without REGION.KWI / INDEXDAT.KWI / IDX/ZONESEL.IDX routing data",
+    )
+    parser.add_argument(
+        "--no-pois",
+        action="store_true",
+        help="Disable VERPARA.KWI road shields and POI search indices (ARGSR/ARSSR/POIDT)",
+    )
+    parser.add_argument(
+        "--compress",
+        action="store_true",
+        help="Enable 05.CMP EXPBPE block compression for ALLDATA.KWI, REGION.KWI, INDEXDAT.KWI, and IDX/*.IDX",
+    )
+    parser.add_argument(
+        "--iso-backend",
+        choices=("auto", "xorriso", "pure"),
+        default="auto",
+        help="ISO-9660 writer backend: auto (xorriso if available, else pure Python), xorriso, or pure (default: auto)",
+    )
+    parser.add_argument("--keep-dir", type=Path, default=None, help="Optional directory to keep staging files")
+    args = parser.parse_args(argv)
+
+    t0 = time.perf_counter()
+    dataset = read_osm(args.input, bbox=args.bbox)
+    t1 = time.perf_counter()
+    print(
+        f"[1/4] Read {args.input.name} in {t1 - t0:.2f}s: "
+        f"roads={len(dataset.roads)}, bg_lines={len(dataset.bg_lines)}, "
+        f"polygons={len(dataset.polygons)}, places={len(dataset.places)}, pois={len(dataset.pois)}"
+    )
+
+    routing = not args.no_routing
+    pois = not args.no_pois
+    tiled = tile_dataset(dataset, split_junctions=routing)
+    t2 = time.perf_counter()
+    lvl_summary = ", ".join(f"L{lvl}={len(pmap)}" for lvl, pmap in sorted(tiled.items()))
+    print(f"[2/4] Tiled parcels in {t2 - t1:.2f}s: {lvl_summary}")
+
+    alldata, extra_files, stats = build_kiwi_disc_files(
+        tiled,
+        title=args.title,
+        bbox=dataset.bbox,
+        routing=routing,
+        country=args.country,
+        dataset=dataset if routing else None,
+        pois=pois,
+    )
+    t3 = time.perf_counter()
+    reg_info = ""
+    if stats.region_stats is not None:
+        rs = stats.region_stats
+        reg_info = (
+            f", routing={rs.num_regions} region(s), "
+            f"nodes={rs.total_nodes} (boundary={rs.total_boundary_nodes}), "
+            f"links={rs.total_links}, REGION.KWI={rs.region_bytes:,} B"
+        )
+    if stats.address_stats is not None:
+        ads = stats.address_stats
+        reg_info += f", search=cities:{ads.cities}/streets:{ads.streets}"
+    if stats.poi_stats is not None:
+        ps = stats.poi_stats
+        reg_info += f", pois={ps.pois}/{ps.meshes} meshes"
+    print(
+        f"[3/4] Built KIWI binaries in {t3 - t2:.2f}s: "
+        f"ALLDATA.KWI={stats.alldata_bytes:,} B across {stats.total_parcels} parcels "
+        f"(max={stats.max_parcel_bytes:,} B, trimmed={stats.trimmed_parcels}{reg_info})"
+    )
+
+    if args.compress:
+        tc0 = time.perf_counter()
+        alldata, extra_files, cstats = compress_disc_files(alldata, extra_files or None)
+        tc1 = time.perf_counter()
+        idx_before = sum(s.before_bytes for s in cstats.files if s.name.upper().startswith("IDX/"))
+        idx_after = sum(s.after_bytes for s in cstats.files if s.name.upper().startswith("IDX/"))
+        parts = []
+        for s in cstats.files:
+            if not s.name.upper().startswith("IDX/"):
+                pct = (100.0 * s.after_bytes / s.before_bytes) if s.before_bytes else 100.0
+                parts.append(f"{s.name}: {s.before_bytes:,}->{s.after_bytes:,} B ({pct:.1f}%)")
+        if idx_before:
+            idx_pct = 100.0 * idx_after / idx_before
+            parts.append(f"IDX/*.IDX: {idx_before:,}->{idx_after:,} B ({idx_pct:.1f}%)")
+        total_pct = 100.0 * cstats.ratio
+        print(
+            f"[3b] Compressed 05.CMP EXPBPE in {tc1 - tc0:.2f}s: "
+            f"{'; '.join(parts)}; 05.CMP={cstats.cmp_table_bytes:,} B; "
+            f"total={cstats.total_before_bytes:,}->{cstats.total_after_with_cmp_bytes:,} B ({total_pct:.1f}%)"
+        )
+        t3 = tc1
+
+    out_fmt = args.format
+    if out_fmt == "auto":
+        out_fmt = "sd" if args.output.suffix.lower() == ".img" else "iso"
+
+    if out_fmt == "sd":
+        with tempfile.TemporaryDirectory(prefix="osm2rnse_sd_") as tmpdir:
+            iso_tmp = (args.keep_dir / "disc.iso") if args.keep_dir is not None else (Path(tmpdir) / "disc.iso")
+            iso_path = build_iso(
+                alldata,
+                iso_tmp,
+                keep_dir=args.keep_dir,
+                extra_files=extra_files or None,
+                backend=args.iso_backend,
+            )
+            t4 = time.perf_counter()
+            print(f"[4/5] Built staging ISO {iso_path} in {t4 - t3:.2f}s")
+            sd_stats = build_sd_image(iso_path, args.output, fat_mb=args.sd_fat_mb)
+            t5 = time.perf_counter()
+            print(
+                f"[5/5] Built SD image {sd_stats.image_path} ({sd_stats.image_bytes:,} B; "
+                f"P1 FAT16@{sd_stats.fat_start_lba} {sd_stats.fat_sectors}s, "
+                f"P2 0x{sd_stats.part2_type:02x}@{sd_stats.part2_start_lba} {sd_stats.part2_sectors}s) "
+                f"in {t5 - t4:.2f}s (total {t5 - t0:.2f}s)"
+            )
+    else:
+        iso_path = build_iso(
+            alldata,
+            args.output,
+            keep_dir=args.keep_dir,
+            extra_files=extra_files or None,
+            backend=args.iso_backend,
+        )
+        t4 = time.perf_counter()
+        if args.sd_image is not None:
+            print(f"[4/5] Built ISO {iso_path} in {t4 - t3:.2f}s")
+            sd_stats = build_sd_image(iso_path, args.sd_image, fat_mb=args.sd_fat_mb)
+            t5 = time.perf_counter()
+            print(
+                f"[5/5] Built SD image {sd_stats.image_path} ({sd_stats.image_bytes:,} B; "
+                f"P1 FAT16@{sd_stats.fat_start_lba} {sd_stats.fat_sectors}s, "
+                f"P2 0x{sd_stats.part2_type:02x}@{sd_stats.part2_start_lba} {sd_stats.part2_sectors}s) "
+                f"in {t5 - t4:.2f}s (total {t5 - t0:.2f}s)"
+            )
+        else:
+            print(f"[4/4] Built ISO {iso_path} in {t4 - t3:.2f}s (total {t4 - t0:.2f}s)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
