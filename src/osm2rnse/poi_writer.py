@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from osm2rnse.countries import COUNTRIES, country_at
 from osm2rnse.index_writer import (
     FMCDT_HDR_WORDS,
+    CityFinder,
     IndexSection,
     _collect_sorted_cities,
     _encode_s24_geonum,
@@ -21,7 +22,6 @@ from osm2rnse.index_writer import (
     build_area_chain,
     build_dfsr,
     build_znsadsrc_idx,
-    cities_at,
     dfsr_header_words,
     major_cities_of,
     make_link_resolver,
@@ -664,12 +664,12 @@ def build_poi_index_files(
     """Build ARGSR001, ARSSR001, POIDT001, ZNPOISRC.IDX and one POISRnnn per country from dataset.pois."""
     resolve_link = make_link_resolver(links) if links else None
     cities = _collect_sorted_cities(dataset)
-    major_cities = major_cities_of(dataset, cities)
+    finder = CityFinder(cities, major_cities_of(dataset, cities))
     home = {c[0]: country_at(c[4], c[3]) if len(countries) > 1 else countries[0] for c in cities}
 
     poi_dicts: list[dict] = []
     for poi in getattr(dataset, "pois", ()):
-        near = cities_at(poi.lat, poi.lon, cities, major_cities)
+        near = finder.at(poi.lat, poi.lon)
         lid = resolve_link(poi.lat, poi.lon)[0] if resolve_link is not None else 0x00010001
         poi_dicts.append(
             {

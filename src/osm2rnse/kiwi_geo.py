@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import marshal
 import math
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 from osm2rnse.osm_reader import (
-    BackgroundLineFeature,
     OsmDataset,
     PlaceFeature,
-    PolygonFeature,
     RoadFeature,
-    split_roads_at_junctions,
+    shared_vertices,
+    split_points,
+    split_road,
 )
+from osm2rnse.parallel import PointArray, WorkerPool
 from osm2rnse.verpara_writer import shield_code
 
 # KIWI European/Global bounding frame (verified against EU DVD2 PDMDH)
@@ -680,254 +684,340 @@ def _allowed_place(place: str, level: int) -> bool:
 MAP_LEVELS = (0, 2, 4, 6, 8)
 
 
+@dataclass
+class _TileResult:
+    """What one group of features adds to the parcels of one level."""
+
+    parts: dict[tuple[int, int], tuple[list[tuple], list[tuple], list[tuple]]] = field(default_factory=dict)
+    labels: list[tuple] = field(default_factory=list)
+    shields: list[tuple] = field(default_factory=list)
+
+    def part(self, gx: int, gy: int) -> tuple[list[tuple], list[tuple], list[tuple]]:
+        return self.parts.setdefault((gx, gy), ([], [], []))
+
+
+class ParcelMap(Mapping):
+    """The parcels of one level by (gx, gy).
+
+    Roads, polygons and lines are kept serialized, a small fraction of their size as objects. Reading a parcel
+    builds a new ParcelData.
+    """
+
+    def __init__(self, level: int) -> None:
+        self.level = level
+        self.blobs: dict[tuple[int, int], list[bytes]] = {}
+        self.texts: dict[tuple[int, int], tuple[list, list, list]] = {}  # places, road labels, shields
+
+    def add(self, key: tuple[int, int], blob: bytes) -> None:
+        self.blobs.setdefault(key, []).append(blob)
+
+    def text(self, key: tuple[int, int]) -> tuple[list, list, list]:
+        self.blobs.setdefault(key, [])
+        return self.texts.setdefault(key, ([], [], []))
+
+    def packed(self, key: tuple[int, int]) -> tuple:
+        """Serialized form of a parcel for unpack_parcel()."""
+        return self.level, *key, self.blobs[key], self.texts.get(key)
+
+    def __getitem__(self, key: tuple[int, int]) -> ParcelData:
+        return unpack_parcel(self.packed(key))
+
+    def __iter__(self) -> Iterator[tuple[int, int]]:
+        return iter(self.blobs)
+
+    def __len__(self) -> int:
+        return len(self.blobs)
+
+
+def new_parcel(level: int, gx: int, gy: int) -> ParcelData:
+    bsmr_idx, blk_idx, par_idx, px, py, ll_lon, ll_lat = locate_parcel(gx, gy, LEVEL_BY_ID[level])
+    return ParcelData(level, gx, gy, ll_lon, ll_lat, bsmr_idx, blk_idx, par_idx, px, py)
+
+
+def unpack_parcel(packed: tuple | ParcelData) -> ParcelData:
+    if isinstance(packed, ParcelData):
+        return packed
+    level, gx, gy, blobs, texts = packed
+    pdata = new_parcel(level, gx, gy)
+    for blob in blobs:
+        roads, polygons, bg_lines = marshal.loads(blob)
+        pdata.roads.extend(ClippedRoad(PointArray(pts), *rest) for pts, *rest in roads)
+        pdata.polygons.extend(ClippedPolygon(PointArray(pts), *rest) for pts, *rest in polygons)
+        pdata.bg_lines.extend(ClippedBgLine(PointArray(pts), *rest) for pts, *rest in bg_lines)
+    if texts:
+        pdata.places, pdata.road_labels, pdata.shields = (list(t) for t in texts)
+    return pdata
+
+
+def _raw(points: list[tuple[int, int]]) -> bytes:
+    return PointArray.of(points).raw
+
+
+def _parcels_of(coords: Sequence[tuple[float, float]], spec: LevelSpec) -> Iterator[tuple[int, int]]:
+    """Yield (gx, gy) of every parcel the bounding box of a line touches, row by row."""
+    lons = [c[0] for c in coords]
+    lats = [c[1] for c in coords]
+    gx0, gy0 = grid_index_for_lonlat(min(lons), min(lats), spec)
+    gx1, gy1 = grid_index_for_lonlat(max(lons), max(lats), spec)
+    return ((gx, gy) for gy in range(gy0, gy1 + 1) for gx in range(gx0, gx1 + 1))
+
+
+def _local(coords: Sequence[tuple[float, float]], gx: int, gy: int, spec: LevelSpec) -> list[tuple[float, float]]:
+    ll_lon = KIWI_LON_MIN + gx * spec.dlon
+    ll_lat = KIWI_LAT_MIN + gy * spec.dlat
+    return [wgs84_to_parcel_local(lon, lat, ll_lon, ll_lat, spec) for lon, lat in coords]
+
+
+def _simplify_eps(level: int) -> float:
+    return 1.5 if level == 0 else (3.0 if level == 2 else 6.0)
+
+
+def _tile_road_texts(road: RoadFeature, level: int, out: _TileResult) -> None:
+    """Collect label and shield positions from an unsplit way so Issue #6 angles & lengths are preserved."""
+    spec = LEVEL_BY_ID[level]
+    dc, _rtype = HIGHWAY_STYLE[road.highway]
+    lbl_text = road.name if level == 0 else (road.ref or road.name)
+    if not lbl_text and road.ref:
+        lbl_text = road.ref
+    min_dc = 7 if level == 0 else (9 if level == 2 else 10)
+    want_shield = bool(dc >= 9 and shield_code(road.ref) is not None)
+    want_label = bool(lbl_text and dc >= min_dc and not want_shield)
+    if not want_label and not want_shield:
+        return
+    coords = list(road.coords)
+    for gx, gy in _parcels_of(coords, spec):
+        center_lat = KIWI_LAT_MIN + gy * spec.dlat + 0.5 * spec.dlat
+        aspect = (spec.dlon / spec.dlat) * math.cos(math.radians(center_lat))
+        for chain in clip_polyline(_local(coords, gx, gy, spec)):
+            q = quantize_polyline(chain, _simplify_eps(level), min_total_len=4.0)
+            if len(q) < 2:
+                continue
+            mx, my, ang, total_len = _polyline_midpoint_and_angle(q, aspect=aspect)
+            if want_label:
+                min_len = (140.0 if dc >= 8 else 200.0) if level == 0 else 220.0
+                if total_len >= min_len and 220 <= mx <= 3876 and 220 <= my <= 3876:
+                    out.labels.append((dc, total_len, gx, gy, lbl_text, mx, my, ang))
+            elif road.ref and total_len >= 180.0 and 240 <= mx <= 3856 and 240 <= my <= 3856:
+                clean_ref = road.ref.split(";")[0].split("/")[0].strip().replace(" ", "").upper()
+                if 2 <= len(clean_ref) <= 8:
+                    out.shields.append((gx, gy, dc, total_len, clean_ref, mx, my))
+
+
+def _tile_road(road: RoadFeature, level: int, levels: tuple[int, ...], out: _TileResult) -> None:
+    spec = LEVEL_BY_ID[level]
+    dc = HIGHWAY_STYLE[road.highway][0]
+    rtype, link_type, speed = road_type(road)
+    route_class = ROUTE_CLASS.get(road.highway, 0)
+    top_level = max(lv for lv in levels if _allowed_road(road.highway, lv))
+    coords = list(road.coords)
+    for gx, gy in _parcels_of(coords, spec):
+        for chain in clip_polyline(_local(coords, gx, gy, spec)):
+            q = quantize_polyline(
+                chain,
+                _simplify_eps(level),
+                min_total_len=1.0 if level == 0 else 4.0,
+                preserve_endpoints=(level == 0),
+            )
+            if len(q) >= 2:
+                # Fields of ClippedRoad up to top_level
+                out.part(gx, gy)[0].append(
+                    (
+                        _raw(q),
+                        dc,
+                        rtype,
+                        road.oneway,
+                        road.tunnel,
+                        road.bridge,
+                        road.name,
+                        road.ref,
+                        link_type,
+                        speed,
+                        route_class,
+                        top_level,
+                    )
+                )
+
+
+def _tile_features(task: tuple[str, Any, tuple[int, ...]]) -> dict[int, tuple[dict, list, list]]:
+    """Cut a group of roads, lines or polygons into the parcels of all levels."""
+    kind, items, levels = task
+    out: dict[int, tuple[dict, list, list]] = {}
+    for level in levels:
+        spec = LEVEL_BY_ID[level]
+        eps = _simplify_eps(level)
+        res = _TileResult()
+        if kind == "roads":
+            for road, cuts in items:
+                if not _allowed_road(road.highway, level):
+                    continue
+                _tile_road_texts(road, level, res)
+                # Split at junctions on Level 0 for a connected routing graph
+                for part in split_road(road, cuts) if level == 0 and cuts is not None else (road,):
+                    _tile_road(part, level, levels, res)
+        elif kind == "bg_lines":
+            for bl in items:
+                if not _allowed_bgline(bl.kind, level):
+                    continue
+                slot, code = BGLINE_STYLE[bl.kind]
+                coords = list(bl.coords)
+                for gx, gy in _parcels_of(coords, spec):
+                    for chain in clip_polyline(_local(coords, gx, gy, spec)):
+                        q = quantize_polyline(chain, eps)
+                        if len(q) >= 2:
+                            res.part(gx, gy)[2].append((_raw(q), slot, code))
+        else:
+            min_span = 4.0 if level == 0 else (10.0 if level == 2 else 18.0)
+            for poly in items:
+                style = POLYGON_STYLE.get(poly.kind)
+                if style is None or (level >= 4 and poly.kind == "park"):
+                    continue
+                for ring in poly.rings:
+                    coords = list(ring)
+                    for gx, gy in _parcels_of(coords, spec):
+                        q = _quantize_ccw_polygon(clip_polygon(_local(coords, gx, gy, spec)), eps, min_span=min_span)
+                        if q:
+                            res.part(gx, gy)[1].append((_raw(q), *style))
+        out[level] = {key: marshal.dumps(part) for key, part in res.parts.items()}, res.labels, res.shields
+    return out
+
+
+def _by_points(items: list[Any], size: Callable[[Any], int], limit: int = 40_000) -> Iterator[list[Any]]:
+    """Split features into consecutive groups of similar work."""
+    group: list[Any] = []
+    total = 0
+    for item in items:
+        group.append(item)
+        total += size(item) + 10
+        if total >= limit:
+            yield group
+            group, total = [], 0
+    if group:
+        yield group
+
+
 def tile_dataset(
     dataset: OsmDataset,
     levels: tuple[int, ...] = MAP_LEVELS,
     split_junctions: bool = True,
-) -> dict[int, dict[tuple[int, int], ParcelData]]:
+    pool: WorkerPool | None = None,
+) -> dict[int, ParcelMap]:
     """Tile WGS84 OSM features into KIWI parcels across requested zoom levels."""
-    tiled: dict[int, dict[tuple[int, int], ParcelData]] = {}
-    routable_roads = split_roads_at_junctions(dataset.roads) if split_junctions else dataset.roads
+    pool = pool or WorkerPool(1)
+    shared = shared_vertices(dataset.roads) if split_junctions else set()
 
+    def tasks() -> Iterator[tuple[str, Any, tuple[int, ...]]]:
+        for roads in _by_points(dataset.roads, lambda r: len(r.coords)):
+            yield "roads", [(r, split_points(r, shared) if split_junctions else None) for r in roads], levels
+        for lines in _by_points(dataset.bg_lines, lambda b: len(b.coords)):
+            yield "bg_lines", lines, levels
+        for polygons in _by_points(dataset.polygons, lambda p: sum(len(r) for r in p.rings)):
+            yield "polygons", polygons, levels
+
+    tiled = {level: ParcelMap(level) for level in levels}
+    labels: dict[int, list[tuple]] = {level: [] for level in levels}
+    shields: dict[int, list[tuple]] = {level: [] for level in levels}
+    for result in pool.map(_tile_features, tasks()):
+        for level, (parts, more_labels, more_shields) in result.items():
+            for key, blob in parts.items():
+                tiled[level].add(key, blob)
+            labels[level] += more_labels
+            shields[level] += more_shields
     for level in levels:
-        spec = LEVEL_BY_ID[level]
-        parcels: dict[tuple[int, int], ParcelData] = {}
-        eps = 1.5 if level == 0 else (3.0 if level == 2 else 6.0)
-        poly_min_span = 4.0 if level == 0 else (10.0 if level == 2 else 18.0)
-
-        def get_parcel(gx: int, gy: int) -> ParcelData:
-            key = (gx, gy)
-            p = parcels.get(key)
-            if p is None:
-                bsmr_idx, blk_idx, par_idx, px, py, ll_lon, ll_lat = locate_parcel(gx, gy, spec)
-                p = ParcelData(
-                    level=level,
-                    gx=gx,
-                    gy=gy,
-                    ll_lon=ll_lon,
-                    ll_lat=ll_lat,
-                    bsmr_idx=bsmr_idx,
-                    blk_idx=blk_idx,
-                    par_idx=par_idx,
-                    px=px,
-                    py=py,
-                )
-                parcels[key] = p
-            return p
-
-        def parcel_range(coords: list[tuple[float, float]]) -> tuple[int, int, int, int]:
-            lons = [c[0] for c in coords]
-            lats = [c[1] for c in coords]
-            gx0, gy0 = grid_index_for_lonlat(min(lons), min(lats), spec)
-            gx1, gy1 = grid_index_for_lonlat(max(lons), max(lats), spec)
-            return gx0, gy0, gx1, gy1
-
-        # 1a) Road labels & shields from unsplit ways so Issue #6 angles & lengths are preserved
-        label_candidates: list[tuple[int, float, int, int, str, int, int, float]] = []
-        shield_candidates: dict[tuple[int, int], list[tuple[int, float, str, int, int]]] = {}
-        for road in dataset.roads:
-            if not _allowed_road(road.highway, level):
-                continue
-            dc, _rtype = HIGHWAY_STYLE[road.highway]
-            lbl_text = road.name if level == 0 else (road.ref or road.name)
-            if not lbl_text and road.ref:
-                lbl_text = road.ref
-            min_dc = 7 if level == 0 else (9 if level == 2 else 10)
-            want_shield = bool(dc >= 9 and shield_code(road.ref) is not None)
-            want_label = bool(lbl_text and dc >= min_dc and not want_shield)
-            if not want_label and not want_shield:
-                continue
-            gx0, gy0, gx1, gy1 = parcel_range(road.coords)
-            for gy in range(gy0, gy1 + 1):
-                ll_lat = KIWI_LAT_MIN + gy * spec.dlat
-                center_lat = ll_lat + 0.5 * spec.dlat
-                aspect = (spec.dlon / spec.dlat) * math.cos(math.radians(center_lat))
-                for gx in range(gx0, gx1 + 1):
-                    ll_lon = KIWI_LON_MIN + gx * spec.dlon
-                    local_pts = [wgs84_to_parcel_local(lon, lat, ll_lon, ll_lat, spec) for lon, lat in road.coords]
-                    for chain in clip_polyline(local_pts):
-                        q = quantize_polyline(chain, eps, min_total_len=4.0)
-                        if len(q) < 2:
-                            continue
-                        if want_label and lbl_text:
-                            mx, my, ang, total_len = _polyline_midpoint_and_angle(q, aspect=aspect)
-                            min_len = (140.0 if dc >= 8 else 200.0) if level == 0 else 220.0
-                            if total_len >= min_len and 220 <= mx <= 3876 and 220 <= my <= 3876:
-                                label_candidates.append(
-                                    (dc, total_len, gx, gy, lbl_text, mx, my, ang)
-                                )
-                        if want_shield and road.ref:
-                            mx, my, _ang, total_len = _polyline_midpoint_and_angle(q, aspect=aspect)
-                            if total_len >= 180.0 and 240 <= mx <= 3856 and 240 <= my <= 3856:
-                                clean_ref = road.ref.split(";")[0].split("/")[0].strip().replace(" ", "").upper()
-                                if 2 <= len(clean_ref) <= 8:
-                                    shield_candidates.setdefault((gx, gy), []).append(
-                                        (dc, total_len, clean_ref, mx, my)
-                                    )
-
-        # 1b) Road geometry (junction-split at L0 for connected routing graph)
-        road_src = routable_roads if level == 0 else dataset.roads
-        road_min_len = 1.0 if level == 0 else 4.0
-        for road in road_src:
-            if not _allowed_road(road.highway, level):
-                continue
-            dc = HIGHWAY_STYLE[road.highway][0]
-            rtype, link_type, speed = road_type(road)
-            gx0, gy0, gx1, gy1 = parcel_range(road.coords)
-            for gy in range(gy0, gy1 + 1):
-                for gx in range(gx0, gx1 + 1):
-                    ll_lon = KIWI_LON_MIN + gx * spec.dlon
-                    ll_lat = KIWI_LAT_MIN + gy * spec.dlat
-                    local_pts = [wgs84_to_parcel_local(lon, lat, ll_lon, ll_lat, spec) for lon, lat in road.coords]
-                    for chain in clip_polyline(local_pts):
-                        q = quantize_polyline(
-                            chain,
-                            eps,
-                            min_total_len=road_min_len,
-                            preserve_endpoints=(level == 0),
-                        )
-                        if len(q) >= 2:
-                            pdata = get_parcel(gx, gy)
-                            pdata.roads.append(
-                                ClippedRoad(
-                                    points=q,
-                                    dc=dc,
-                                    rtype=rtype,
-                                    oneway=road.oneway,
-                                    tunnel=road.tunnel,
-                                    bridge=road.bridge,
-                                    name=road.name,
-                                    ref=road.ref,
-                                    link_type=link_type,
-                                    speed=speed,
-                                    route_class=ROUTE_CLASS.get(road.highway, 0),
-                                    top_level=max(lv for lv in levels if _allowed_road(road.highway, lv)),
-                                )
-                            )
-
-        # 2) Background lines (railway, rivers)
-        for bl in dataset.bg_lines:
-            if not _allowed_bgline(bl.kind, level):
-                continue
-            slot, code = BGLINE_STYLE[bl.kind]
-            gx0, gy0, gx1, gy1 = parcel_range(bl.coords)
-            for gy in range(gy0, gy1 + 1):
-                for gx in range(gx0, gx1 + 1):
-                    ll_lon = KIWI_LON_MIN + gx * spec.dlon
-                    ll_lat = KIWI_LAT_MIN + gy * spec.dlat
-                    local_pts = [wgs84_to_parcel_local(lon, lat, ll_lon, ll_lat, spec) for lon, lat in bl.coords]
-                    for chain in clip_polyline(local_pts):
-                        q = quantize_polyline(chain, eps)
-                        if len(q) >= 2:
-                            get_parcel(gx, gy).bg_lines.append(ClippedBgLine(points=q, slot=slot, code=code))
-
-        # 3) Background polygons
-        for poly in dataset.polygons:
-            style = POLYGON_STYLE.get(poly.kind)
-            if style is None:
-                continue
-            slot, code = style
-            if level >= 4 and poly.kind == "park":
-                continue
-            for ring in poly.rings:
-                gx0, gy0, gx1, gy1 = parcel_range(ring)
-                for gy in range(gy0, gy1 + 1):
-                    for gx in range(gx0, gx1 + 1):
-                        ll_lon = KIWI_LON_MIN + gx * spec.dlon
-                        ll_lat = KIWI_LAT_MIN + gy * spec.dlat
-                        local_ring = [wgs84_to_parcel_local(lon, lat, ll_lon, ll_lat, spec) for lon, lat in ring]
-                        clipped = clip_polygon(local_ring)
-                        q = _quantize_ccw_polygon(clipped, eps, min_span=poly_min_span)
-                        if q:
-                            get_parcel(gx, gy).polygons.append(ClippedPolygon(points=q, slot=slot, code=code))
-
-        # 4) Place labels
-        for pl in dataset.places:
-            if not _allowed_place(pl.place, level):
-                continue
-            gx, gy = grid_index_for_lonlat(pl.lon, pl.lat, spec)
-            ll_lon = KIWI_LON_MIN + gx * spec.dlon
-            ll_lat = KIWI_LAT_MIN + gy * spec.dlat
-            lx, ly = wgs84_to_parcel_local(pl.lon, pl.lat, ll_lon, ll_lat, spec)
-            ix = max(0, min(4095, int(round(lx))))
-            iy = max(0, min(4095, int(round(ly))))
-            get_parcel(gx, gy).places.append(ClippedPlace(x=ix, y=iy, name=pl.name, place=pl.place))
-
-        # 5) Spatially spaced road labels & shields across parcel boundaries (oriented capsule clearance)
-        clearance = 250.0 if level == 0 else (450.0 if level == 2 else 700.0)
-        clearance2 = clearance * clearance
-        same_name_dist2 = (1800.0 * 1800.0) if level == 0 else ((2400.0 * 2400.0) if level == 2 else (3000.0 * 3000.0))
-        char_half_u = 26.0 if level == 0 else (50.0 if level == 2 else 85.0)
-        max_labels = 10 if level == 0 else (4 if level == 2 else 3)
-        bucket_sz = 1024
-        occupied_buckets: dict[tuple[int, int], list[tuple[float, float]]] = {}
-
-        def _add_occupied_span(cx: float, cy: float, half_len: float, angle_deg: float) -> None:
-            rad = math.radians(angle_deg)
-            ux = math.cos(rad)
-            uy = math.sin(rad)
-            for s in (-0.85, -0.42, 0.0, 0.42, 0.85):
-                px_u = cx + s * half_len * ux
-                py_u = cy + s * half_len * uy
-                bkey = (int(math.floor(px_u / bucket_sz)), int(math.floor(py_u / bucket_sz)))
-                occupied_buckets.setdefault(bkey, []).append((px_u, py_u))
-
-        def _span_collides(cx: float, cy: float, half_len: float, angle_deg: float) -> bool:
-            rad = math.radians(angle_deg)
-            ux = math.cos(rad)
-            uy = math.sin(rad)
-            for s in (-0.85, -0.42, 0.0, 0.42, 0.85):
-                px_u = cx + s * half_len * ux
-                py_u = cy + s * half_len * uy
-                bx = int(math.floor(px_u / bucket_sz))
-                by = int(math.floor(py_u / bucket_sz))
-                for dx_b in (-1, 0, 1):
-                    for dy_b in (-1, 0, 1):
-                        for ox, oy in occupied_buckets.get((bx + dx_b, by + dy_b), ()):
-                            if (px_u - ox) ** 2 + (py_u - oy) ** 2 < clearance2:
-                                return True
-            return False
-
-        for (gx, gy), pdata in parcels.items():
-            for pl in pdata.places:
-                _add_occupied_span(gx * 4096.0 + pl.x, gy * 4096.0 + pl.y, min(len(pl.name), 20) * char_half_u * 1.4, 0.0)
-
-        placed_by_name: dict[str, list[tuple[float, float]]] = {}
-        label_candidates.sort(key=lambda c: (c[0], c[1]), reverse=True)
-        for _dc, _tlen, gx, gy, name, mx, my, ang in label_candidates:
-            pdata = parcels[(gx, gy)]
-            if len(pdata.road_labels) >= max_labels:
-                continue
-            gx_u = gx * 4096.0 + mx
-            gy_u = gy * 4096.0 + my
-            nkey = name.strip().upper()
-            prev_pts = placed_by_name.get(nkey, ())
-            if any((gx_u - px_o) ** 2 + (gy_u - py_o) ** 2 < same_name_dist2 for px_o, py_o in prev_pts):
-                continue
-            half_len = min(len(nkey), 28) * char_half_u
-            if _span_collides(gx_u, gy_u, half_len, ang):
-                continue
-            _add_occupied_span(gx_u, gy_u, half_len, ang)
-            placed_by_name.setdefault(nkey, []).append((gx_u, gy_u))
-            pdata.road_labels.append(ClippedRoadLabel(x=mx, y=my, angle_deg=ang, name=name))
-
-        shield_dist2 = 900 * 900
-        for key, scands in shield_candidates.items():
-            pdata = parcels[key]
-            occupied_s: list[tuple[int, int]] = [(pl.x, pl.y) for pl in pdata.places]
-            seen_refs: set[str] = set()
-            scands.sort(key=lambda c: (c[0], c[1]), reverse=True)
-            for _dc, _tlen, ref, mx, my in scands:
-                if ref in seen_refs:
-                    continue
-                if any((mx - ox) ** 2 + (my - oy) ** 2 < shield_dist2 for ox, oy in occupied_s):
-                    continue
-                seen_refs.add(ref)
-                occupied_s.append((mx, my))
-                pdata.shields.append(ClippedShield(x=mx, y=my, ref=ref))
-                if len(pdata.shields) >= 4:
-                    break
-
-        tiled[level] = parcels
-
+        _place_texts(tiled[level], dataset.places, labels.pop(level), shields.pop(level))
     return tiled
+
+
+def _place_texts(
+    parcels: ParcelMap, all_places: list[PlaceFeature], label_candidates: list[tuple], shield_list: list[tuple]
+) -> None:
+    """Add place names, then road labels and shields that keep their distance across parcel boundaries."""
+    level = parcels.level
+    spec = LEVEL_BY_ID[level]
+    for pl in all_places:
+        if not _allowed_place(pl.place, level):
+            continue
+        gx, gy = grid_index_for_lonlat(pl.lon, pl.lat, spec)
+        ll_lon = KIWI_LON_MIN + gx * spec.dlon
+        ll_lat = KIWI_LAT_MIN + gy * spec.dlat
+        lx, ly = wgs84_to_parcel_local(pl.lon, pl.lat, ll_lon, ll_lat, spec)
+        ix = max(0, min(4095, int(round(lx))))
+        iy = max(0, min(4095, int(round(ly))))
+        parcels.text((gx, gy))[0].append(ClippedPlace(x=ix, y=iy, name=pl.name, place=pl.place))
+
+    # Spatially spaced road labels & shields across parcel boundaries (oriented capsule clearance)
+    clearance = 250.0 if level == 0 else (450.0 if level == 2 else 700.0)
+    clearance2 = clearance * clearance
+    same_name_dist2 = (1800.0 * 1800.0) if level == 0 else ((2400.0 * 2400.0) if level == 2 else (3000.0 * 3000.0))
+    char_half_u = 26.0 if level == 0 else (50.0 if level == 2 else 85.0)
+    max_labels = 10 if level == 0 else (4 if level == 2 else 3)
+    bucket_sz = 1024
+    occupied_buckets: dict[tuple[int, int], list[tuple[float, float]]] = {}
+
+    def _add_occupied_span(cx: float, cy: float, half_len: float, angle_deg: float) -> None:
+        rad = math.radians(angle_deg)
+        ux = math.cos(rad)
+        uy = math.sin(rad)
+        for s in (-0.85, -0.42, 0.0, 0.42, 0.85):
+            px_u = cx + s * half_len * ux
+            py_u = cy + s * half_len * uy
+            bkey = (int(math.floor(px_u / bucket_sz)), int(math.floor(py_u / bucket_sz)))
+            occupied_buckets.setdefault(bkey, []).append((px_u, py_u))
+
+    def _span_collides(cx: float, cy: float, half_len: float, angle_deg: float) -> bool:
+        rad = math.radians(angle_deg)
+        ux = math.cos(rad)
+        uy = math.sin(rad)
+        for s in (-0.85, -0.42, 0.0, 0.42, 0.85):
+            px_u = cx + s * half_len * ux
+            py_u = cy + s * half_len * uy
+            bx = int(math.floor(px_u / bucket_sz))
+            by = int(math.floor(py_u / bucket_sz))
+            for dx_b in (-1, 0, 1):
+                for dy_b in (-1, 0, 1):
+                    for ox, oy in occupied_buckets.get((bx + dx_b, by + dy_b), ()):
+                        if (px_u - ox) ** 2 + (py_u - oy) ** 2 < clearance2:
+                            return True
+        return False
+
+    for (gx, gy), (places, _labels, _shields) in parcels.texts.items():
+        for pl in places:
+            _add_occupied_span(gx * 4096.0 + pl.x, gy * 4096.0 + pl.y, min(len(pl.name), 20) * char_half_u * 1.4, 0.0)
+
+    placed_by_name: dict[str, list[tuple[float, float]]] = {}
+    label_candidates.sort(key=lambda c: (c[0], c[1]), reverse=True)
+    for _dc, _tlen, gx, gy, name, mx, my, ang in label_candidates:
+        road_labels = parcels.text((gx, gy))[1]
+        if len(road_labels) >= max_labels:
+            continue
+        gx_u = gx * 4096.0 + mx
+        gy_u = gy * 4096.0 + my
+        nkey = name.strip().upper()
+        prev_pts = placed_by_name.get(nkey, ())
+        if any((gx_u - px_o) ** 2 + (gy_u - py_o) ** 2 < same_name_dist2 for px_o, py_o in prev_pts):
+            continue
+        half_len = min(len(nkey), 28) * char_half_u
+        if _span_collides(gx_u, gy_u, half_len, ang):
+            continue
+        _add_occupied_span(gx_u, gy_u, half_len, ang)
+        placed_by_name.setdefault(nkey, []).append((gx_u, gy_u))
+        road_labels.append(ClippedRoadLabel(x=mx, y=my, angle_deg=ang, name=name))
+
+    shield_dist2 = 900 * 900
+    shield_candidates: dict[tuple[int, int], list[tuple]] = {}
+    for gx, gy, *cand in shield_list:
+        shield_candidates.setdefault((gx, gy), []).append(tuple(cand))
+    for key, scands in shield_candidates.items():
+        places, _labels, shields = parcels.text(key)
+        occupied_s: list[tuple[int, int]] = [(pl.x, pl.y) for pl in places]
+        seen_refs: set[str] = set()
+        scands.sort(key=lambda c: (c[0], c[1]), reverse=True)
+        for _dc, _tlen, ref, mx, my in scands:
+            if ref in seen_refs:
+                continue
+            if any((mx - ox) ** 2 + (my - oy) ** 2 < shield_dist2 for ox, oy in occupied_s):
+                continue
+            seen_refs.add(ref)
+            occupied_s.append((mx, my))
+            shields.append(ClippedShield(x=mx, y=my, ref=ref))
+            if len(shields) >= 4:
+                break

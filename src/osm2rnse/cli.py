@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-import tempfile
+import multiprocessing
 import time
 from pathlib import Path
 
@@ -13,7 +13,9 @@ from osm2rnse.iso_builder import build_iso, compress_disc_files
 from osm2rnse.kiwi_geo import tile_dataset
 from osm2rnse.kiwi_writer import build_kiwi_disc_files
 from osm2rnse.osm_reader import BBox, read_osm
+from osm2rnse.parallel import WorkerPool
 from osm2rnse.sd_builder import build_sd_image
+from osm2rnse.workdir import work_dir
 
 
 def parse_bbox(raw: str) -> BBox:
@@ -27,6 +29,7 @@ def parse_bbox(raw: str) -> BBox:
 
 
 def main(argv: list[str] | None = None) -> int:
+    multiprocessing.freeze_support()  # a frozen Windows .exe starts itself again for every worker process
     parser = argparse.ArgumentParser(
         prog="osm2rnse",
         description="Compile OpenStreetMap (.osm.pbf or .gpkg) into an Audi RNS-E 193 KIWI DVD-ISO.",
@@ -85,6 +88,13 @@ def main(argv: list[str] | None = None) -> int:
         default="auto",
         help="ISO-9660 writer backend: auto (xorriso if available, else pure Python), xorriso, or pure (default: auto)",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Number of worker processes, 1 = none (default: one per CPU thread, at most 16; 1 for small files)",
+    )
     parser.add_argument("--keep-dir", type=Path, default=None, help="Optional directory to keep staging files")
     voice = parser.add_argument_group("voice guidance (VOICEDAT.KWI)")
     source = voice.add_mutually_exclusive_group()
@@ -113,6 +123,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.input is None or args.output is None:
         parser.error("the following arguments are required: input, -o/--output")
+    if args.workers is not None and args.workers < 1:
+        parser.error("--workers must be at least 1")
 
     voicedat: bytes | None = None
     engine = args.voice_tts or ("wav-dir" if args.voice_dir else "prebuilt" if args.voice_pack else None)
@@ -136,8 +148,14 @@ def main(argv: list[str] | None = None) -> int:
         voicedat = pack.data
         print(f"[voice] {pack.path.name}: {pack.info['phrase_count']} clips, {len(voicedat):,} B")
 
+    input_bytes = args.input.stat().st_size if args.input.is_file() else None
+    with WorkerPool(args.workers, input_bytes) as pool:
+        return _build(args, pool, voicedat)
+
+
+def _build(args: argparse.Namespace, pool: WorkerPool, voicedat: bytes | None) -> int:
     t0 = time.perf_counter()
-    dataset = read_osm(args.input, bbox=args.bbox)
+    dataset = read_osm(args.input, bbox=args.bbox, pool=pool)
     t1 = time.perf_counter()
     print(
         f"[1/4] Read {args.input.name} in {t1 - t0:.2f}s: "
@@ -147,7 +165,8 @@ def main(argv: list[str] | None = None) -> int:
 
     routing = not args.no_routing
     pois = not args.no_pois
-    tiled = tile_dataset(dataset, split_junctions=routing)
+    tiled = tile_dataset(dataset, split_junctions=routing, pool=pool)
+    dataset.bg_lines, dataset.polygons = [], []  # the parcels have their own copies
     t2 = time.perf_counter()
     lvl_summary = ", ".join(f"L{lvl}={len(pmap)}" for lvl, pmap in sorted(tiled.items()))
     print(f"[2/4] Tiled parcels in {t2 - t1:.2f}s: {lvl_summary}")
@@ -160,6 +179,7 @@ def main(argv: list[str] | None = None) -> int:
         country=args.country,
         dataset=dataset if routing else None,
         pois=pois,
+        pool=pool,
     )
     t3 = time.perf_counter()
     reg_info = ""
@@ -184,7 +204,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.compress:
         tc0 = time.perf_counter()
-        alldata, extra_files, cstats = compress_disc_files(alldata, extra_files or None, voicedat_bytes=voicedat)
+        alldata, extra_files, cstats = compress_disc_files(
+            alldata, extra_files or None, pool=pool, voicedat_bytes=voicedat
+        )
         tc1 = time.perf_counter()
         idx_before = sum(s.before_bytes for s in cstats.files if s.name.upper().startswith("IDX/"))
         idx_after = sum(s.after_bytes for s in cstats.files if s.name.upper().startswith("IDX/"))
@@ -210,8 +232,8 @@ def main(argv: list[str] | None = None) -> int:
         out_fmt = "sd" if args.output.suffix.lower() == ".img" else "iso"
 
     if out_fmt == "sd":
-        with tempfile.TemporaryDirectory(prefix="osm2rnse_sd_") as tmpdir:
-            iso_tmp = (args.keep_dir / "disc.iso") if args.keep_dir is not None else (Path(tmpdir) / "disc.iso")
+        with work_dir(args.output.parent) as tmpdir:
+            iso_tmp = (args.keep_dir / "disc.iso") if args.keep_dir is not None else (tmpdir / "disc.iso")
             iso_path = build_iso(
                 alldata,
                 iso_tmp,

@@ -596,8 +596,9 @@ def test_4a_routable_multilink_addl6_country_and_density_guard() -> None:
         pdata, routable=True, start_link_id=0x00020001, country_codes=(3,), region_key=0x08000002
     )
     assert trimmed
-    assert len(final_links) == 50  # only DC[10] roads survived Stage 2
-    assert final_lid == 0x00020001 + 50
+    assert sum(lnk.rtype == 1 for lnk in final_links) == 50  # all major roads stay, minor ones fill the rest
+    assert 700 < len(final_links) < 1500
+    assert final_lid == 0x00020001 + len(final_links)
     assert struct.unpack_from(">I", pbytes, 36)[0] == 0x08000002
 
 
@@ -884,7 +885,7 @@ def test_5c_expbpe_block_roundtrip_variants() -> None:
     # 4) Multi-block (> 64 KiB) with non-64 KiB tail & 64 KiB-multiple guard
     multi = (b"STREET_NAME=HASENGASSE\x00" * 5000) + os.urandom(3123)
     assert len(multi) > BCMP_BLOCK_SIZE and len(multi) % BCMP_BLOCK_SIZE != 0
-    cf = compress_file_expbpe("TEST.KWI", multi, workers=1)
+    cf = compress_file_expbpe("TEST.KWI", multi)
     assert cf.compressed is True
     assert cf.n_blocks == (len(multi) + BCMP_BLOCK_SIZE - 1) // BCMP_BLOCK_SIZE
     assert cf.last_block_bytes == len(multi) % BCMP_BLOCK_SIZE
@@ -903,11 +904,11 @@ def test_5c_expbpe_block_roundtrip_variants() -> None:
 
     # 5) Exact 64 KiB multiple is safely tail-padded so w2 != 0; incompressible 64 KiB falls back to flag=0
     exact_64k = b"\xAA\xBB" * (BCMP_BLOCK_SIZE // 2)
-    cf_exact = compress_file_expbpe("EXACT.KWI", exact_64k, workers=1)
+    cf_exact = compress_file_expbpe("EXACT.KWI", exact_64k)
     assert cf_exact.compressed is True
     assert cf_exact.last_block_bytes == 2048
 
-    cf_incomp = compress_file_expbpe("RND64K.KWI", rnd_64k, workers=1, pad_if_64k_multiple=False)
+    cf_incomp = compress_file_expbpe("RND64K.KWI", rnd_64k, pad_if_64k_multiple=False)
     assert cf_incomp.compressed is False
     assert cf_incomp.data == rnd_64k
 
@@ -928,7 +929,7 @@ def test_5c_05_cmp_bcmp_roundtrip_and_iso_lba_order(tmp_path: Path) -> None:
     tiled = tile_dataset(ds, levels=(0, 2, 4), split_junctions=True)
     alldata_raw, extra_raw, _ = build_kiwi_disc_files(tiled, bbox=ds.bbox, routing=True, country="DE", dataset=ds)
 
-    comp_alldata, comp_extra, cstats = compress_disc_files(alldata_raw, extra_raw, workers=1)
+    comp_alldata, comp_extra, cstats = compress_disc_files(alldata_raw, extra_raw)
     assert "05.CMP" in comp_extra
     assert cstats.total_after_with_cmp_bytes < cstats.total_before_bytes
 

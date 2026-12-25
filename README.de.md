@@ -2,7 +2,7 @@
 
 [English](README.md) | [Deutsch](README.de.md)
 
-![Version 0.0.2a (Alpha)](https://img.shields.io/badge/version-0.0.2a%20(Alpha)-red)
+![Version 0.0.2b (Alpha)](https://img.shields.io/badge/version-0.0.2b%20(Alpha)-red)
 [![CI](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml)
 [![Release](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
@@ -23,7 +23,7 @@ Menüs und Bedienelemente gehören zu dieser Firmware und ihren Rechteinhabern.*
 ## Nur im Emulator geprüft: Tester mit echter Hardware gesucht
 
 > [!WARNING]
-> `v0.0.2a` (Alpha) ist bisher **nur im Emulator [jroark/rnse](https://github.com/jroark/rnse)** geprüft.
+> `v0.0.2b` (Alpha) ist bisher **nur im Emulator [jroark/rnse](https://github.com/jroark/rnse)** geprüft.
 > Ein Test auf echter Hardware steht **noch aus**. Nutzung auf eigenes Risiko, die Gerätefirmware **nicht** verändern.
 
 Du hast ein RNS-E 193 und willst eine Disc ausprobieren? Dann

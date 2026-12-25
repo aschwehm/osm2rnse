@@ -16,7 +16,14 @@ if ($LASTEXITCODE -ne 0) {
 $work = Join-Path $root 'build\pyinstaller'
 New-Item -ItemType Directory -Force -Path $work | Out-Null
 $entry = Join-Path $work 'osm2rnse_gui_entry.py'
-Set-Content -Path $entry -Encoding ascii -Value 'from osm2rnse.gui import main', 'raise SystemExit(main())'
+# freeze_support() must run first: every worker process starts the .exe again and would open another GUI
+Set-Content -Path $entry -Encoding ascii -Value @(
+    'import multiprocessing'
+    'if __name__ == "__main__":'
+    '    multiprocessing.freeze_support()'
+    '    from osm2rnse.gui import main'
+    '    raise SystemExit(main())'
+)
 
 $src = Join-Path $root 'src'
 $fonts = Join-Path $src 'osm2rnse\assets\fonts'

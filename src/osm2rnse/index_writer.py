@@ -580,9 +580,9 @@ def make_link_resolver(links):
     spec = LEVEL_BY_ID[0]
     by_parcel: dict[tuple[int, int], list] = {}
     for lnk in links:
-        gx = min(p[0] for p in lnk.points) // 4096
-        gy = min(p[1] for p in lnk.points) // 4096
-        by_parcel.setdefault((gx, gy), []).append(lnk)
+        xs, ys = [p[0] for p in lnk.points], [p[1] for p in lnk.points]
+        x0, y0 = min(xs), min(ys)
+        by_parcel.setdefault((x0 // 4096, y0 // 4096), []).append((x0, y0, max(xs), max(ys), lnk))
 
     def resolve(lat: float, lon: float) -> tuple[int, float, float]:
         gx, gy = grid_index_for_lonlat(lon, lat, spec)
@@ -591,7 +591,9 @@ def make_link_resolver(links):
         x += gx * 4096
         y += gy * 4096
         best = (math.inf, 0, x, y)
-        for lnk in by_parcel.get((gx, gy), ()):
+        for x0, y0, x1, y1, lnk in by_parcel.get((gx, gy), ()):
+            if max(x0 - x, 0, x - x1) ** 2 + max(y0 - y, 0, y - y1) ** 2 > best[0]:
+                continue
             for (ax, ay), (bx, by) in zip(lnk.points, lnk.points[1:]):
                 dx, dy = bx - ax, by - ay
                 if not (dx or dy):
@@ -703,31 +705,65 @@ def major_cities_of(dataset: OsmDataset, cities: list) -> list:
     return [c for c in cities if c[1] in major_keys]
 
 
-def cities_at(lat: float, lon: float, cities: list, major_cities: list) -> list:
-    """The nearest city plus, within ~3.5 km, the nearest town or city."""
-    cos2 = math.cos(math.radians(lat)) ** 2
+class NearestPoint:
+    """Finds the nearest of many points, with the same result as a search through all of them."""
 
-    def dist2(c) -> float:
-        return (lat - c[3]) ** 2 + ((lon - c[4]) ** 2) * cos2
+    def __init__(self, points: list[tuple[float, float]], cell: float = 0.02) -> None:
+        self.points = points  # (lat, lon)
+        self.cell = cell
+        self.grid: dict[tuple[int, int], list[int]] = {}
+        for i, (lat, lon) in enumerate(points):
+            self.grid.setdefault((math.floor(lat / cell), math.floor(lon / cell)), []).append(i)
+        rows, cols = [k[0] for k in self.grid], [k[1] for k in self.grid]
+        self.box = min(rows), max(rows), min(cols), max(cols)
 
-    out = [min(cities, key=dist2)]
-    if major_cities:
-        maj = min(major_cities, key=dist2)
-        if maj[0] != out[0][0] and dist2(maj) <= 0.032 * 0.032:
-            out.append(maj)
-    return out
+    def find(self, lat: float, lon: float, lon_scale: float) -> int:
+        """Return the index of the point with the least dlat² + (dlon · lon_scale)²; lon_scale is at most 1."""
+        row, col = math.floor(lat / self.cell), math.floor(lon / self.cell)
+        r0, r1, c0, c1 = self.box
+        ring = max(0, r0 - row, row - r1, c0 - col, col - c1)
+        best = (math.inf, -1)
+        # A point outside of ring n is at least n cells away, in the shorter direction
+        while best[0] > (max(0, ring - 1) * self.cell * lon_scale) ** 2:
+            for r in range(max(r0, row - ring), min(r1, row + ring) + 1):
+                edge = abs(r - row) == ring
+                for c in range(max(c0, col - ring), min(c1, col + ring) + 1) if edge else {col - ring, col + ring}:
+                    for i in self.grid.get((r, c), ()):
+                        y, x = self.points[i]
+                        best = min(best, ((lat - y) ** 2 + ((lon - x) * lon_scale) ** 2, i))
+            ring += 1
+        return best[1]
 
 
-def collect_streets(dataset: OsmDataset, cities: list, major_cities: list):
+class CityFinder:
+    """Assigns places on the map to the cities of the index."""
+
+    def __init__(self, cities: list, major_cities: list) -> None:
+        self.cities, self.major = cities, major_cities
+        self._all = NearestPoint([(c[3], c[4]) for c in cities])
+        self._major = NearestPoint([(c[3], c[4]) for c in major_cities]) if major_cities else None
+
+    def at(self, lat: float, lon: float, lon_scale: float | None = None) -> list:
+        """The nearest city plus, within ~3.5 km, the nearest town or city."""
+        scale = math.cos(math.radians(lat)) if lon_scale is None else lon_scale
+        out = [self.cities[self._all.find(lat, lon, scale)]]
+        if self._major is not None:
+            maj = self.major[self._major.find(lat, lon, scale)]
+            if maj[0] != out[0][0] and (lat - maj[3]) ** 2 + ((lon - maj[4]) * scale) ** 2 <= 0.032 * 0.032:
+                out.append(maj)
+        return out
+
+
+def collect_streets(dataset: OsmDataset, finder: CityFinder):
     """Named streets as (all, per city index): {(key, display): (lat, lon, ARCD)}."""
     global_streets: dict[tuple[bytes, bytes], tuple[float, float, int]] = {}
-    city_streets: dict[int, dict[tuple[bytes, bytes], tuple[float, float, int]]] = {c[0]: {} for c in cities}
+    city_streets: dict[int, dict[tuple[bytes, bytes], tuple[float, float, int]]] = {c[0]: {} for c in finder.cities}
     for road in dataset.roads:
         street = _street_name_key(road.name)
         if not street or not road.coords:
             continue
         rlon, rlat = road.coords[len(road.coords) // 2][:2]
-        for i, c in enumerate(cities_at(rlat, rlon, cities, major_cities)):
+        for i, c in enumerate(finder.at(rlat, rlon)):
             if i == 0:
                 global_streets.setdefault(street, (rlat, rlon, c[5]))
             city_streets[c[0]].setdefault(street, (rlat, rlon, c[5]))
@@ -740,6 +776,7 @@ def build_sadsr_idx(
     country_code: int = 3,
     links=(),
     cities: list | None = None,
+    streets: tuple[dict, dict] | None = None,
 ) -> tuple[bytes, int, int, int, int, list[bytes]]:
     """Build a complete synthetic IDX\\SADSRnnn.IDX from OSM places, roads, and house numbers.
 
@@ -747,8 +784,8 @@ def build_sadsr_idx(
     """
     cities = cities or _collect_sorted_cities(dataset)
 
-    major_cities = major_cities_of(dataset, cities)
-    global_streets, city_streets = collect_streets(dataset, cities, major_cities)
+    finder = CityFinder(cities, major_cities_of(dataset, cities))
+    global_streets, city_streets = streets or collect_streets(dataset, finder)
     # One street ID everywhere: the intersection index finds a street by STID + ARCD
     stids = {street: i for i, street in enumerate(sorted(global_streets), 1)}
 
@@ -763,6 +800,7 @@ def build_sadsr_idx(
         mid_lon, mid_lat = _l0_global_to_lonlat(lnk.points[len(lnk.points) // 2])
         links_by_street[lk_kych].append((lnk.link_id, mid_lon, mid_lat))
 
+    nearest_link: dict[bytes, NearestPoint] = {}
     # Aggregated per-(kych, link_id): [min_hn, max_hn, lat, lon, Counter[postcode]]
     global_hn_by_link: dict[tuple[bytes, int], list] = {}
     street_postcodes: dict[bytes, collections.Counter[bytes]] = collections.defaultdict(collections.Counter)
@@ -777,9 +815,9 @@ def build_sadsr_idx(
         if not cands:
             continue
         cos2 = math.cos(math.radians(addr.lat)) ** 2
-        best_lid, best_lon, best_lat = min(
-            cands, key=lambda c: (addr.lat - c[2]) ** 2 + ((addr.lon - c[1]) * cos2) ** 2
-        )
+        if kych not in nearest_link:
+            nearest_link[kych] = NearestPoint([(c[2], c[1]) for c in cands])
+        best_lid, best_lon, best_lat = cands[nearest_link[kych].find(addr.lat, addr.lon, cos2)]
         if (addr.lat - best_lat) ** 2 + ((addr.lon - best_lon) * cos2) ** 2 > 0.025 * 0.025:
             continue
         plz = _normalize_postcode(addr.postcode)
@@ -808,15 +846,8 @@ def build_sadsr_idx(
         item = (lid, l_lat, l_lon, plz, lo_n, hi_n)
         global_hn_ranges[kych].append(item)
         cos2 = math.cos(math.radians(l_lat)) ** 2
-        nearest_c = min(cities, key=lambda c: (l_lat - c[3]) ** 2 + ((l_lon - c[4]) * cos2) ** 2)
-        city_hn_ranges[(nearest_c[0], kych)].append(item)
-        if major_cities:
-            nearest_maj = min(major_cities, key=lambda c: (l_lat - c[3]) ** 2 + ((l_lon - c[4]) * cos2) ** 2)
-            if (
-                (l_lat - nearest_maj[3]) ** 2 + ((l_lon - nearest_maj[4]) * cos2) ** 2 <= 0.032 * 0.032
-                and nearest_maj[0] != nearest_c[0]
-            ):
-                city_hn_ranges[(nearest_maj[0], kych)].append(item)
+        for c in finder.at(l_lat, l_lon, cos2):
+            city_hn_ranges[(c[0], kych)].append(item)
 
     # Build SRT1 (ADDRESS RANGE) records: 20 B bare or 28/32/34 B with OSM house-number ranges
     raw_srt1_recs: list[bytes] = []
@@ -1324,7 +1355,7 @@ def find_intersections(links) -> dict[tuple[tuple[bytes, bytes], tuple[bytes, by
 
 
 def build_intersection_files(
-    links, cities, major_cities, city_streets, stids, itssr_path: str, itsdt_path: str
+    links, finder: CityFinder, city_streets, stids, itssr_path: str, itsdt_path: str
 ) -> tuple[bytes, bytes, int] | None:
     """Build IDX/ITSSRnnn.IDX (street -> cross streets) and IDX/ITSDTnnn.IDX (points).
 
@@ -1337,7 +1368,7 @@ def build_intersection_files(
     for (street, cross), pts in find_intersections(links).items():
         for lat, lon in pts:
             if (lat, lon) not in near:
-                near[(lat, lon)] = cities_at(lat, lon, cities, major_cities)
+                near[(lat, lon)] = finder.at(lat, lon)
             for c in near[(lat, lon)]:
                 if street in city_streets[c[0]] and street in stids:
                     table.setdefault((stids[street], c[5]), {}).setdefault(cross, set()).add((lat, lon))
@@ -1461,9 +1492,11 @@ def build_address_index_files(
         part, part_links = _country_part(dataset, links, iso) if len(countries) > 1 else (dataset, links)
         cities = [c for c in all_cities if len(countries) == 1 or country_at(c[4], c[3]) == iso]
         cities = [(i, *c[1:]) for i, c in enumerate(cities)]
+        finder = CityFinder(cities, major_cities_of(part, cities))
+        streets = collect_streets(part, finder)
         sadsr_path = f"IDX\\SADSR{zone:03d}.IDX"
         sadsr_bytes, n_cities, n_streets, n_links, n_hn_ranges, _names = build_sadsr_idx(
-            part, rel_path=sadsr_path, country_code=code, links=part_links, cities=cities
+            part, rel_path=sadsr_path, country_code=code, links=part_links, cities=cities, streets=streets
         )
         files[f"IDX/SADSR{zone:03d}.IDX"] = sadsr_bytes
         sadsr_zones.append((zone, sadsr_path))
@@ -1474,15 +1507,12 @@ def build_address_index_files(
         stats.sadsr_bytes[f"IDX/SADSR{zone:03d}.IDX"] = len(sadsr_bytes)
 
         stats.city_coords_arcd += tuple((c[3], c[4], c[5]) for c in cities)
-        major_cities = major_cities_of(part, cities)
-        all_streets, city_streets = collect_streets(part, cities, major_cities)
         itssr_path = f"IDX\\ITSSR{zone:03d}.IDX"
         its = build_intersection_files(
             part_links,
-            cities,
-            major_cities,
-            city_streets,
-            {street: i for i, street in enumerate(sorted(all_streets), 1)},
+            finder,
+            streets[1],
+            {street: i for i, street in enumerate(sorted(streets[0]), 1)},
             itssr_path,
             f"IDX\\ITSDT{zone:03d}.IDX",
         )

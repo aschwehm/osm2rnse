@@ -5,20 +5,24 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import multiprocessing
 import os
 import re
 import shutil
-import tempfile
+import subprocess
 import threading
 import time
 import uuid
 import webbrowser
+from collections.abc import Callable
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from osm2rnse import voice_tts
 from osm2rnse.countries import COUNTRIES
@@ -27,7 +31,9 @@ from osm2rnse.iso_builder import build_iso, compress_disc_files, resolve_iso_bac
 from osm2rnse.kiwi_geo import tile_dataset
 from osm2rnse.kiwi_writer import build_kiwi_disc_files
 from osm2rnse.osm_reader import BBox, read_osm
+from osm2rnse.parallel import WorkerPool
 from osm2rnse.sd_builder import build_sd_image
+from osm2rnse.workdir import WorkDir, remove_stale, work_dir
 
 
 class BuildCancelled(Exception):
@@ -98,18 +104,21 @@ class BuildJob:
 class GuiState:
     """Shared state across HTTP requests for uploads, jobs, and defaults."""
 
-    def __init__(self, project_root: Path | None = None) -> None:
+    def __init__(self, project_root: Path | None = None, workers: int | None = None) -> None:
         if project_root is None:
             # Resolve repo root when running from source, or cwd otherwise
             cand = Path(__file__).resolve().parent.parent.parent
             project_root = cand if (cand / "src" / "osm2rnse").is_dir() else Path.cwd()
         self.project_root = project_root
-        self.upload_dir = Path(tempfile.mkdtemp(prefix="osm2rnse_gui_uploads_"))
+        self.workers = workers
         self.lock = threading.Lock()
         self.jobs: dict[str, BuildJob] = {}
         self.uploads: dict[str, Path] = {}
         self.voice_lock = threading.Lock()  # one synthesis or installation at a time
         self.voice_packs_dir = project_root / "out" / "voice-packs"
+        self.browse_lock = threading.Lock()
+        self.work_dirs: dict[Path, WorkDir] = {}  # by output directory
+        remove_stale(self.default_output_dir())
 
     def default_output_dir(self) -> Path:
         if (self.project_root / "fixtures" / "osm").is_dir() or (self.project_root / "out").is_dir():
@@ -142,6 +151,21 @@ class GuiState:
         with self.lock:
             return self.uploads.get(uid)
 
+    def upload_dir(self, out_dir: Path) -> Path:
+        """New directory for one upload, on the drive of the output and not on the system drive."""
+        with self.lock:
+            if out_dir not in self.work_dirs:
+                self.work_dirs[out_dir] = WorkDir(out_dir)
+            dest = self.work_dirs[out_dir].path / uuid.uuid4().hex[:8]
+        dest.mkdir()
+        return dest
+
+    def drop_upload(self, uid: str) -> None:
+        with self.lock:
+            path = self.uploads.pop(uid, None)
+        if path is not None:
+            shutil.rmtree(path.parent, ignore_errors=True)
+
     def create_job(self, config: dict[str, Any]) -> BuildJob:
         jid = uuid.uuid4().hex[:12]
         job = BuildJob(job_id=jid, config=config)
@@ -154,7 +178,64 @@ class GuiState:
             return self.jobs.get(jid)
 
     def cleanup(self) -> None:
-        shutil.rmtree(self.upload_dir, ignore_errors=True)
+        with self.lock:
+            self.uploads.clear()
+            while self.work_dirs:
+                self.work_dirs.popitem()[1].close()
+
+
+def _tk_open_dialog(title: str) -> str:
+    import tkinter
+    from tkinter import filedialog
+
+    root = tkinter.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    try:
+        return filedialog.askopenfilename(
+            parent=root, title=title, filetypes=[("OpenStreetMap", "*.pbf *.gpkg"), ("*", "*")]
+        )
+    finally:
+        root.destroy()
+
+
+def _run_tk_dialog(title: str) -> str:
+    # Tk must not run in a server thread, so the dialog gets its own process
+    with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as pool:
+        return pool.submit(_tk_open_dialog, title).result()
+
+
+def _run_dialog_command(cmd: list[str], cancelled: int) -> str:
+    done = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if done.returncode not in (0, cancelled):
+        raise OSError(done.stderr.strip() or f"{cmd[0]} failed")
+    return done.stdout.strip("\r\n")
+
+
+_POWERSHELL_DIALOG = (
+    "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; "
+    "$d=New-Object System.Windows.Forms.OpenFileDialog; $d.Filter='OpenStreetMap|*.pbf;*.gpkg'; "
+    "$o=New-Object System.Windows.Forms.Form -Property @{TopMost=$true}; "
+    "if($d.ShowDialog($o) -eq 'OK'){$d.FileName}"
+)
+
+
+def pick_local_file(title: str = "osm2rnse: .osm.pbf / .gpkg") -> str:
+    """Let the user pick a file in a native dialog; return its path, or "" if the dialog was closed."""
+    attempts: list[Callable[[], str]] = [lambda: _run_tk_dialog(title)]
+    if os.name == "nt":
+        attempts.append(
+            lambda: _run_dialog_command(["powershell", "-NoProfile", "-STA", "-Command", _POWERSHELL_DIALOG], 0)
+        )
+    elif shutil.which("zenity"):
+        cmd = ["zenity", "--file-selection", f"--title={title}", "--file-filter=OpenStreetMap | *.pbf *.gpkg"]
+        attempts.insert(0, lambda: _run_dialog_command(cmd, 1))
+    for attempt in attempts:
+        try:
+            return attempt()
+        except Exception:  # no display, no tkinter, ...: try the next one
+            continue
+    raise OSError("No file dialog available here, please enter the path")
 
 
 def _sanitize_basename(name: str, default: str = "osm2rnse_map") -> str:
@@ -228,6 +309,7 @@ def _run_setup_job(job: BuildJob, state: GuiState) -> None:
 def _run_build_job(job: BuildJob, state: GuiState) -> None:
     cfg = job.config
     t0 = time.perf_counter()
+    pool = WorkerPool(1)
     try:
         with job.cond:
             job.status = "running"
@@ -263,10 +345,12 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
         )
 
         # Stage 1: Read OSM
+        pool = WorkerPool(state.workers, input_path.stat().st_size)
         _check_cancel(job)
         job.set_progress("Reading OSM data", 1, total_stages, 10)
         ts1 = time.perf_counter()
-        dataset = read_osm(input_path, bbox=bbox)
+        dataset = read_osm(input_path, bbox=bbox, pool=pool)
+        state.drop_upload(cfg["upload_id"])  # not needed any more
         te1 = time.perf_counter()
         job.log(
             f"[1/{total_stages}] Read {input_path.name} in {te1 - ts1:.2f}s: "
@@ -278,7 +362,9 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
         # Stage 2: Tile parcels
         job.set_progress("Tiling KIWI parcels", 2, total_stages, 30)
         ts2 = time.perf_counter()
-        tiled = tile_dataset(dataset, split_junctions=routing)
+        n_polygons = len(dataset.polygons)
+        tiled = tile_dataset(dataset, split_junctions=routing, pool=pool)
+        dataset.bg_lines, dataset.polygons = [], []  # the parcels have their own copies
         te2 = time.perf_counter()
         lvl_summary = ", ".join(f"L{lvl}={len(pmap)}" for lvl, pmap in sorted(tiled.items()))
         job.log(f"[2/{total_stages}] Tiled parcels in {te2 - ts2:.2f}s: {lvl_summary}")
@@ -295,6 +381,7 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
             country=country,
             dataset=dataset if (address_search or pois) else None,
             pois=pois,
+            pool=pool,
         )
         te3 = time.perf_counter()
         reg_msg = ""
@@ -349,7 +436,9 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
             stage_idx += 1
             job.set_progress("Compressing 05.CMP EXPBPE", stage_idx, total_stages, 68)
             tc0 = time.perf_counter()
-            alldata, extra_files, cstats = compress_disc_files(alldata, extra_files or None, voicedat_bytes=voicedat)
+            alldata, extra_files, cstats = compress_disc_files(
+                alldata, extra_files or None, pool=pool, voicedat_bytes=voicedat
+            )
             tc1 = time.perf_counter()
             ratio_pct = round(100.0 * cstats.ratio, 1)
             comp_stats_dict = {
@@ -374,8 +463,8 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
         artifacts: dict[str, str] = {}
 
         if out_fmt == "sd":
-            with tempfile.TemporaryDirectory(prefix="osm2rnse_gui_iso_") as tmpdir:
-                iso_tmp = Path(tmpdir) / f"{out_base}.iso"
+            with work_dir(out_dir) as tmpdir:
+                iso_tmp = tmpdir / f"{out_base}.iso"
                 build_iso(
                     alldata,
                     iso_tmp,
@@ -432,7 +521,7 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
             "duration_sec": duration,
             "iso_backend": resolved_backend,
             "roads": len(dataset.roads),
-            "polygons": len(dataset.polygons),
+            "polygons": n_polygons,
             "places": len(dataset.places),
             "parcels": stats.total_parcels,
             "parcels_by_level": stats.parcels_by_level or {},
@@ -475,6 +564,9 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
             job.error = str(exc)
             job.cond.notify_all()
         job.log(f"ERROR: {exc}")
+    finally:
+        pool.close()
+        state.drop_upload(cfg["upload_id"])
 
 
 def _make_handler(state: GuiState) -> type[BaseHTTPRequestHandler]:
@@ -693,6 +785,7 @@ def _make_handler(state: GuiState) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/api/upload":
+                dest = None
                 try:
                     raw_name = self.headers.get("X-Filename", "upload.osm.pbf")
                     safe_name = Path(raw_name).name
@@ -710,9 +803,9 @@ def _make_handler(state: GuiState) -> type[BaseHTTPRequestHandler]:
                     if length <= 0:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing or empty Content-Length"})
                         return
-                    dest_dir = state.upload_dir / uuid.uuid4().hex[:8]
-                    dest_dir.mkdir(parents=True, exist_ok=True)
-                    dest = dest_dir / safe_name
+                    out_dir_raw = unquote(self.headers.get("X-Output-Dir", "")).strip()
+                    out_dir = Path(out_dir_raw).expanduser() if out_dir_raw else state.default_output_dir()
+                    dest = state.upload_dir(out_dir) / safe_name
                     remaining = length
                     with dest.open("wb") as out_f:
                         while remaining > 0:
@@ -731,6 +824,31 @@ def _make_handler(state: GuiState) -> type[BaseHTTPRequestHandler]:
                             "size_bytes": length,
                         },
                     )
+                except Exception as exc:
+                    if dest is not None:
+                        shutil.rmtree(dest.parent, ignore_errors=True)
+                    self.close_connection = True
+                    with suppress(OSError):  # the browser may be gone
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            if path == "/api/browse":
+                # As above: only our own page may open a dialog
+                if not self.headers.get("Content-Type", "").startswith("application/json"):
+                    self.close_connection = True
+                    self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "Expected application/json"})
+                    return
+                try:
+                    self._read_json_body()
+                    if not state.browse_lock.acquire(blocking=False):
+                        self._send_json(HTTPStatus.CONFLICT, {"error": "The file dialog is already open"})
+                        return
+                    try:
+                        picked = pick_local_file()
+                    finally:
+                        state.browse_lock.release()
+                    size = Path(picked).stat().st_size if picked else 0
+                    self._send_json(HTTPStatus.OK, {"path": picked, "size_bytes": size})
                 except Exception as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
@@ -805,6 +923,7 @@ def _make_handler(state: GuiState) -> type[BaseHTTPRequestHandler]:
                         {
                             "voice": voice_cfg,
                             "input_path": str(input_path),
+                            "upload_id": upload_id,
                             "output_format": out_fmt,
                             "output_dir": str(out_dir),
                             "output_base": out_base,
@@ -847,15 +966,17 @@ def create_server(
     host: str = "127.0.0.1",
     port: int = 8765,
     project_root: Path | None = None,
+    workers: int | None = None,
 ) -> tuple[ThreadingHTTPServer, GuiState]:
     """Create a configured ThreadingHTTPServer bound to host:port."""
-    state = GuiState(project_root=project_root)
+    state = GuiState(project_root=project_root, workers=workers)
     handler = _make_handler(state)
     server = ThreadingHTTPServer((host, port), handler)
     return server, state
 
 
 def main(argv: list[str] | None = None) -> int:
+    multiprocessing.freeze_support()  # a frozen Windows .exe starts itself again for every worker process
     parser = argparse.ArgumentParser(
         prog="osm2rnse-gui",
         description="Launch local browser GUI for osm2rnse (Linux & Windows).",
@@ -863,9 +984,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
     parser.add_argument("--no-browser", action="store_true", help="Do not automatically open web browser")
+    parser.add_argument(
+        "--workers", type=int, metavar="N", help="Worker processes, 1 = none (default: one per CPU thread, at most 16)"
+    )
     args = parser.parse_args(argv)
 
-    server, state = create_server(host=args.host, port=args.port)
+    server, state = create_server(host=args.host, port=args.port, workers=args.workers)
     actual_port = server.server_address[1]
     url = f"http://{args.host}:{actual_port}/"
     print(f"osm2rnse-gui listening at {url} (Ctrl+C to stop)")
@@ -1444,6 +1568,27 @@ _INDEX_HTML = r"""<!DOCTYPE html>
     color: #ffffff;
   }
 
+  .path-row {
+    display: flex;
+    gap: 6px;
+  }
+  .path-row input { flex: 1; min-width: 0; }
+
+  .btn-browse {
+    flex: none;
+    background: linear-gradient(180deg, #353a44 0%, #23262d 100%);
+    color: #ffffff;
+    border: 1px solid #5a606c;
+    border-radius: 3px;
+    padding: 0 14px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: border-color 160ms var(--ease-2007);
+  }
+  .btn-browse:hover:not(:disabled) { border-color: #dde2ea; }
+  .btn-browse:disabled { opacity: 0.5; cursor: default; }
+
   .upload-note {
     font-size: 11.5px;
     color: var(--ink-dim);
@@ -1466,8 +1611,8 @@ _INDEX_HTML = r"""<!DOCTYPE html>
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    height: 16px;
+    gap: 6px;
+    min-height: 16px;
     margin-bottom: 6px;
   }
   .label-row .group-label { margin: 0; }
@@ -2044,6 +2189,70 @@ _INDEX_HTML = r"""<!DOCTYPE html>
   .voice-studio audio { width: 100%; height: 36px; margin-top: 10px; color-scheme: dark; }
   .voice-note { font-size: 11.5px; color: var(--ink-dim); margin-top: 8px; overflow-wrap: anywhere; }
 
+  /* ── Inline Help Badges & Dark-Chrome Popover ── */
+  .field-head {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    margin-bottom: 6px;
+    min-height: 16px;
+  }
+  .field-head .group-label { margin: 0; }
+  .label-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+  }
+  .toggle-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+  }
+  .help-tip {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    height: 16px;
+    padding: 0;
+    border-radius: 50%;
+    border: 1px solid #484d58;
+    background: linear-gradient(180deg, #22262e 0%, #121418 100%);
+    color: #b8bec9;
+    font-family: var(--tech);
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1;
+    cursor: help;
+    flex-shrink: 0;
+    transition: border-color 140ms var(--ease-2007), color 140ms var(--ease-2007), background 140ms var(--ease-2007);
+  }
+  .help-tip:hover,
+  .help-tip:focus-visible,
+  .help-tip[aria-expanded="true"] {
+    border-color: #e4e8ef;
+    color: #ffffff;
+    background: linear-gradient(180deg, #343944 0%, #1d2027 100%);
+  }
+  .help-popover {
+    position: fixed;
+    z-index: 220;
+    max-width: min(300px, calc(100vw - 24px));
+    padding: 9px 11px;
+    background: linear-gradient(180deg, #1b1e25 0%, #101217 100%);
+    color: #e6e9ef;
+    border: 1px solid #4c5260;
+    border-radius: 3px;
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.82), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+    font-family: var(--ui);
+    font-size: 12px;
+    line-height: 1.45;
+    pointer-events: auto;
+  }
+  .help-popover[hidden] { display: none; }
+
   /* ── Responsive Breakpoints ── */
   @media (max-width: 960px) {
     .stage-wrap { padding: 0; align-items: stretch; }
@@ -2145,6 +2354,7 @@ _INDEX_HTML = r"""<!DOCTYPE html>
               <svg class="chev-icon" viewBox="0 0 8 8" fill="currentColor" aria-hidden="true"><polygon points="1,1 7,4 1,7"/></svg>
             </button>
           </span>
+          <button type="button" class="help-tip" data-tip="tip_format" aria-label="Help: Output Format" style="margin-left:8px;">?</button>
         </div>
 
         <div class="chapters" id="chapter-rail" aria-label="Pipeline Stages">
@@ -2187,7 +2397,10 @@ _INDEX_HTML = r"""<!DOCTYPE html>
         <div class="source-zone" id="dropzone">
           <input type="file" id="file-input" accept=".pbf,.gpkg" class="hidden">
           <div class="source-top">
-            <span class="group-label" style="margin:0;" data-i18n="source_bar">Source Bar</span>
+            <span class="label-left">
+              <span class="group-label" style="margin:0;" data-i18n="source_bar">Source Bar</span>
+              <button type="button" class="help-tip" data-tip="tip_source" aria-label="Help: Source">?</button>
+            </span>
             <button type="button" class="upload-trigger" id="upload-btn">
               <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
                 <path d="M6 9V2M3 4.5L6 1.5L9 4.5M2 10.5H10"/>
@@ -2196,17 +2409,27 @@ _INDEX_HTML = r"""<!DOCTYPE html>
             </button>
           </div>
           <div class="fixture-strip hidden" id="fixtures-list"></div>
-          <input type="text" id="input-path" class="mono" placeholder="/path/to/region.osm.pbf or C:\maps\region.gpkg" aria-label="Local File Path">
-          <div class="upload-note" id="upload-status" data-i18n="drop_hint">Drop .osm.pbf or .gpkg here, pick a fixture, or enter a local path.</div>
+          <div class="path-row">
+            <input type="text" id="input-path" class="mono" placeholder="/path/to/region.osm.pbf or C:\maps\region.gpkg" aria-label="Local File Path">
+            <button type="button" class="btn-browse" id="browse-btn" data-i18n="browse">Browse…</button>
+          </div>
+          <div class="upload-note" id="upload-status" data-i18n="drop_hint">Browse… reads the file where it is. Dropped or uploaded files are copied first.</div>
+          <button type="button" class="upload-trigger hidden" id="upload-anyway" data-i18n="upload_anyway">Copy it anyway</button>
         </div>
 
         <div class="form-grid">
           <div>
-            <label class="group-label" for="disc-title" data-i18n="disc_title">Disc Title</label>
+            <div class="field-head">
+              <label class="group-label" for="disc-title" data-i18n="disc_title">Disc Title</label>
+              <button type="button" class="help-tip" data-tip="tip_disc_title" aria-label="Help: Disc Title">?</button>
+            </div>
             <input type="text" id="disc-title" value="OSM2RNSE" maxlength="64">
           </div>
           <div>
-            <label class="group-label" for="country" data-i18n="country_label">Country</label>
+            <div class="field-head">
+              <label class="group-label" for="country" data-i18n="country_label">Country</label>
+              <button type="button" class="help-tip" data-tip="tip_country" aria-label="Help: Country">?</button>
+            </div>
             <select id="country">
               <option value="auto">Auto</option>
               <option value="DE">Germany (DE)</option>
@@ -2222,16 +2445,22 @@ _INDEX_HTML = r"""<!DOCTYPE html>
 
           <div>
             <div class="label-row">
-              <label class="group-label" for="bbox-input" data-i18n="bbox_label">BBox</label>
+              <span class="label-left">
+                <label class="group-label" for="bbox-input" data-i18n="bbox_label">Crop Area</label>
+                <button type="button" class="help-tip" data-tip="tip_bbox" aria-label="Help: Crop Area">?</button>
+              </span>
               <span class="preset-cluster">
                 <span class="inline-presets" id="bbox-presets"></span>
                 <button type="button" class="mini-chip" id="bbox-map-btn" aria-haspopup="dialog" data-i18n="map_chip">Map</button>
               </span>
             </div>
-            <input type="text" id="bbox-input" class="mono" placeholder="Full file">
+            <input type="text" id="bbox-input" class="mono" placeholder="Full file (no crop)">
           </div>
           <div>
-            <label class="group-label" for="iso-backend" data-i18n="iso_backend_label">ISO Backend</label>
+            <div class="field-head">
+              <label class="group-label" for="iso-backend" data-i18n="iso_backend_label">ISO Backend</label>
+              <button type="button" class="help-tip" data-tip="tip_iso_backend" aria-label="Help: ISO Backend">?</button>
+            </div>
             <select id="iso-backend">
               <option value="auto">auto (xorriso / pure)</option>
               <option value="pure">pure Python (zero-dep)</option>
@@ -2240,51 +2469,78 @@ _INDEX_HTML = r"""<!DOCTYPE html>
           </div>
 
           <div>
-            <label class="group-label" for="output-dir" data-i18n="output_dir_label">Output Directory</label>
+            <div class="field-head">
+              <label class="group-label" for="output-dir" data-i18n="output_dir_label">Output Directory</label>
+              <button type="button" class="help-tip" data-tip="tip_output_dir" aria-label="Help: Output Directory">?</button>
+            </div>
             <input type="text" id="output-dir" class="mono">
           </div>
           <div>
-            <label class="group-label" for="output-name" data-i18n="output_name_label">Filename Base</label>
+            <div class="field-head">
+              <label class="group-label" for="output-name" data-i18n="output_name_label">Filename Base</label>
+              <button type="button" class="help-tip" data-tip="tip_output_name" aria-label="Help: Filename Base">?</button>
+            </div>
             <input type="text" id="output-name" class="mono" placeholder="auto from input">
           </div>
 
           <div id="sd-fat-wrap" class="hidden">
-            <label class="group-label" for="sd-fat-mb" data-i18n="sd_fat_label">SD FAT16 Size (MiB)</label>
+            <div class="field-head">
+              <label class="group-label" for="sd-fat-mb" data-i18n="sd_fat_label">SD FAT16 Size (MiB)</label>
+              <button type="button" class="help-tip" data-tip="tip_sd_fat" aria-label="Help: SD FAT16 Size">?</button>
+            </div>
             <input type="number" id="sd-fat-mb" min="16" max="2000" value="16">
           </div>
         </div>
 
         <div class="toggles-block">
-          <label class="dot-toggle">
-            <input type="checkbox" id="opt-routing" checked>
-            <span class="dot-toggle-label" data-i18n="tog_routing">Routing Graph</span>
-            <span class="dot-toggle-sub">(REGION.KWI)</span>
-          </label>
-          <label class="dot-toggle">
-            <input type="checkbox" id="opt-search" checked>
-            <span class="dot-toggle-label" data-i18n="tog_search">Address Search</span>
-            <span class="dot-toggle-sub">(IDX + House Numbers)</span>
-          </label>
-          <label class="dot-toggle">
-            <input type="checkbox" id="opt-pois" checked>
-            <span class="dot-toggle-label" data-i18n="tog_pois">POIs &amp; Road Shields</span>
-            <span class="dot-toggle-sub">(VERPARA + POIDT)</span>
-          </label>
-          <label class="dot-toggle">
-            <input type="checkbox" id="opt-compress">
-            <span class="dot-toggle-label" data-i18n="tog_compress">05.CMP EXPBPE Compression</span>
-            <span class="dot-toggle-sub">(~50% smaller)</span>
-          </label>
-          <label class="dot-toggle">
-            <input type="checkbox" id="opt-voice" aria-controls="voice-studio">
-            <span class="dot-toggle-label" data-i18n="tog_voice">Voice Guidance</span>
-            <span class="dot-toggle-sub">(VOICEDAT.KWI)</span>
-          </label>
+          <div class="toggle-row">
+            <label class="dot-toggle">
+              <input type="checkbox" id="opt-routing" checked>
+              <span class="dot-toggle-label" data-i18n="tog_routing">Routing Graph</span>
+              <span class="dot-toggle-sub">(REGION.KWI)</span>
+            </label>
+            <button type="button" class="help-tip" data-tip="tip_routing" aria-label="Help: Routing Graph">?</button>
+          </div>
+          <div class="toggle-row">
+            <label class="dot-toggle">
+              <input type="checkbox" id="opt-search" checked>
+              <span class="dot-toggle-label" data-i18n="tog_search">Address Search</span>
+              <span class="dot-toggle-sub">(IDX + House Numbers)</span>
+            </label>
+            <button type="button" class="help-tip" data-tip="tip_search" aria-label="Help: Address Search">?</button>
+          </div>
+          <div class="toggle-row">
+            <label class="dot-toggle">
+              <input type="checkbox" id="opt-pois" checked>
+              <span class="dot-toggle-label" data-i18n="tog_pois">POIs &amp; Road Shields</span>
+              <span class="dot-toggle-sub">(VERPARA + POIDT)</span>
+            </label>
+            <button type="button" class="help-tip" data-tip="tip_pois" aria-label="Help: POIs and Road Shields">?</button>
+          </div>
+          <div class="toggle-row">
+            <label class="dot-toggle">
+              <input type="checkbox" id="opt-compress">
+              <span class="dot-toggle-label" data-i18n="tog_compress">05.CMP EXPBPE Compression</span>
+              <span class="dot-toggle-sub">(~50% smaller)</span>
+            </label>
+            <button type="button" class="help-tip" data-tip="tip_compress" aria-label="Help: Compression">?</button>
+          </div>
+          <div class="toggle-row">
+            <label class="dot-toggle">
+              <input type="checkbox" id="opt-voice" aria-controls="voice-studio">
+              <span class="dot-toggle-label" data-i18n="tog_voice">Voice Guidance</span>
+              <span class="dot-toggle-sub">(VOICEDAT.KWI)</span>
+            </label>
+            <button type="button" class="help-tip" data-tip="tip_voice" aria-label="Help: Voice Guidance">?</button>
+          </div>
         </div>
 
         <div class="voice-studio hidden" id="voice-studio">
           <div class="voice-head">
-            <h2 class="voice-title">VOICE STUDIO</h2>
+            <span class="label-left">
+              <h2 class="voice-title">VOICE STUDIO</h2>
+              <button type="button" class="help-tip" data-tip="tip_voice_engine" aria-label="Help: Voice Engine">?</button>
+            </span>
             <span class="voice-badge" id="voice-badge" aria-live="polite">CHECKING</span>
           </div>
           <div class="chevron-tabs" id="voice-tabs" role="group" aria-label="Voice Engine">
@@ -2315,38 +2571,59 @@ _INDEX_HTML = r"""<!DOCTYPE html>
           </div>
           <div class="voice-grid">
             <div data-for="piper qwen3 wav-dir">
-              <label class="group-label" for="voice-lang" data-i18n="v_lang">Language</label>
+              <div class="field-head">
+                <label class="group-label" for="voice-lang" data-i18n="v_lang">Language</label>
+              </div>
               <select id="voice-lang"><option value="de">Deutsch</option><option value="en">English</option></select>
             </div>
             <div data-for="piper qwen3">
-              <label class="group-label" for="voice-model" data-i18n="v_model">Voice / Model</label>
+              <div class="field-head">
+                <label class="group-label" for="voice-model" data-i18n="v_model">Voice / Model</label>
+              </div>
               <select id="voice-model"></select>
             </div>
             <div data-for="piper qwen3">
-              <label class="group-label" for="voice-preset" data-i18n="v_scope">Phrase Scope</label>
+              <div class="field-head">
+                <label class="group-label" for="voice-preset" data-i18n="v_scope">Phrase Scope</label>
+                <button type="button" class="help-tip" data-tip="tip_v_scope" aria-label="Help: Phrase Scope">?</button>
+              </div>
               <select id="voice-preset">
                 <option value="core" id="voice-core">Core</option>
                 <option value="full" id="voice-full">Full</option>
               </select>
             </div>
             <div data-for="piper">
-              <label class="group-label" for="voice-speed"><span data-i18n="v_speed">Speed</span> <span id="voice-speed-val">1.00x</span></label>
+              <div class="field-head">
+                <label class="group-label" for="voice-speed"><span data-i18n="v_speed">Speed</span> <span id="voice-speed-val">1.00x</span></label>
+              </div>
               <input type="range" id="voice-speed" min="0.8" max="1.25" step="0.05" value="1">
             </div>
             <div class="field-span" data-for="qwen3" id="voice-prompt-wrap">
-              <label class="group-label" for="voice-prompt" data-i18n="v_prompt">Voice Design Prompt</label>
+              <div class="field-head">
+                <label class="group-label" for="voice-prompt" data-i18n="v_prompt">Voice Design Prompt</label>
+                <button type="button" class="help-tip" data-tip="tip_v_prompt" aria-label="Help: Voice Design Prompt">?</button>
+              </div>
               <input type="text" id="voice-prompt" maxlength="500" placeholder="Calm, warm, clear navigation voice">
             </div>
             <div class="field-span" data-for="qwen3" id="voice-clone-wrap">
-              <label class="group-label" for="voice-clone" data-i18n="v_clone">Reference WAV (3-10 s)</label>
+              <div class="field-head">
+                <label class="group-label" for="voice-clone" data-i18n="v_clone">Reference WAV (3-10 s)</label>
+                <button type="button" class="help-tip" data-tip="tip_v_clone" aria-label="Help: Reference WAV">?</button>
+              </div>
               <input type="file" id="voice-clone" accept=".wav">
             </div>
             <div class="field-span" data-for="wav-dir">
-              <label class="group-label" for="voice-wav-dir" data-i18n="v_wavdir">WAV Folder (140001.wav, ...)</label>
+              <div class="field-head">
+                <label class="group-label" for="voice-wav-dir" data-i18n="v_wavdir">WAV Folder (140001.wav, ...)</label>
+                <button type="button" class="help-tip" data-tip="tip_v_wavdir" aria-label="Help: WAV Folder">?</button>
+              </div>
               <input type="text" id="voice-wav-dir" class="mono">
             </div>
             <div class="field-span" data-for="prebuilt">
-              <label class="group-label" for="voice-pack" data-i18n="v_pack">Cached Voice Pack</label>
+              <div class="field-head">
+                <label class="group-label" for="voice-pack" data-i18n="v_pack">Cached Voice Pack</label>
+                <button type="button" class="help-tip" data-tip="tip_v_pack" aria-label="Help: Cached Voice Pack">?</button>
+              </div>
               <select id="voice-pack"></select>
             </div>
           </div>
@@ -2357,6 +2634,7 @@ _INDEX_HTML = r"""<!DOCTYPE html>
               <input type="checkbox" id="voice-simulate" checked>
               <span class="dot-toggle-label" data-i18n="v_sim">Simulate RNS-E 18.9 kHz ADPCM</span>
             </label>
+            <button type="button" class="help-tip" data-tip="tip_v_sim" aria-label="Help: ADPCM Simulation">?</button>
           </div>
           <audio controls id="voice-audio" class="hidden"></audio>
           <div class="voice-note" id="voice-note" aria-live="polite"></div>
@@ -2459,6 +2737,8 @@ _INDEX_HTML = r"""<!DOCTYPE html>
   </div>
 </dialog>
 
+<div class="help-popover" id="help-popover" role="tooltip" hidden></div>
+
 <script>
 const I18N = {
   en: {
@@ -2493,13 +2773,20 @@ const I18N = {
     ch_4: "Image",
     source_bar: "Source Bar",
     upload_action: "Upload .pbf / .gpkg",
-    drop_hint: "Drop .osm.pbf or .gpkg here, pick a fixture, or enter a local path.",
+    drop_hint: "Browse… reads the file where it is. Dropped or uploaded files are copied first.",
+    browse: "Browse…",
+    browse_wait: "Choose the file in the dialog window.",
+    upload_anyway: "Copy it anyway",
+    upload_done: "The uploaded copy has been deleted. Choose the file again for another build.",
+    big_file: "{name} is {size}. Use Browse… or paste its path, then nothing is copied.",
     disc_title: "Disc Title",
     country_label: "Country",
-    bbox_label: "BBox",
+    bbox_label: "Crop Area",
+    bbox_placeholder: "Full file (no crop)",
     iso_backend_label: "ISO Backend",
     output_dir_label: "Output Directory",
     output_name_label: "Filename Base",
+    output_name_placeholder: "auto from input",
     sd_fat_label: "SD FAT16 Size (MiB)",
     tog_routing: "Routing Graph",
     tog_search: "Address Search",
@@ -2525,10 +2812,31 @@ const I18N = {
     jump_full: "Full File",
     map_pan: "Pan mode",
     map_hint: "Drag to select. Shift-drag or right-drag pans, wheel zooms. Keys: arrows, +/\u2212, Enter selects the view. Borders are schematic.",
-    map_apply: "Apply BBox",
-    map_full: "No selection: full file",
+    map_apply: "Apply Crop Area",
+    map_full: "No selection: full file (no crop)",
     map_zoom_in: "Zoom in",
-    map_zoom_out: "Zoom out"
+    map_zoom_out: "Zoom out",
+    tip_format: "DVD-ISO: standard RNS-E map disc image (burn to DVD, load into NavPOInt, or test in the emulator). SD 0x96: ready-to-flash SD image (FAT16 + hidden 0x96 map partition) for pcbbc custom firmware in SD Slot 2. Both: writes both files.",
+    tip_source: "Select an OpenStreetMap extract (.osm.pbf, e.g. from Geofabrik) or GeoPackage (.gpkg). Use Browse… or paste the path so large files are read directly in-place without copying.",
+    tip_disc_title: "Volume name shown in the RNS-E media info and ISO header (up to 64 characters).",
+    tip_country: "Countries indexed for RNS-E address search. Auto detects all countries touched by the extract. Tip: border extracts (like Rhineland-Palatinate) include small BE/FR/LU villages, so pick DE explicitly if you only want Germany.",
+    tip_bbox: "Optional bounding box (min_lon,min_lat,max_lon,max_lat) to cut out a smaller rectangle from a huge file like germany-latest.osm.pbf. Leave this field empty (or click ALL) to convert 100% of the file without cropping.",
+    tip_iso_backend: "Tool used to write the ISO 9660 disc image. auto uses xorriso when installed and otherwise falls back to the built-in zero-dependency Python writer (identical RNS-E result).",
+    tip_output_dir: "Folder where finished .iso/.img files and temporary staging data are saved (keeps C:\\Temp clean on Windows).",
+    tip_output_name: "Output filename without extension (e.g. rlp_map -> rlp_map.iso). Leave empty to derive automatically from the input file.",
+    tip_sd_fat: "Size of Partition 1 (FAT16) reserved for MP3 music on the SD card. The RNS-E map is automatically placed right behind it in Partition 2 (type 0x96).",
+    tip_routing: "Generates the multi-level routing graph (REGION.KWI) with speed limits, one-ways, and roundabouts. Uncheck for a map-only view.",
+    tip_search: "Builds city, street, and house-number search indexes (IDX) for the RNS-E destination entry menu. Requires Routing Graph.",
+    tip_pois: "Adds highway/federal road shields (e.g. A61, B41) and Special Destinations (fuel, parking, hospitals, restaurants, hotels, etc.).",
+    tip_compress: "Compresses KIWI files with 05.CMP EXPBPE (~50% smaller image). Recommended for large states/countries or single-layer DVDs; adds a little build time.",
+    tip_voice: "Generates open-source spoken turn-by-turn navigation prompts (VOICEDAT.KWI). Optional: without it, map, routing, and guidance arrows still work normally (silent).",
+    tip_voice_engine: "Piper CPU runs fast on any CPU (~1 min). Qwen3 GPU uses CUDA/ROCm for natural neural voices or 3-second voice cloning. Custom WAV packs your own numbered .wav files. Cached Pack reuses a previously built voice pack.",
+    tip_v_scope: "Core covers all common turn-by-turn maneuvers (~126 phrases, fast). Full synthesizes the complete RNS-E phrase table (~597 phrases).",
+    tip_v_prompt: "Free-text description of tone, age, and delivery style for Qwen3 VoiceDesign (e.g. calm, clear studio narrator).",
+    tip_v_clone: "Upload a clean 3–10 second WAV recording of any voice to clone it locally with Qwen3 Base.",
+    tip_v_wavdir: "Folder containing your own WAV files named by RNS-E phrase ID (e.g. 140001.wav). They are resampled to 18.9 kHz XA ADPCM automatically.",
+    tip_v_pack: "Reuse a previously synthesized VOICEDAT.KWI pack from disk instantly without re-running TTS.",
+    tip_v_sim: "Plays the voice preview through the real 18.9 kHz CD-ROM XA ADPCM codec so you hear exactly how it will sound in the car."
   },
   de: {
     tog_voice: "Sprachführung",
@@ -2562,13 +2870,20 @@ const I18N = {
     ch_4: "Image",
     source_bar: "Eingabequelle",
     upload_action: ".pbf / .gpkg hochladen",
-    drop_hint: ".osm.pbf oder .gpkg hier ablegen, Datei wählen oder lokalen Pfad eingeben.",
+    drop_hint: "Durchsuchen… liest die Datei direkt am Speicherort. Abgelegte oder hochgeladene Dateien werden erst kopiert.",
+    browse: "Durchsuchen…",
+    browse_wait: "Datei im Dialogfenster auswählen.",
+    upload_anyway: "Trotzdem kopieren",
+    upload_done: "Die hochgeladene Kopie wurde gelöscht. Für einen weiteren Bau die Datei neu wählen.",
+    big_file: "{name} ist {size} groß. Mit Durchsuchen… oder eingefügtem Pfad wird nichts kopiert.",
     disc_title: "Disc-Titel",
     country_label: "Land",
-    bbox_label: "BBox",
+    bbox_label: "Ausschnitt",
+    bbox_placeholder: "Ganze Datei (kein Zuschnitt)",
     iso_backend_label: "ISO-Backend",
     output_dir_label: "Ausgabe-Ordner",
     output_name_label: "Dateiname",
+    output_name_placeholder: "automatisch aus Eingabe",
     sd_fat_label: "SD FAT16 (MiB)",
     tog_routing: "Routing-Graph",
     tog_search: "Adresssuche",
@@ -2594,10 +2909,31 @@ const I18N = {
     jump_full: "Gesamte Datei",
     map_pan: "Verschieben",
     map_hint: "Ziehen w\u00e4hlt aus. Umschalt- oder Rechts-Ziehen verschiebt, Mausrad zoomt. Tasten: Pfeile, +/\u2212, Enter w\u00e4hlt die Ansicht. Grenzen sind schematisch.",
-    map_apply: "BBox \u00fcbernehmen",
-    map_full: "Keine Auswahl: gesamte Datei",
+    map_apply: "Ausschnitt \u00fcbernehmen",
+    map_full: "Keine Auswahl: gesamte Datei (kein Zuschnitt)",
     map_zoom_in: "Vergr\u00f6\u00dfern",
-    map_zoom_out: "Verkleinern"
+    map_zoom_out: "Verkleinern",
+    tip_format: "DVD-ISO: Standard-Karten-Image fürs RNS-E (zum Brennen auf DVD, für NavPOInt oder den Emulator). SD 0x96: direkt flashbares SD-Image (FAT16 + versteckte 0x96-Kartenpartition) für pcbbc-Custom-Firmware in SD-Slot 2. Beide: erzeugt beide Dateien.",
+    tip_source: "OpenStreetMap-Ausschnitt (.osm.pbf, z. B. von Geofabrik) oder GeoPackage (.gpkg) wählen. Mit Durchsuchen… oder eingefügtem Pfad wird die Datei direkt am Speicherort gelesen, ohne Kopie auf C:.",
+    tip_disc_title: "Medienname für die RNS-E-Anzeige und das ISO-Volume-Label (bis 64 Zeichen).",
+    tip_country: "Länder für die RNS-E-Adresssuche. Auto erkennt alle Länder im Ausschnitt automatisch. Tipp: Grenzregionen (z. B. Rheinland-Pfalz) enthalten kleine BE/FR/LU-Grenzorte — wähle direkt DE, wenn nur Deutschland erscheinen soll.",
+    tip_bbox: "Optionaler Rechteck-Zuschnitt (min_lon,min_lat,max_lon,max_lat), um aus einer sehr großen Datei wie germany-latest.osm.pbf nur eine Teilregion auszuschneiden. Leer lassen (oder ALL klicken) = 100 % der Datei ohne Zuschnitt.",
+    tip_iso_backend: "Engine zum Schreiben der ISO-9660-Datei. auto nutzt xorriso falls vorhanden und sonst den eingebauten Python-Writer ohne Zusatzprogramme (identisches Ergebnis).",
+    tip_output_dir: "Zielordner für die fertigen .iso/.img-Dateien sowie temporäre Arbeitsdaten (lässt C:\\Temp auf Windows sauber).",
+    tip_output_name: "Dateiname ohne Endung (z. B. rlp_karte -> rlp_karte.iso). Leer lassen, um automatisch den Namen der Eingabedatei zu verwenden.",
+    tip_sd_fat: "Größe von Partition 1 (FAT16) für MP3-Musik auf der SD-Karte. Die Kartendaten landen automatisch dahinter in Partition 2 (Typ 0x96).",
+    tip_routing: "Erzeugt den mehrstufigen Routing-Graphen (REGION.KWI) inkl. Tempolimits, Einbahnstraßen und Kreisverkehren. Ohne Haken entsteht eine reine Anzeigekarte.",
+    tip_search: "Erstellt Orts-, Straßen- und Hausnummern-Suchindizes (IDX) für die RNS-E-Zieleingabe. Benötigt den Routing-Graph.",
+    tip_pois: "Fügt Autobahn-/Bundesstraßenschilder (z. B. A61, B41) sowie Sonderziele (Tankstellen, Parkplätze, Kliniken, Restaurants, Hotels usw.) hinzu.",
+    tip_compress: "Komprimiert die KIWI-Dateien per 05.CMP EXPBPE (~50 % kleineres Image). Empfohlen für große Bundesländer/Länder oder Single-Layer-DVDs; dauert beim Bauen etwas länger.",
+    tip_voice: "Erzeugt lizenzfreie gesprochene Navigationsansagen (VOICEDAT.KWI). Optional: ohne Haken funktionieren Karte, Routing und Pfeile trotzdem normal (stumm).",
+    tip_voice_engine: "Piper CPU läuft schnell auf jeder CPU (~1 Min). Qwen3 GPU nutzt CUDA/ROCm für sehr natürliche Stimmen oder 3-Sekunden-Stimmklonen. Eigene WAVs packt eigene nummerierte .wav-Dateien. Cache-Paket nutzt ein bereits gebautes Paket sofort wieder.",
+    tip_v_scope: "Kern deckt alle üblichen Fahrmanöver ab (~126 Ansagen, schnell). Vollständig erzeugt den kompletten RNS-E-Satz (~597 Ansagen).",
+    tip_v_prompt: "Freitext-Beschreibung von Klangfarbe, Alter und Sprechstil für Qwen3 VoiceDesign (z. B. ruhige, klare Studio-Navigationsstimme).",
+    tip_v_clone: "Saubere 3–10 Sekunden WAV-Aufnahme einer beliebigen Stimme hochladen, um sie lokal mit Qwen3 Base zu klonen.",
+    tip_v_wavdir: "Ordner mit eigenen WAV-Dateien benannt nach RNS-E-Phrase-ID (z. B. 140001.wav). Werden automatisch auf 18,9 kHz XA ADPCM konvertiert.",
+    tip_v_pack: "Bereits erzeugtes VOICEDAT.KWI-Sprachpaket direkt aus dem Cache übernehmen, ohne TTS neu laufen zu lassen.",
+    tip_v_sim: "Spielt die Hörprobe durch den echten 18,9 kHz CD-ROM XA ADPCM-Codec ab, damit du genau hörst, wie es im Auto klingt."
   }
 };
 
@@ -2665,11 +3001,85 @@ function applyLang(lang) {
     const k = el.getAttribute("data-i18n");
     if (dict[k]) el.textContent = dict[k];
   });
+  $("bbox-input").placeholder = dict.bbox_placeholder;
+  $("output-name").placeholder = dict.output_name_placeholder;
   $("bbox-canvas").setAttribute("aria-label", dict.map_title);
   $("map-zoom-in").setAttribute("aria-label", dict.map_zoom_in);
   $("map-zoom-out").setAttribute("aria-label", dict.map_zoom_out);
+  refreshOpenHelpTip();
   renderPresets();
   renderVoice();
+}
+
+let activeTipBtn = null;
+let pinnedTipBtn = null;
+
+function positionHelpTip(btn) {
+  const pop = $("help-popover");
+  if (!pop || pop.hidden || !btn) return;
+  const r = btn.getBoundingClientRect();
+  const pw = pop.offsetWidth || 280;
+  const ph = pop.offsetHeight || 60;
+  const pad = 10;
+  let left = r.left + r.width / 2 - pw / 2;
+  left = Math.max(pad, Math.min(window.innerWidth - pw - pad, left));
+  let top = r.top - ph - 8;
+  if (top < pad) top = r.bottom + 8;
+  top = Math.max(pad, Math.min(window.innerHeight - ph - pad, top));
+  pop.style.left = Math.round(left) + "px";
+  pop.style.top = Math.round(top) + "px";
+}
+
+function showHelpTip(btn, pin) {
+  const pop = $("help-popover");
+  if (!pop || !btn) return;
+  const key = btn.getAttribute("data-tip");
+  const text = (I18N[currentLang] && I18N[currentLang][key]) || (I18N.en && I18N.en[key]) || "";
+  if (!text) return;
+  if (activeTipBtn && activeTipBtn !== btn) activeTipBtn.setAttribute("aria-expanded", "false");
+  activeTipBtn = btn;
+  if (pin) pinnedTipBtn = btn;
+  btn.setAttribute("aria-expanded", "true");
+  pop.textContent = text;
+  pop.hidden = false;
+  positionHelpTip(btn);
+}
+
+function hideHelpTip(force) {
+  if (!force && pinnedTipBtn) return;
+  const pop = $("help-popover");
+  if (activeTipBtn) activeTipBtn.setAttribute("aria-expanded", "false");
+  activeTipBtn = null;
+  pinnedTipBtn = null;
+  if (pop) pop.hidden = true;
+}
+
+function refreshOpenHelpTip() {
+  if (activeTipBtn) showHelpTip(activeTipBtn, pinnedTipBtn === activeTipBtn);
+}
+
+function initHelpTips() {
+  document.querySelectorAll(".help-tip[data-tip]").forEach((btn) => {
+    btn.setAttribute("aria-expanded", "false");
+    btn.addEventListener("mouseenter", () => { if (!pinnedTipBtn) showHelpTip(btn, false); });
+    btn.addEventListener("mouseleave", () => { if (!pinnedTipBtn) hideHelpTip(false); });
+    btn.addEventListener("focus", () => { if (!pinnedTipBtn) showHelpTip(btn, false); });
+    btn.addEventListener("blur", () => { if (!pinnedTipBtn) hideHelpTip(false); });
+    btn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (pinnedTipBtn === btn) hideHelpTip(true);
+      else showHelpTip(btn, true);
+    });
+  });
+  document.addEventListener("click", (e) => {
+    if (!pinnedTipBtn) return;
+    const pop = $("help-popover");
+    if (pop && !pop.contains(e.target) && !e.target.closest(".help-tip")) hideHelpTip(true);
+  });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && activeTipBtn) hideHelpTip(true); });
+  window.addEventListener("resize", () => { if (activeTipBtn) positionHelpTip(activeTipBtn); });
+  window.addEventListener("scroll", () => { if (activeTipBtn) positionHelpTip(activeTipBtn); }, true);
 }
 
 function renderPresets() {
@@ -3227,14 +3637,54 @@ function initVoice() {
   $("voice-setup").addEventListener("click", setupVoice);
 }
 
+const BIG_UPLOAD_BYTES = 200 * 1024 * 1024;
+let bigFile = null;
+
+function offerUpload(file) {
+  if (!file) return;
+  bigFile = file.size > BIG_UPLOAD_BYTES ? file : null;
+  $("upload-anyway").classList.toggle("hidden", !bigFile);
+  if (!bigFile) {
+    uploadSelectedFile(file);
+    return;
+  }
+  $("upload-status").textContent = I18N[currentLang].big_file.replace("{name}", file.name).replace("{size}", fmtBytes(file.size));
+}
+
+async function browseLocalFile() {
+  $("browse-btn").disabled = true;
+  $("upload-status").textContent = I18N[currentLang].browse_wait;
+  try {
+    const res = await fetch("/api/browse", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Browse failed");
+    if (data.path) {
+      uploadedFile = null;
+      bigFile = null;
+      $("upload-anyway").classList.add("hidden");
+      $("input-path").value = data.path;
+      $("output-name").placeholder = data.path.split(/[\\/]/).pop().replace(/\.(osm\.pbf|pbf|gpkg)$/i, "");
+      document.querySelectorAll("#fixtures-list .fx-chip").forEach((b) => b.classList.remove("active"));
+      updateReadyPreview();
+    }
+    $("upload-status").textContent = data.path ? data.path.split(/[\\/]/).pop() + " (" + fmtBytes(data.size_bytes) + ")" : I18N[currentLang].drop_hint;
+  } catch (err) {
+    $("upload-status").textContent = err.message;
+  } finally {
+    $("browse-btn").disabled = false;
+  }
+}
+
 async function uploadSelectedFile(file) {
   if (!file) return;
+  bigFile = null;
+  $("upload-anyway").classList.add("hidden");
   $("upload-status").textContent = "Uploading " + file.name + " (" + fmtBytes(file.size) + ")...";
   $("error-box").style.display = "none";
   try {
     const res = await fetch("/api/upload", {
       method: "POST",
-      headers: { "X-Filename": file.name },
+      headers: { "X-Filename": file.name, "X-Output-Dir": encodeURIComponent($("output-dir").value.trim()) },
       body: file
     });
     const data = await res.json();
@@ -3296,6 +3746,12 @@ function updateJobUI(snap) {
 
   $("start-btn").disabled = running;
   $("cancel-btn").disabled = !running;
+
+  if (!running && snap.kind !== "setup" && uploadedFile) {
+    uploadedFile = null;
+    $("input-path").value = "";
+    $("upload-status").textContent = I18N[currentLang].upload_done;
+  }
 
   if (snap.kind === "setup") {
     if (!running) loadVoiceStatus();
@@ -3442,6 +3898,7 @@ document.addEventListener("DOMContentLoaded", () => {
   loadDefaults();
   initMap();
   initVoice();
+  initHelpTips();
   $("lang-toggle").addEventListener("click", () => applyLang(currentLang === "en" ? "de" : "en"));
 
   document.querySelectorAll("#format-seg .chev-btn").forEach((btn) => {
@@ -3475,14 +3932,16 @@ document.addEventListener("DOMContentLoaded", () => {
   const dz = $("dropzone");
   const fi = $("file-input");
   $("upload-btn").addEventListener("click", () => fi.click());
-  fi.addEventListener("change", () => uploadSelectedFile(fi.files[0]));
+  fi.addEventListener("change", () => { offerUpload(fi.files[0]); fi.value = ""; });
+  $("browse-btn").addEventListener("click", browseLocalFile);
+  $("upload-anyway").addEventListener("click", () => uploadSelectedFile(bigFile));
   dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("dragover"); });
   dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
   dz.addEventListener("drop", (e) => {
     e.preventDefault();
     dz.classList.remove("dragover");
     if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) {
-      uploadSelectedFile(e.dataTransfer.files[0]);
+      offerUpload(e.dataTransfer.files[0]);
     }
   });
 

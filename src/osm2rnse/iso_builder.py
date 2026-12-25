@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import shutil
 import subprocess
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -15,7 +14,9 @@ from osm2rnse.compress_bpe import (
     compress_file_expbpe,
 )
 from osm2rnse.iso_pure import build_pure_iso
+from osm2rnse.parallel import WorkerPool
 from osm2rnse.voice_writer import link_voicedat
+from osm2rnse.workdir import work_dir
 
 IsoBackend = Literal["auto", "xorriso", "pure"]
 
@@ -68,7 +69,7 @@ def _add_voicedat(
 def compress_disc_files(
     alldata_bytes: bytes,
     extra_files: dict[str, bytes] | None = None,
-    workers: int | None = None,
+    pool: WorkerPool | None = None,
     voicedat_bytes: bytes | None = None,
 ) -> tuple[bytes, dict[str, bytes], CompressionStats]:
     """Compress ALLDATA, REGION, INDEXDAT, VOICEDAT.KWI, and IDX/*.IDX with EXPBPE + 05.CMP."""
@@ -77,7 +78,7 @@ def compress_disc_files(
     cmp_entries: list[CompressedFileData] = []
     file_stats: list[CompressionFileStat] = []
 
-    ad_res = compress_file_expbpe("ALLDATA.KWI", alldata_bytes, workers=workers)
+    ad_res = compress_file_expbpe("ALLDATA.KWI", alldata_bytes, pool=pool)
     cmp_entries.append(ad_res)
     file_stats.append(
         CompressionFileStat(
@@ -94,7 +95,7 @@ def compress_disc_files(
         for rel_path, raw in sorted(extra_files.items()):
             clean = rel_path.lstrip("/")
             if _is_compressible_kiwi_file(clean):
-                res = compress_file_expbpe(clean, raw, workers=workers)
+                res = compress_file_expbpe(clean, raw, pool=pool)
                 cmp_entries.append(res)
                 out_extra[clean] = res.data
                 file_stats.append(
@@ -216,7 +217,7 @@ def build_iso(
             shutil.rmtree(kd)
         _populate_and_run(kd)
     else:
-        with tempfile.TemporaryDirectory(prefix="osm2rnse_iso_") as tmp:
-            _populate_and_run(Path(tmp))
+        with work_dir(out_path.parent) as tmp:
+            _populate_and_run(tmp)
 
     return out_path

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections import Counter
 from typing import NamedTuple
 
@@ -41,19 +42,58 @@ _BOUNDS = {
 }
 
 
-def _inside(lon: float, lat: float, ring: tuple[tuple[float, float], ...]) -> bool:
-    hit = False
+_CELL = 0.05  # degrees
+
+
+def _cell(lon: float, lat: float) -> tuple[int, int]:
+    return math.floor(lon / _CELL), math.floor(lat / _CELL)
+
+
+def _edges_by_row(ring: tuple[tuple[float, float], ...]) -> dict[int, list[tuple[float, float, float, float]]]:
+    """Group the edges of a border by the grid rows they cross."""
+    out: dict[int, list[tuple[float, float, float, float]]] = {}
     for (x0, y0), (x1, y1) in zip(ring, ring[1:] + ring[:1]):
+        for row in range(_cell(0.0, min(y0, y1))[1], _cell(0.0, max(y0, y1))[1] + 1):
+            out.setdefault(row, []).append((x0, y0, x1, y1))
+    return out
+
+
+_EDGES = {iso: _edges_by_row(ring) for iso, ring in COUNTRY_BORDERS.items()}
+
+
+def _inside(lon: float, lat: float, iso: str) -> bool:
+    hit = False
+    for x0, y0, x1, y1 in _EDGES[iso].get(_cell(lon, lat)[1], ()):
         if (y0 > lat) != (y1 > lat) and lon < x0 + (lat - y0) * (x1 - x0) / (y1 - y0):
             hit = not hit
     return hit
 
 
+def _border_cells() -> set[tuple[int, int]]:
+    """Return every grid cell that a border may pass through."""
+    out: set[tuple[int, int]] = set()
+    for ring in COUNTRY_BORDERS.values():
+        for (x0, y0), (x1, y1) in zip(ring, ring[1:] + ring[:1]):
+            cx0, cy0 = _cell(min(x0, x1), min(y0, y1))
+            cx1, cy1 = _cell(max(x0, x1), max(y0, y1))
+            out.update((cx, cy) for cx in range(cx0, cx1 + 1) for cy in range(cy0, cy1 + 1))
+    return out
+
+
+_BORDER_CELLS = _border_cells()
+_inland: dict[tuple[int, int], str] = {}  # cells away from borders lie in one country as a whole
+
+
 def country_at(lon: float, lat: float) -> str:
     """Return the ISO code of the supported country at a place, else of the one with the nearest border."""
-    for iso, ring in COUNTRY_BORDERS.items():
+    cell = _cell(lon, lat)
+    if cell in _inland:
+        return _inland[cell]
+    for iso in COUNTRY_BORDERS:
         x0, y0, x1, y1 = _BOUNDS[iso]
-        if x0 <= lon <= x1 and y0 <= lat <= y1 and _inside(lon, lat, ring):
+        if x0 <= lon <= x1 and y0 <= lat <= y1 and _inside(lon, lat, iso):
+            if cell not in _BORDER_CELLS:
+                _inland[cell] = iso
             return iso
     return min(COUNTRY_BORDERS, key=lambda iso: min((x - lon) ** 2 + (y - lat) ** 2 for x, y in COUNTRY_BORDERS[iso]))
 

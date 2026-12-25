@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import os
 import struct
 from collections import Counter
-from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from typing import Sequence
+
+from osm2rnse.parallel import WorkerPool
 
 SECTOR_SIZE = 2048
 BCMP_BLOCK_SIZE = 65536
@@ -234,7 +234,7 @@ def compress_file_expbpe(
     name: str,
     raw_data: bytes,
     subchunk_size: int = DEFAULT_SUBCHUNK_SIZE,
-    workers: int | None = None,
+    pool: WorkerPool | None = None,
     pad_if_64k_multiple: bool = True,
 ) -> CompressedFileData:
     """Compress a file into 2048-B sector-aligned 64-KiB EXPBPE blocks for 05.CMP/BCMP."""
@@ -255,25 +255,9 @@ def compress_file_expbpe(
     if pad_if_64k_multiple and len(payload) % BCMP_BLOCK_SIZE == 0:
         payload = payload + (b"\x00" * SECTOR_SIZE)
 
-    blocks = [
-        payload[off : off + BCMP_BLOCK_SIZE]
-        for off in range(0, len(payload), BCMP_BLOCK_SIZE)
-    ]
-
-    if workers is None:
-        workers = min(len(blocks), os.cpu_count() or 1)
-
-    comp_blocks: list[bytes]
-    if len(blocks) >= 8 and workers > 1:
-        try:
-            with ProcessPoolExecutor(max_workers=workers) as pool:
-                comp_blocks = list(
-                    pool.map(_compress_block_worker, [(blk, subchunk_size) for blk in blocks])
-                )
-        except (OSError, PermissionError):
-            comp_blocks = [compress_expbpe_block(blk, subchunk_size=subchunk_size) for blk in blocks]
-    else:
-        comp_blocks = [compress_expbpe_block(blk, subchunk_size=subchunk_size) for blk in blocks]
+    offsets = range(0, len(payload), BCMP_BLOCK_SIZE)
+    tasks = ((payload[off : off + BCMP_BLOCK_SIZE], subchunk_size) for off in offsets)
+    comp_blocks: list[bytes] = list((pool or WorkerPool(1)).map(_compress_block_worker, tasks))
 
     # BCMP stores u16 compressed byte size per block; fall back to uncompressed if any exceeds 65535
     if any(len(cb) > MAX_COMP_BLOCK_BYTES or len(cb) == 0 for cb in comp_blocks):
@@ -306,8 +290,8 @@ def compress_file_expbpe(
         compressed=True,
         data=bytes(out_stream),
         uncomp_bytes=len(payload),
-        n_blocks=len(blocks),
-        last_block_bytes=len(blocks[-1]),
+        n_blocks=len(offsets),
+        last_block_bytes=len(payload) - offsets[-1],
         block_sector_offsets=tuple(sec_offsets),
         block_comp_sizes=tuple(comp_sizes),
     )

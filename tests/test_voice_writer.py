@@ -197,7 +197,7 @@ def _unpack(cmp_table: bytes, name: bytes, packed: bytes) -> bytes:
 def test_05_cmp_covers_voicedat() -> None:
     voice = vw.build_voicedat_kwi({0x140001 + i: vw.encode_adpcm(_tone(200 * (i + 1), 30000)) for i in range(8)})
     assert len(voice) > 65536
-    ad, extra, stats = compress_disc_files(_alldata(), {"IDX/A.IDX": b"x" * 5000}, workers=1, voicedat_bytes=voice)
+    ad, extra, stats = compress_disc_files(_alldata(), {"IDX/A.IDX": b"x" * 5000}, voicedat_bytes=voice)
     assert {s.name for s in stats.files} == {"ALLDATA.KWI", "IDX/A.IDX", "VOICEDAT.KWI"}
     assert _unpack(extra["05.CMP"], b"VOICEDAT.KWI", extra["VOICEDAT.KWI"]) == voice
     assert _unpack(extra["05.CMP"], b"ALLDATA.KWI", ad) == vw.link_voicedat(_alldata(), voice)

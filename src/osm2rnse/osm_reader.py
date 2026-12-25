@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import marshal
+import math
 import re
 import sqlite3
 import struct
+import sys
 import zlib
 from array import array
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
+from collections.abc import Callable, Container, Iterator, Sequence
 from dataclasses import dataclass, field, replace
-import math
+from itertools import accumulate
 from pathlib import Path
-from typing import BinaryIO, Iterator
+from typing import Any
+
+from osm2rnse.parallel import LonLatArray, WorkerPool, chunked, shared_view
 
 # Highway classes mapped to RNS-E road hierarchy (car-navigable + major service)
 SUPPORTED_HIGHWAYS = frozenset(
@@ -47,7 +53,7 @@ BBox = tuple[float, float, float, float]  # (min_lon, min_lat, max_lon, max_lat)
 
 @dataclass(slots=True)
 class RoadFeature:
-    coords: list[tuple[float, float]]
+    coords: Sequence[tuple[float, float]]
     highway: str
     name: str | None = None
     ref: str | None = None
@@ -60,14 +66,14 @@ class RoadFeature:
 
 @dataclass(slots=True)
 class BackgroundLineFeature:
-    coords: list[tuple[float, float]]
+    coords: Sequence[tuple[float, float]]
     kind: str  # "railway", "river", "canal", "stream"
     name: str | None = None
 
 
 @dataclass(slots=True)
 class PolygonFeature:
-    rings: list[list[tuple[float, float]]]
+    rings: list[Sequence[tuple[float, float]]]
     kind: str  # "water", "riverbank", "residential", "industrial", "commercial", "forest", "park"
     name: str | None = None
 
@@ -316,7 +322,7 @@ def drop_customer_parking(pois: list[PoiFeature], radius_m: float = 150.0) -> li
     ]
 
 
-def _bbox_intersects(coords: list[tuple[float, float]], bbox: BBox) -> bool:
+def _bbox_intersects(coords: Sequence[tuple[float, float]], bbox: BBox) -> bool:
     min_lon, min_lat, max_lon, max_lat = bbox
     xs = [p[0] for p in coords]
     ys = [p[1] for p in coords]
@@ -907,61 +913,41 @@ _NODE_KV_KEYS = (
 )
 
 
-def _read_blob_payload_at(f: BinaryIO, offset: int, datasize: int) -> tuple[str, bytes]:
-    f.seek(offset)
-    blob_bytes = f.read(datasize)
-    raw_data = b""
-    zlib_data = b""
-    for fnum, wtype, val in _iter_pb_fields(blob_bytes):
+def _blob_payload(blob: bytes) -> bytes:
+    for fnum, wtype, val in _iter_pb_fields(blob):
         if fnum == 1 and wtype == 2:
-            raw_data = bytes(val)  # type: ignore[arg-type]
-        elif fnum == 3 and wtype == 2:
-            zlib_data = bytes(val)  # type: ignore[arg-type]
-    if zlib_data:
-        return "zlib", zlib.decompress(zlib_data)
-    if raw_data:
-        return "raw", raw_data
+            return bytes(val)  # type: ignore[arg-type]
+        if fnum == 3 and wtype == 2:
+            return zlib.decompress(val)  # type: ignore[arg-type]
     raise ValueError("Unsupported PBF Blob compression")
 
 
-def _iter_pbf_blobs_with_loc(path: Path) -> Iterator[tuple[str, int, int, bytes]]:
+def _list_blobs(path: Path) -> list[tuple[str, int, int]]:
+    """Return (type, offset, size) of every blob without reading the blobs."""
+    out: list[tuple[str, int, int]] = []
     with path.open("rb") as f:
-        while True:
-            hdr_len_raw = f.read(4)
-            if not hdr_len_raw:
-                break
+        while hdr_len_raw := f.read(4):
             if len(hdr_len_raw) < 4:
                 raise ValueError("Truncated PBF BlobHeader length")
-            hdr_len = struct.unpack(">I", hdr_len_raw)[0]
-            hdr_bytes = f.read(hdr_len)
-            blob_type = ""
-            datasize = 0
+            hdr_bytes = f.read(struct.unpack(">I", hdr_len_raw)[0])
+            blob_type, datasize = "", 0
             for fnum, wtype, val in _iter_pb_fields(hdr_bytes):
                 if fnum == 1 and wtype == 2:
                     blob_type = bytes(val).decode("utf-8")  # type: ignore[arg-type]
                 elif fnum == 3 and wtype == 0:
                     datasize = int(val)  # type: ignore[arg-type]
-            blob_offset = f.tell()
-            blob_bytes = f.read(datasize)
-            raw_data = b""
-            zlib_data = b""
-            for fnum, wtype, val in _iter_pb_fields(blob_bytes):
-                if fnum == 1 and wtype == 2:
-                    raw_data = bytes(val)  # type: ignore[arg-type]
-                elif fnum == 3 and wtype == 2:
-                    zlib_data = bytes(val)  # type: ignore[arg-type]
-            if zlib_data:
-                payload = zlib.decompress(zlib_data)
-            elif raw_data:
-                payload = raw_data
-            else:
-                raise ValueError(f"Unsupported PBF Blob compression in {blob_type}")
-            yield blob_type, blob_offset, datasize, payload
+            out.append((blob_type, f.tell(), datasize))
+            f.seek(datasize, 1)
+    return out
 
 
-def _iter_pbf_blobs(path: Path) -> Iterator[tuple[str, bytes]]:
-    for blob_type, _off, _sz, payload in _iter_pbf_blobs_with_loc(path):
-        yield blob_type, payload
+def _read_blob(path: str, offset: int, size: int) -> bytes:
+    with open(path, "rb") as f:
+        f.seek(offset)
+        blob = f.read(size)
+    if len(blob) < size:
+        raise ValueError("Truncated PBF Blob")
+    return _blob_payload(blob)
 
 
 def _parse_stringtable(buf: memoryview) -> list[str]:
@@ -1056,523 +1042,472 @@ def _parse_pbf_block_header(payload: bytes) -> tuple[memoryview | None, list[mem
     return st_mv, groups, granularity, lat_offset, lon_offset
 
 
-def _scan_node_payload(
-    payload: bytes,
-    node_idx: dict[int, int],
-    node_lons: array,
-    node_lats: array,
-    places: list[PlaceFeature] | None,
-    bbox: BBox | None,
-    store_bbox: BBox | None,
-    needed_nodes: set[int] | None,
-    addresses: list[AddressPoint] | None = None,
-    pois: list[PoiFeature] | None = None,
-) -> tuple[int | None, int | None]:
-    """Extract needed or bbox-filtered nodes, place POIs, addr:housenumber points, and OSM POIs."""
-    st_mv, groups, granularity, lat_offset, lon_offset = _parse_pbf_block_header(payload)
-    st: list[str] = []
-    sid_to_key: dict[int, str] = {}
-    need_kv = False
-    if st_mv is not None and (places is not None or addresses is not None or pois is not None):
-        st = _parse_stringtable(st_mv)
-        st_index = {s: idx for idx, s in enumerate(st)}
-        sid_to_key = {
-            sid: k for sid, k in enumerate(st) if k in _NODE_KV_KEYS or (pois is not None and _POI_TAG_RE.match(k))
-        }
-        has_pl_keys = places is not None and "place" in st_index and "name" in st_index
-        has_ad_keys = addresses is not None and "addr:housenumber" in st_index and "addr:street" in st_index
-        has_poi_keys = pois is not None and any(
-            k in st_index for k in ("amenity", "tourism", "railway", "shop")
-        )
-        need_kv = has_pl_keys or has_ad_keys or has_poi_keys
-
-    scale = 1e-9
-    min_nid: int | None = None
-    max_nid: int | None = None
-    use_store_bbox = store_bbox is not None
-    if store_bbox is not None:
-        s_min_lon, s_min_lat, s_max_lon, s_max_lat = store_bbox
-        raw_min_lon = math.floor((s_min_lon * 1e9 - lon_offset) / granularity) - 1
-        raw_max_lon = math.ceil((s_max_lon * 1e9 - lon_offset) / granularity) + 1
-        raw_min_lat = math.floor((s_min_lat * 1e9 - lat_offset) / granularity) - 1
-        raw_max_lat = math.ceil((s_max_lat * 1e9 - lat_offset) / granularity) + 1
-    else:
-        raw_min_lon = raw_max_lon = raw_min_lat = raw_max_lat = 0
-
+def _iter_nodes(groups: list[memoryview], want_tags: bool) -> Iterator[tuple[list[int], list[int], list[int], list[int]]]:
+    """Yield (ids, raw lats, raw lons, dense key/value list) per node group; ids and coordinates are absolute."""
     for grp in groups:
+        plain: tuple[list[int], list[int], list[int], list[int]] = ([], [], [], [])
         for gf, gw, gv in _iter_pb_fields(grp):
             if gf == 1 and gw == 2:  # Node
-                nid = 0
-                nlat = 0
-                nlon = 0
+                nid = nlat = nlon = 0
                 keys: list[int] = []
                 vals: list[int] = []
                 for nf, nw, nv in _iter_pb_fields(gv):  # type: ignore[arg-type]
                     if nf == 1 and nw == 0:
-                        nid = int(nv)  # type: ignore[arg-type]
-                    elif nf == 2 and nw == 2 and need_kv:
+                        nid = _zigzag(int(nv))  # type: ignore[arg-type]
+                    elif nf == 2 and nw == 2 and want_tags:
                         keys = _unpack_varints(nv)  # type: ignore[arg-type]
-                    elif nf == 3 and nw == 2 and need_kv:
+                    elif nf == 3 and nw == 2 and want_tags:
                         vals = _unpack_varints(nv)  # type: ignore[arg-type]
                     elif nf == 8 and nw == 0:
                         nlat = _zigzag(int(nv))  # type: ignore[arg-type]
                     elif nf == 9 and nw == 0:
                         nlon = _zigzag(int(nv))  # type: ignore[arg-type]
-                if min_nid is None or nid < min_nid:
-                    min_nid = nid
-                if max_nid is None or nid > max_nid:
-                    max_nid = nid
-                in_store = use_store_bbox and (
-                    raw_min_lon <= nlon <= raw_max_lon and raw_min_lat <= nlat <= raw_max_lat
-                )
-                in_needed = needed_nodes is not None and nid in needed_nodes
-                has_kv = need_kv and bool(keys)
-                if not in_store and not in_needed and not has_kv:
-                    continue
-                lat_d = (lat_offset + granularity * nlat) * scale
-                lon_d = (lon_offset + granularity * nlon) * scale
-                if (in_store or in_needed) and nid not in node_idx:
-                    node_idx[nid] = len(node_lons)
-                    node_lons.append(lon_d)
-                    node_lats.append(lat_d)
-                if has_kv:
-                    ntags: dict[str, str] = {}
-                    for k_sid, v_sid in zip(keys, vals):
-                        k_name = sid_to_key.get(k_sid)
-                        if k_name is not None and v_sid < len(st):
-                            ntags[k_name] = st[v_sid]
-                    in_bb = not bbox or (bbox[0] <= lon_d <= bbox[2] and bbox[1] <= lat_d <= bbox[3])
-                    if in_bb:
-                        pl_val = ntags.get("place")
-                        nm_val = ntags.get("name")
-                        if places is not None and pl_val in SUPPORTED_PLACES and nm_val:
-                            places.append(PlaceFeature(lon=lon_d, lat=lat_d, name=nm_val, place=pl_val))
-                        hn_val = ntags.get("addr:housenumber")
-                        st_val = ntags.get("addr:street")
-                        if addresses is not None and hn_val and st_val:
-                            addresses.append(
-                                AddressPoint(
-                                    lon=lon_d,
-                                    lat=lat_d,
-                                    street=st_val,
-                                    housenumber=hn_val,
-                                    postcode=ntags.get("addr:postcode"),
-                                )
-                            )
-                        if pois is not None:
-                            poi_info = _classify_poi(ntags)
-                            if poi_info is not None:
-                                ctgy, pname, paddr, ptel = poi_info
-                                pois.append(
-                                    PoiFeature(lon=lon_d, lat=lat_d, name=pname, ctgy=ctgy, address=paddr, phone=ptel)
-                                )
-
+                plain[0].append(nid)
+                plain[1].append(nlat)
+                plain[2].append(nlon)
+                plain[3].extend([v for pair in zip(keys, vals) for v in pair] + [0])
             elif gf == 2 and gw == 2:  # DenseNodes
-                ids_d: list[int] = []
-                lats_d: list[int] = []
-                lons_d: list[int] = []
-                kvs: list[int] = []
+                dense: dict[int, list[int]] = {}
                 for df, dw, dv in _iter_pb_fields(gv):  # type: ignore[arg-type]
-                    if df == 1 and dw == 2:
-                        ids_d = _unpack_svarints(dv)  # type: ignore[arg-type]
-                    elif df == 8 and dw == 2:
-                        lats_d = _unpack_svarints(dv)  # type: ignore[arg-type]
-                    elif df == 9 and dw == 2:
-                        lons_d = _unpack_svarints(dv)  # type: ignore[arg-type]
-                    elif df == 10 and dw == 2 and need_kv:
-                        kvs = _unpack_varints(dv)  # type: ignore[arg-type]
-
-                nid = 0
-                nlat = 0
-                nlon = 0
-                kv_idx = 0
-                check_kvs = need_kv and bool(kvs)
-                kv_len = len(kvs)
-                for di, dlat, dlon in zip(ids_d, lats_d, lons_d):
-                    nid += di
-                    nlat += dlat
-                    nlon += dlon
-                    if min_nid is None or nid < min_nid:
-                        min_nid = nid
-                    if max_nid is None or nid > max_nid:
-                        max_nid = nid
-                    in_store = use_store_bbox and (
-                        raw_min_lon <= nlon <= raw_max_lon and raw_min_lat <= nlat <= raw_max_lat
-                    )
-                    in_needed = needed_nodes is not None and nid in needed_nodes
-                    if in_store or in_needed:
-                        lat_d = (lat_offset + granularity * nlat) * scale
-                        lon_d = (lon_offset + granularity * nlon) * scale
-                        if nid not in node_idx:
-                            node_idx[nid] = len(node_lons)
-                            node_lons.append(lon_d)
-                            node_lats.append(lat_d)
-                    if check_kvs and kv_idx < kv_len:
-                        dtags: dict[str, str] = {}
-                        while kv_idx < kv_len:
-                            k_sid = kvs[kv_idx]
-                            kv_idx += 1
-                            if k_sid == 0 or kv_idx >= kv_len:
-                                break
-                            v_sid = kvs[kv_idx]
-                            kv_idx += 1
-                            k_name = sid_to_key.get(k_sid)
-                            if k_name is not None and v_sid < len(st):
-                                dtags[k_name] = st[v_sid]
-                        if dtags:
-                            pl_val = dtags.get("place")
-                            nm_val = dtags.get("name")
-                            has_pl = places is not None and pl_val in SUPPORTED_PLACES and bool(nm_val)
-                            hn_val = dtags.get("addr:housenumber")
-                            st_val = dtags.get("addr:street")
-                            has_ad = addresses is not None and bool(hn_val) and bool(st_val)
-                            poi_info = _classify_poi(dtags) if pois is not None else None
-                            if has_pl or has_ad or poi_info is not None:
-                                lat_d = (lat_offset + granularity * nlat) * scale
-                                lon_d = (lon_offset + granularity * nlon) * scale
-                                if not bbox or (bbox[0] <= lon_d <= bbox[2] and bbox[1] <= lat_d <= bbox[3]):
-                                    if has_pl:
-                                        places.append(PlaceFeature(lon=lon_d, lat=lat_d, name=nm_val, place=pl_val))  # type: ignore[arg-type]
-                                    if has_ad:
-                                        addresses.append(
-                                            AddressPoint(
-                                                lon=lon_d,
-                                                lat=lat_d,
-                                                street=st_val,  # type: ignore[arg-type]
-                                                housenumber=hn_val,  # type: ignore[arg-type]
-                                                postcode=dtags.get("addr:postcode"),
-                                            )
-                                        )
-                                    if poi_info is not None and pois is not None:
-                                        ctgy, pname, paddr, ptel = poi_info
-                                        pois.append(
-                                            PoiFeature(lon=lon_d, lat=lat_d, name=pname, ctgy=ctgy, address=paddr, phone=ptel)
-                                        )
-    return min_nid, max_nid
+                    if dw == 2 and df in (1, 8, 9):
+                        dense[df] = list(accumulate(_unpack_svarints(dv)))  # type: ignore[arg-type]
+                    elif dw == 2 and df == 10 and want_tags:
+                        dense[df] = _unpack_varints(dv)  # type: ignore[arg-type]
+                yield dense.get(1, []), dense.get(8, []), dense.get(9, []), dense.get(10, [])
+        if plain[0]:
+            yield plain
 
 
-def read_pbf(path: Path, bbox: BBox | None = None) -> OsmDataset:
-    """Read OSM features from an .osm.pbf file using streaming & early bbox filtering."""
-    header_bbox: BBox | None = None
+def _inside(lon: float, lat: float, bbox: BBox | None) -> bool:
+    return bbox is None or (bbox[0] <= lon <= bbox[2] and bbox[1] <= lat <= bbox[3])
 
-    # Pass 1: Read Relations & OSMHeader bbox (and stream-filter Nodes immediately if bbox is active)
-    mp_relations: list[tuple[str, str | None, list[int]]] = []
-    needed_rel_ways: set[int] = set()
-    node_blob_locs: list[tuple[int, int]] = []
-    node_blob_ranges: list[tuple[int, int, int, int]] = []
-    way_blob_locs: list[tuple[int, int]] = []
 
-    node_idx: dict[int, int] = {}
-    node_lons = array("d")
-    node_lats = array("d")
-    places: list[PlaceFeature] = []
-    addresses: list[AddressPoint] = []
-    pois: list[PoiFeature] = []
-    store_bbox: BBox | None = None
-    if bbox is not None:
-        pad = 0.05
-        store_bbox = (bbox[0] - pad, bbox[1] - pad, bbox[2] + pad, bbox[3] + pad)
-
-    for btype, boff, bsz, payload in _iter_pbf_blobs_with_loc(path):
-        if btype == "OSMHeader":
-            header_bbox = _parse_header_bbox(payload)
-            continue
-        if btype != "OSMData":
-            continue
-        st_mv, groups, _g, _lao, _loo = _parse_pbf_block_header(payload)
-        has_nodes = False
-        has_ways = False
-        has_rels = False
-        for grp in groups:
-            for gf, gw, _gv in _iter_pb_fields(grp):
-                if (gf == 1 or gf == 2) and gw == 2:
-                    has_nodes = True
-                elif gf == 3 and gw == 2:
-                    has_ways = True
-                elif gf == 4 and gw == 2:
-                    has_rels = True
-        if has_nodes:
-            if bbox is not None:
-                mn, mx = _scan_node_payload(
-                    payload, node_idx, node_lons, node_lats, places, bbox, store_bbox, None, addresses, pois
-                )
-                if mn is not None and mx is not None:
-                    node_blob_ranges.append((boff, bsz, mn, mx))
-            else:
-                node_blob_locs.append((boff, bsz))
-        if has_ways:
-            way_blob_locs.append((boff, bsz))
-        if not has_rels or st_mv is None:
-            continue
-
-        st = _parse_stringtable(st_mv)
-        if "type" not in st:
-            continue
-        type_sid = st.index("type")
-        mp_sid = st.index("multipolygon") if "multipolygon" in st else -1
-        if mp_sid < 0:
-            continue
-
-        for grp in groups:
-            for gf, gw, gv in _iter_pb_fields(grp):
-                if gf == 4 and gw == 2:  # Relation
-                    keys: list[int] = []
-                    vals: list[int] = []
-                    roles: list[int] = []
-                    memids: list[int] = []
-                    mtypes: list[int] = []
-                    for rf, rw, rv in _iter_pb_fields(gv):  # type: ignore[arg-type]
-                        if rf == 2 and rw == 2:
-                            keys = _unpack_varints(rv)  # type: ignore[arg-type]
-                        elif rf == 3 and rw == 2:
-                            vals = _unpack_varints(rv)  # type: ignore[arg-type]
-                        elif rf == 8 and rw == 2:
-                            roles = _unpack_varints(rv)  # type: ignore[arg-type]
-                        elif rf == 9 and rw == 2:
-                            memids = _unpack_svarints(rv)  # type: ignore[arg-type]
-                        elif rf == 10 and rw == 2:
-                            mtypes = _unpack_varints(rv)  # type: ignore[arg-type]
-                    is_mp = False
-                    for k_sid, v_sid in zip(keys, vals):
-                        if k_sid == type_sid and v_sid == mp_sid:
-                            is_mp = True
-                            break
-                    if not is_mp:
-                        continue
-                    tags = {st[k]: st[v] for k, v in zip(keys, vals) if k < len(st) and v < len(st)}
-                    pkind = _classify_polygon(tags)
-                    if not pkind:
-                        continue
-                    outer_ways: list[int] = []
-                    mid = 0
-                    for r_sid, dm, mt in zip(roles, memids, mtypes):
-                        mid += dm
-                        if mt == 1:  # WAY
-                            role = st[r_sid] if r_sid < len(st) else ""
-                            if role in ("outer", ""):
-                                outer_ways.append(mid)
-                                needed_rel_ways.add(mid)
-                    if outer_ways:
-                        mp_relations.append((pkind, tags.get("name"), outer_ways))
-
-    raw_roads: list[tuple[list[int], str, str | None, str | None, int, bool, bool, int | None, bool]] = []
-    raw_bg_lines: list[tuple[list[int], str, str | None]] = []
-    raw_poly_ways: list[tuple[list[int], str, str | None]] = []
-    raw_addr_ways: list[tuple[list[int], str, str, str | None]] = []
-    raw_poi_ways: list[tuple[list[int], int, str, str | None, str | None]] = []
-    way_refs_by_id: dict[int, list[int]] = {}
-
-    with path.open("rb") as f:
-        needed_nodes: set[int] = set()
-        missing_nodes: set[int] = set()
-
-        # Read Ways (only way_blob_locs)
-        for boff, bsz in way_blob_locs:
-            _enc, payload = _read_blob_payload_at(f, boff, bsz)
-            st_mv, groups, _g, _lao, _loo = _parse_pbf_block_header(payload)
-            if st_mv is None:
+def _parse_relations(groups: list[memoryview], st: list[str]) -> list[tuple[str, str | None, list[int]]]:
+    """Return (kind, name, outer way IDs) of the multipolygons that the map shows."""
+    out: list[tuple[str, str | None, list[int]]] = []
+    for grp in groups:
+        for gf, gw, gv in _iter_pb_fields(grp):
+            if gf != 4 or gw != 2:
                 continue
-            st = _parse_stringtable(st_mv)
-            relevant_ksids = {i for i, s in enumerate(st) if s in _WAY_FILTER_KEYS}
+            lists: dict[int, list[int]] = {}
+            for rf, rw, rv in _iter_pb_fields(gv):  # type: ignore[arg-type]
+                if rw == 2 and rf in (2, 3, 8, 10):
+                    lists[rf] = _unpack_varints(rv)  # type: ignore[arg-type]
+                elif rw == 2 and rf == 9:
+                    lists[rf] = list(accumulate(_unpack_svarints(rv)))  # type: ignore[arg-type]
+            tags = {st[k]: st[v] for k, v in zip(lists.get(2, ()), lists.get(3, ())) if k < len(st) and v < len(st)}
+            if tags.get("type") != "multipolygon" or not (kind := _classify_polygon(tags)):
+                continue
+            outer = [
+                mid
+                for r_sid, mid, mt in zip(lists.get(8, ()), lists.get(9, ()), lists.get(10, ()))
+                if mt == 1 and (st[r_sid] if r_sid < len(st) else "") in ("outer", "")
+            ]
+            if outer:
+                out.append((kind, tags.get("name"), outer))
+    return out
 
-            for grp in groups:
-                for gf, gw, gv in _iter_pb_fields(grp):
-                    if gf == 3 and gw == 2:  # Way
-                        wid = 0
-                        keys = []
-                        vals = []
-                        refs_delta: list[int] = []
-                        for wf, ww, wv in _iter_pb_fields(gv):  # type: ignore[arg-type]
-                            if wf == 1 and ww == 0:
-                                wid = int(wv)  # type: ignore[arg-type]
-                            elif wf == 2 and ww == 2:
-                                keys = _unpack_varints(wv)  # type: ignore[arg-type]
-                            elif wf == 3 and ww == 2:
-                                vals = _unpack_varints(wv)  # type: ignore[arg-type]
-                            elif wf == 8 and ww == 2:
-                                refs_delta = _unpack_svarints(wv)  # type: ignore[arg-type]
-                        if not refs_delta:
-                            continue
-                        is_rel_member = wid in needed_rel_ways
-                        if not is_rel_member and not any(k in relevant_ksids for k in keys):
-                            continue
 
-                        refs: list[int] = []
-                        acc = 0
-                        for dr in refs_delta:
-                            acc += dr
-                            refs.append(acc)
-
-                        if bbox is not None and not is_rel_member:
-                            if not any(r in node_idx for r in refs):
-                                continue
-
-                        tags = {st[k]: st[v] for k, v in zip(keys, vals) if k < len(st) and v < len(st)}
-
-                        hw = tags.get("highway")
-                        keep_way = False
-                        if hw in SUPPORTED_HIGHWAYS and len(refs) >= 2:
-                            raw_roads.append(
-                                (
-                                    refs,
-                                    hw,
-                                    tags.get("name"),
-                                    tags.get("ref"),
-                                    road_oneway(tags, hw),
-                                    _parse_bool_tag(tags.get("tunnel")),
-                                    _parse_bool_tag(tags.get("bridge")),
-                                    road_maxspeed(tags),
-                                    tags.get("junction") in _ROUNDABOUT,
-                                )
-                            )
-                            keep_way = True
-
-                        bg_kind = _classify_bg_line(tags)
-                        if bg_kind and len(refs) >= 2:
-                            raw_bg_lines.append((refs, bg_kind, tags.get("name")))
-                            keep_way = True
-
-                        if refs[0] == refs[-1] and len(refs) >= 4:
-                            pkind = _classify_polygon(tags)
-                            if pkind:
-                                raw_poly_ways.append((refs, pkind, tags.get("name")))
-                                keep_way = True
-
-                        hn_tag = tags.get("addr:housenumber")
-                        st_tag = tags.get("addr:street")
-                        if hn_tag and st_tag and len(refs) >= 3:
-                            raw_addr_ways.append((refs, st_tag, hn_tag, tags.get("addr:postcode")))
-                            keep_way = True
-
-                        if len(refs) >= 3:
-                            poi_info = _classify_poi(tags)
-                            if poi_info is not None:
-                                ctgy, pname, paddr, ptel = poi_info
-                                raw_poi_ways.append((refs, ctgy, pname, paddr, ptel))
-                                keep_way = True
-
-                        if is_rel_member:
-                            way_refs_by_id[wid] = refs
-                            if bbox is None:
-                                keep_way = True
-
-                        if keep_way:
-                            if bbox is None:
-                                needed_nodes.update(refs)
-                            else:
-                                for r in refs:
-                                    if r not in node_idx:
-                                        missing_nodes.add(r)
-
+def _scan_blob(task: tuple[str, int, int, BBox | None]) -> tuple[Any, ...]:
+    """First pass over one blob: node ID range, tagged nodes, IDs near the bbox, ways present, multipolygons."""
+    path, offset, size, bbox = task
+    st_mv, groups, granularity, lat_offset, lon_offset = _parse_pbf_block_header(_read_blob(path, offset, size))
+    kinds = {gf for grp in groups for gf, gw, _gv in _iter_pb_fields(grp) if gw == 2}
+    st = _parse_stringtable(st_mv) if st_mv is not None and kinds & {1, 2, 4} else []
+    relations = _parse_relations(groups, st) if 4 in kinds else []
+    id_range = None
+    near = array("q")
+    places: list[tuple] = []
+    addresses: list[tuple] = []
+    pois: list[tuple] = []
+    if kinds & {1, 2}:
+        keys = {sid: k for sid, k in enumerate(st) if k in _NODE_KV_KEYS or _POI_TAG_RE.match(k)}
+        want_tags = not {"place", "addr:housenumber", "amenity", "tourism", "railway", "shop"}.isdisjoint(st)
         if bbox is not None:
-            # Only fetch missing nodes for multipolygons that actually touch bbox
-            for _kind, _name, outer_wids in mp_relations:
-                touches = False
-                for wid in outer_wids:
-                    wrefs = way_refs_by_id.get(wid)
-                    if wrefs and any(r in node_idx for r in wrefs):
-                        touches = True
-                        break
-                if touches:
-                    for wid in outer_wids:
-                        wrefs = way_refs_by_id.get(wid)
-                        if wrefs:
-                            for r in wrefs:
-                                if r not in node_idx:
-                                    missing_nodes.add(r)
-
-        if bbox is None:
-            # Full-file mode: read only needed nodes from node_blob_locs
-            for boff, bsz in node_blob_locs:
-                _enc, payload = _read_blob_payload_at(f, boff, bsz)
-                _scan_node_payload(
-                    payload, node_idx, node_lons, node_lats, places, None, None, needed_nodes, addresses, pois
+            pad = 0.05
+            lon0 = math.floor(((bbox[0] - pad) * 1e9 - lon_offset) / granularity) - 1
+            lon1 = math.ceil(((bbox[2] + pad) * 1e9 - lon_offset) / granularity) + 1
+            lat0 = math.floor(((bbox[1] - pad) * 1e9 - lat_offset) / granularity) - 1
+            lat1 = math.ceil(((bbox[3] + pad) * 1e9 - lat_offset) / granularity) + 1
+        lo, hi = [], []
+        for ids, lats, lons, kvs in _iter_nodes(groups, want_tags):
+            if not ids:
+                continue
+            lo.append(min(ids))
+            hi.append(max(ids))
+            if bbox is not None:
+                near.extend(
+                    [n for n, y, x in zip(ids, lats, lons) if lon0 <= x <= lon1 and lat0 <= y <= lat1]
                 )
-        elif missing_nodes:
-            # Fetch only boundary endpoints outside padded_bbox from matching ID-range blobs
-            missing_sorted = sorted(missing_nodes)
-            n_miss = len(missing_sorted)
-            for boff, bsz, mn, mx in node_blob_ranges:
-                pos = bisect_left(missing_sorted, mn)
-                if pos >= n_miss or missing_sorted[pos] > mx:
+            pos, end = 0, len(kvs)
+            for y, x in zip(lats, lons):
+                if pos >= end:
+                    break
+                if kvs[pos] == 0:
+                    pos += 1
                     continue
-                _enc, payload = _read_blob_payload_at(f, boff, bsz)
-                _scan_node_payload(
-                    payload, node_idx, node_lons, node_lats, None, None, None, missing_nodes
+                tags: dict[str, str] = {}
+                while pos < end and kvs[pos]:
+                    key = keys.get(kvs[pos])
+                    if key is not None and pos + 1 < end and kvs[pos + 1] < len(st):
+                        tags[key] = st[kvs[pos + 1]]
+                    pos += 2
+                pos += 1
+                if not tags:
+                    continue
+                lat = (lat_offset + granularity * y) * 1e-9
+                lon = (lon_offset + granularity * x) * 1e-9
+                if not _inside(lon, lat, bbox):
+                    continue
+                name, place = tags.get("name"), tags.get("place")
+                if place in SUPPORTED_PLACES and name:
+                    places.append((lon, lat, name, place))
+                number, street = tags.get("addr:housenumber"), tags.get("addr:street")
+                if number and street:
+                    addresses.append((lon, lat, street, number, tags.get("addr:postcode")))
+                if (poi := _classify_poi(tags)) is not None:
+                    ctgy, pname, address, phone = poi
+                    pois.append((lon, lat, pname, ctgy, address, phone))
+        id_range = (min(lo), max(hi)) if lo else None
+    return id_range, 3 in kinds, near.tobytes(), places, addresses, pois, relations
+
+
+def _contains(ids: Any, value: int) -> bool:
+    pos = bisect_left(ids, value)
+    return pos < len(ids) and ids[pos] == value
+
+
+def _scan_ways(task: tuple[str, int, int, Any, Any]) -> tuple[bytes, bytes, list[tuple[int, bytes, bool]]]:
+    """Second pass over one blob: (marshalled map features with node IDs, node IDs they need, relation members).
+
+    ``near`` holds the sorted node IDs around the bbox (None = whole file), ``members`` the ways of multipolygons.
+    """
+    path, offset, size, near_handle, members_handle = task
+    near = None if near_handle is None else shared_view(near_handle)
+    members = shared_view(members_handle)
+    st_mv, groups, _g, _lao, _loo = _parse_pbf_block_header(_read_blob(path, offset, size))
+    st = _parse_stringtable(st_mv) if st_mv is not None else []
+    relevant = {i for i, s in enumerate(st) if s in _WAY_FILTER_KEYS}
+    roads: list[tuple] = []
+    bg_lines: list[tuple] = []
+    polygons: list[tuple] = []
+    addresses: list[tuple] = []
+    pois: list[tuple] = []
+    rel_ways: list[tuple[int, bytes, bool]] = []
+    needed: set[int] = set()
+    for grp in groups:
+        for gf, gw, gv in _iter_pb_fields(grp):
+            if gf != 3 or gw != 2:
+                continue
+            wid = 0
+            keys: list[int] = []
+            vals: list[int] = []
+            refs_mv = None
+            for wf, ww, wv in _iter_pb_fields(gv):  # type: ignore[arg-type]
+                if wf == 1 and ww == 0:
+                    wid = int(wv)  # type: ignore[arg-type]
+                elif wf == 2 and ww == 2:
+                    keys = _unpack_varints(wv)  # type: ignore[arg-type]
+                elif wf == 3 and ww == 2:
+                    vals = _unpack_varints(wv)  # type: ignore[arg-type]
+                elif wf == 8 and ww == 2:
+                    refs_mv = wv
+            is_member = _contains(members, wid)
+            if not refs_mv or not (is_member or any(k in relevant for k in keys)):
+                continue
+            refs = list(accumulate(_unpack_svarints(refs_mv)))  # type: ignore[arg-type]
+            raw = array("q", refs).tobytes()
+            touches = near is None or any(_contains(near, r) for r in refs)
+            if is_member:
+                rel_ways.append((wid, raw, touches))
+            elif not touches:
+                continue
+            tags = {st[k]: st[v] for k, v in zip(keys, vals) if k < len(st) and v < len(st)}
+            name = tags.get("name")
+            before = len(roads) + len(bg_lines) + len(polygons) + len(addresses) + len(pois)
+            hw = tags.get("highway")
+            if hw in SUPPORTED_HIGHWAYS and len(refs) >= 2:
+                roads.append(
+                    (
+                        raw,
+                        hw,
+                        name,
+                        tags.get("ref"),
+                        road_oneway(tags, hw),
+                        _parse_bool_tag(tags.get("tunnel")),
+                        _parse_bool_tag(tags.get("bridge")),
+                        road_maxspeed(tags),
+                        tags.get("junction") in _ROUNDABOUT,
+                    )
                 )
+            if (bg_kind := _classify_bg_line(tags)) and len(refs) >= 2:
+                bg_lines.append((raw, bg_kind, name))
+            if refs[0] == refs[-1] and len(refs) >= 4 and (kind := _classify_polygon(tags)):
+                polygons.append((raw, kind, name))
+            if len(refs) >= 3:
+                number, street = tags.get("addr:housenumber"), tags.get("addr:street")
+                if number and street:
+                    addresses.append((raw, street, number, tags.get("addr:postcode")))
+                if (poi := _classify_poi(tags)) is not None:
+                    ctgy, pname, address, phone = poi
+                    pois.append((raw, pname, ctgy, address, phone))
+            if len(roads) + len(bg_lines) + len(polygons) + len(addresses) + len(pois) > before:
+                needed.update(refs)
+    features = marshal.dumps((roads, bg_lines, polygons, addresses, pois))
+    return features, array("q", sorted(needed)).tobytes(), rel_ways
 
-    ds = OsmDataset(places=places, addresses=addresses, pois=pois)
 
-    def resolve(refs: list[int]) -> list[tuple[float, float]] | None:
-        pts: list[tuple[float, float]] = []
-        for r in refs:
-            idx = node_idx.get(r)
-            if idx is None:
+_ID_BUCKET = 1 << 22  # node IDs per bucket; one bucket is sorted at a time
+
+
+def _unique_sorted(raw: bytes) -> bytes:
+    return array("q", sorted(set(memoryview(raw).cast("q")))).tobytes()
+
+
+def _bucket_ids(buckets: dict[int, bytearray], ids: Any) -> None:
+    """Add sorted node IDs to the buckets of their ID range."""
+    pos, n = 0, len(ids)
+    while pos < n:
+        bucket = ids[pos] // _ID_BUCKET
+        end = bisect_left(ids, (bucket + 1) * _ID_BUCKET, pos)
+        buckets.setdefault(bucket, bytearray()).extend(ids[pos:end].tobytes())
+        pos = end
+
+
+MISSING = -(1 << 31)  # longitude of a node that the file does not contain
+
+
+def _locate_nodes(task: tuple[str, int, int, bytes]) -> tuple[bytes, bytes]:
+    """Return the coordinates (1e-7 degrees) of the wanted node IDs that lie in one blob, else MISSING."""
+    path, offset, size, wanted_raw = task
+    wanted = memoryview(wanted_raw).cast("q")
+    found: dict[int, tuple[int, int]] = dict.fromkeys(wanted, (MISSING, 0))
+    _st, groups, granularity, lat_offset, lon_offset = _parse_pbf_block_header(_read_blob(path, offset, size))
+    for ids, lats, lons, _kvs in _iter_nodes(groups, False):
+        for nid, y, x in zip(ids, lats, lons):
+            if nid in found:
+                found[nid] = (lon_offset + granularity * x) // 100, (lat_offset + granularity * y) // 100
+    lon_lat = found.values()
+    return array("i", [p[0] for p in lon_lat]).tobytes(), array("i", [p[1] for p in lon_lat]).tobytes()
+
+
+NodeTable = tuple[Any, Any, Any]  # handles of the sorted node IDs, longitudes and latitudes
+
+
+def _resolver(table: NodeTable) -> Callable[[Any], bytes | None]:
+    """Return f(node IDs) -> raw LonLatArray bytes, None if a node is missing."""
+    ids, lons, lats = (shared_view(h) for h in table)
+    n = len(ids)
+
+    def resolve(refs: Any) -> bytes | None:
+        out: list[int] = []
+        for ref in refs:
+            pos = bisect_left(ids, ref)
+            if pos >= n or ids[pos] != ref or lons[pos] == MISSING:
                 return None
-            pts.append((node_lons[idx], node_lats[idx]))
-        return pts
+            out += (lons[pos], lats[pos])
+        return array("i", out).tobytes()
 
-    for refs, hw, name, ref, oneway, tunnel, bridge, maxspeed, roundabout in raw_roads:
-        pts = resolve(refs)
-        if pts and (not bbox or _bbox_intersects(pts, bbox)):
-            ds.roads.append(
-                RoadFeature(
-                    coords=pts,
-                    highway=hw,
-                    name=name,
-                    ref=ref,
-                    oneway=oneway,
-                    tunnel=tunnel,
-                    bridge=bridge,
-                    maxspeed=maxspeed,
-                    roundabout=roundabout,
-                )
-            )
+    return resolve
 
-    for refs, kind, name in raw_bg_lines:
-        pts = resolve(refs)
-        if pts and (not bbox or _bbox_intersects(pts, bbox)):
-            ds.bg_lines.append(BackgroundLineFeature(coords=pts, kind=kind, name=name))
 
-    for refs, kind, name in raw_poly_ways:
-        pts = resolve(refs)
-        if pts and (not bbox or _bbox_intersects(pts, bbox)):
-            ds.polygons.append(PolygonFeature(rings=[pts], kind=kind, name=name))
+def _resolve_ways(task: tuple[bytes, NodeTable, BBox | None]) -> bytes:
+    """Replace the node IDs in the features of _scan_ways by coordinates and drop what lies outside the bbox."""
+    raw, table, bbox = task
+    resolve = _resolver(table)
+    roads, bg_lines, polygons, addresses, pois = marshal.loads(raw)
 
-    for refs, st_name, hn, pc in raw_addr_ways:
-        pts = resolve(refs)
-        if pts:
-            lon_c, lat_c = _ring_centroid(pts)
-            if not bbox or (bbox[0] <= lon_c <= bbox[2] and bbox[1] <= lat_c <= bbox[3]):
-                ds.addresses.append(AddressPoint(lon=lon_c, lat=lat_c, street=st_name, housenumber=hn, postcode=pc))
+    def lines(items: list[tuple]) -> list[tuple]:
+        out = []
+        for refs, *rest in items:
+            pts = resolve(memoryview(refs).cast("q"))
+            if pts and (not bbox or _bbox_intersects(LonLatArray(pts), bbox)):
+                out.append((pts, *rest))
+        return out
 
-    for refs, ctgy, pname, paddr, ptel in raw_poi_ways:
-        pts = resolve(refs)
-        if pts:
-            lon_c, lat_c = _ring_centroid(pts)
-            if not bbox or (bbox[0] <= lon_c <= bbox[2] and bbox[1] <= lat_c <= bbox[3]):
-                ds.pois.append(PoiFeature(lon=lon_c, lat=lat_c, name=pname, ctgy=ctgy, address=paddr, phone=ptel))
+    def centres(items: list[tuple]) -> list[tuple]:
+        out = []
+        for refs, *rest in items:
+            pts = resolve(memoryview(refs).cast("q"))
+            if pts:
+                lon, lat = _ring_centroid(list(LonLatArray(pts)))
+                if _inside(lon, lat, bbox):
+                    out.append((lon, lat, *rest))
+        return out
 
-    for kind, name, outer_wids in mp_relations:
-        wseqs = [way_refs_by_id[wid] for wid in outer_wids if wid in way_refs_by_id]
-        if not wseqs:
-            continue
-        rings_nids = _stitch_rings(wseqs)
-        resolved_rings: list[list[tuple[float, float]]] = []
-        for r_nids in rings_nids:
-            pts = resolve(r_nids)
-            if pts and (not bbox or _bbox_intersects(pts, bbox)):
-                resolved_rings.append(pts)
-        if resolved_rings:
-            ds.polygons.append(PolygonFeature(rings=resolved_rings, kind=kind, name=name))
+    return marshal.dumps((lines(roads), lines(bg_lines), lines(polygons), centres(addresses), centres(pois)))
+
+
+def _resolve_relations(task: tuple[list[tuple[str, str | None, list[bytes]]], NodeTable, BBox | None]) -> list[tuple]:
+    """Stitch the outer ways of multipolygons and return (kind, name, [raw rings])."""
+    relations, table, bbox = task
+    resolve = _resolver(table)
+    out = []
+    for kind, name, ways in relations:
+        rings = [resolve(ring) for ring in _stitch_rings([list(memoryview(w).cast("q")) for w in ways])]
+        rings = [r for r in rings if r and (not bbox or _bbox_intersects(LonLatArray(r), bbox))]
+        if rings:
+            out.append((kind, name, rings))
+    return out
+
+
+def _same(text: str | None) -> str | None:
+    """Share one string object between all features that carry the same text."""
+    return sys.intern(text) if text else text
+
+
+def read_pbf(path: Path, bbox: BBox | None = None, pool: WorkerPool | None = None) -> OsmDataset:
+    """Read OSM features from an .osm.pbf file.
+
+    Three passes over independent blobs, so they run in parallel: relations and tagged nodes, ways, and the
+    coordinates of only those nodes that the ways need. Node IDs and coordinates live in sorted arrays.
+    """
+    pool = pool or WorkerPool(1)
+    blobs = _list_blobs(path)
+    file = str(path)
+    header_bbox: BBox | None = None
+    for btype, offset, size in blobs:
+        if btype == "OSMHeader":
+            header_bbox = _parse_header_bbox(_read_blob(file, offset, size))
+    data_blobs = [(offset, size) for btype, offset, size in blobs if btype == "OSMData"]
+
+    ds = OsmDataset()
+
+    def add_addresses(rows: list[tuple]) -> None:
+        for lon, lat, street, number, postcode in rows:
+            ds.addresses.append(AddressPoint(lon, lat, _same(street), _same(number), _same(postcode)))  # type: ignore[arg-type]
+
+    relations: list[tuple[str, str | None, list[int]]] = []
+    node_blobs: list[tuple[int, int, int, int]] = []
+    way_blobs: list[tuple[int, int]] = []
+    near = array("q")
+    scans = pool.map(_scan_blob, ((file, offset, size, bbox) for offset, size in data_blobs))
+    for (offset, size), scan in zip(data_blobs, scans):
+        id_range, has_ways, near_raw, places, addresses, pois, rels = scan
+        if id_range:
+            node_blobs.append((offset, size, *id_range))
+        if has_ways:
+            way_blobs.append((offset, size))
+        near.frombytes(near_raw)
+        ds.places.extend(PlaceFeature(*p) for p in places)
+        add_addresses(addresses)
+        ds.pois.extend(PoiFeature(*p) for p in pois)
+        relations.extend(rels)
+    if any(a[3] >= b[2] for a, b in zip(node_blobs, node_blobs[1:])):  # file is not sorted by ID
+        near = array("q", sorted(near))
+
+    try:
+        members = pool.share(array("q", sorted({wid for _k, _n, wids in relations for wid in wids})))
+        near_handle = None if bbox is None else pool.share(near)
+        features: list[bytes] = []
+        member_refs: dict[int, tuple[bytes, bool]] = {}
+        buckets: dict[int, bytearray] = {}
+        for raw, needed_raw, rel_ways in pool.map(
+            _scan_ways, ((file, offset, size, near_handle, members) for offset, size in way_blobs)
+        ):
+            features.append(raw)
+            _bucket_ids(buckets, memoryview(needed_raw).cast("q"))
+            member_refs.update((wid, (refs, touches)) for wid, refs, touches in rel_ways)
+        pool.free_shared()
+        del near, near_handle, members
+
+        shapes: list[tuple[str, str | None, list[bytes]]] = []
+        for kind, name, wids in relations:
+            ways = [member_refs[wid] for wid in wids if wid in member_refs]
+            if any(touches for _refs, touches in ways):
+                shapes.append((kind, name, [refs for refs, _t in ways]))
+        del relations, member_refs
+        for group in chunked(shapes, 500):
+            rel_ids = {r for _k, _n, ways in group for refs in ways for r in memoryview(refs).cast("q")}
+            _bucket_ids(buckets, memoryview(array("q", sorted(rel_ids))))
+
+        node_ids = array("q")
+        for raw in pool.map(_unique_sorted, (bytes(buckets.pop(b)) for b in sorted(buckets))):
+            node_ids.frombytes(raw)
+        lons = array("i", [MISSING]) * len(node_ids)
+        lats = array("i", [0]) * len(node_ids)
+
+        wanted: list[tuple[int, int, int, int]] = []
+        for offset, size, first, last in node_blobs:
+            a, b = bisect_left(node_ids, first), bisect_right(node_ids, last)
+            if a < b:
+                wanted.append((offset, size, a, b))
+        for (_o, _s, a, b), (lon_raw, lat_raw) in zip(
+            wanted, pool.map(_locate_nodes, ((file, o, s, node_ids[a:b].tobytes()) for o, s, a, b in wanted))
+        ):
+            got_lon, got_lat = array("i", lon_raw), array("i", lat_raw)
+            if MISSING not in got_lon:
+                lons[a:b], lats[a:b] = got_lon, got_lat
+                continue
+            for i, (x, y) in enumerate(zip(got_lon, got_lat), a):
+                if x != MISSING:
+                    lons[i], lats[i] = x, y
+
+        table = tuple(pool.share(arr) for arr in (node_ids, lons, lats))
+        if pool.workers > 1:
+            del node_ids, lons, lats
+        features.reverse()
+        for raw in pool.map(_resolve_ways, ((features.pop(), table, bbox) for _ in range(len(features)))):
+            roads, bg_lines, polygons, addresses, pois = marshal.loads(raw)
+            for pts, highway, name, ref, *rest in roads:
+                ds.roads.append(RoadFeature(LonLatArray(pts), _same(highway), _same(name), _same(ref), *rest))  # type: ignore[arg-type]
+            for pts, kind, name in bg_lines:
+                ds.bg_lines.append(BackgroundLineFeature(LonLatArray(pts), _same(kind), _same(name)))  # type: ignore[arg-type]
+            for pts, kind, name in polygons:
+                ds.polygons.append(PolygonFeature([LonLatArray(pts)], _same(kind), _same(name)))  # type: ignore[arg-type]
+            add_addresses(addresses)
+            ds.pois.extend(PoiFeature(*p) for p in pois)
+        for resolved in pool.map(_resolve_relations, ((group, table, bbox) for group in chunked(shapes, 100))):
+            for kind, name, rings in resolved:
+                ds.polygons.append(PolygonFeature([LonLatArray(r) for r in rings], _same(kind), _same(name)))  # type: ignore[arg-type]
+    finally:
+        pool.free_shared()
 
     ds.bbox = bbox if bbox else (header_bbox if header_bbox else _compute_dataset_bbox(ds))
     return ds
 
 
-def _coord_key(pt: tuple[float, float]) -> tuple[int, int]:
-    """Quantize (lon, lat) to 1e-7 deg (~1.1 cm) for exact shared-vertex matching."""
-    return (int(round(pt[0] * 1e7)), int(round(pt[1] * 1e7)))
+def _cleaned_road(road: RoadFeature) -> tuple[list[tuple[float, float]], list[int]]:
+    """Return the points without repeated neighbours, and one integer key (1e-7 degrees, ~1.1 cm) per point."""
+    pts: list[tuple[float, float]] = []
+    keys: list[int] = []
+    for pt in road.coords:
+        key = (int(round(pt[0] * 1e7)) + (1 << 31)) << 32 | (int(round(pt[1] * 1e7)) + (1 << 31))
+        if not keys or key != keys[-1]:
+            pts.append(pt)
+            keys.append(key)
+    return pts, keys
+
+
+def shared_vertices(roads: list[RoadFeature]) -> set[int]:
+    """Return the keys of all points that occur at least twice in the road network."""
+    buckets: dict[int, array] = {}
+    for road in roads:
+        _pts, keys = _cleaned_road(road)
+        if len(keys) >= 2:
+            for key in keys[:-1] if keys[0] == keys[-1] else keys:
+                buckets.setdefault(key >> 51, array("Q")).append(key)  # one bucket is about 0.05 degrees wide
+    out: set[int] = set()
+    while buckets:
+        ordered = sorted(buckets.popitem()[1])
+        out.update(a for a, b in zip(ordered, ordered[1:]) if a == b)
+    return out
+
+
+def split_points(road: RoadFeature, shared: Container[int]) -> list[int]:
+    """Return the indices, within the cleaned points, at which split_road() cuts a road."""
+    _pts, keys = _cleaned_road(road)
+    cuts = [i for i in range(1, len(keys) - 1) if keys[i] in shared]
+    if not cuts and len(keys) >= 4 and keys[0] == keys[-1]:
+        cuts = [len(keys) // 2]
+    return cuts
+
+
+def split_road(road: RoadFeature, cuts: list[int]) -> list[RoadFeature]:
+    """Cut a road at the given point indices, keeping all tags."""
+    pts, _keys = _cleaned_road(road)
+    marks = [0, *cuts, len(pts) - 1]
+    return [replace(road, coords=pts[a : b + 1]) for a, b in zip(marks, marks[1:]) if b > a]
 
 
 def split_roads_at_junctions(roads: list[RoadFeature]) -> list[RoadFeature]:
@@ -1581,60 +1516,18 @@ def split_roads_at_junctions(roads: list[RoadFeature]) -> list[RoadFeature]:
     Also splits isolated closed-loop ways at their midpoint so no road segment has
     identical start and end nodes in the routing graph. Preserves all road tags.
     """
-    cleaned: list[tuple[RoadFeature, list[tuple[float, float]], list[tuple[int, int]]]] = []
-    vertex_counts: dict[tuple[int, int], int] = {}
-
-    for road in roads:
-        pts: list[tuple[float, float]] = []
-        keys: list[tuple[int, int]] = []
-        for pt in road.coords:
-            k = _coord_key(pt)
-            if not keys or k != keys[-1]:
-                pts.append(pt)
-                keys.append(k)
-        if len(pts) < 2:
-            continue
-        cleaned.append((road, pts, keys))
-        count_keys = keys[:-1] if keys[0] == keys[-1] else keys
-        for k in count_keys:
-            vertex_counts[k] = vertex_counts.get(k, 0) + 1
-
-    out: list[RoadFeature] = []
-    for road, pts, keys in cleaned:
-        split_indices = [i for i in range(1, len(keys) - 1) if vertex_counts.get(keys[i], 0) >= 2]
-        if not split_indices and keys[0] == keys[-1] and len(keys) >= 4:
-            split_indices = [len(keys) // 2]
-
-        if not split_indices:
-            out.append(
-                replace(road, coords=pts)
-            )
-            continue
-
-        prev = 0
-        for idx in split_indices:
-            seg = pts[prev : idx + 1]
-            if len(seg) >= 2:
-                out.append(
-                    replace(road, coords=seg)
-                )
-            prev = idx
-        tail = pts[prev:]
-        if len(tail) >= 2:
-            out.append(
-                replace(road, coords=tail)
-            )
-    return out
+    shared = shared_vertices(roads)
+    return [part for road in roads for part in split_road(road, split_points(road, shared))]
 
 
-def read_osm(path: str | Path, bbox: BBox | None = None) -> OsmDataset:
+def read_osm(path: str | Path, bbox: BBox | None = None, pool: WorkerPool | None = None) -> OsmDataset:
     """Auto-detect .osm.pbf or .gpkg and read OSM features."""
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(f"Input file not found: {p}")
     low = p.name.lower()
     if low.endswith(".pbf"):
-        ds = read_pbf(p, bbox=bbox)
+        ds = read_pbf(p, bbox=bbox, pool=pool)
     elif low.endswith(".gpkg"):
         ds = read_gpkg(p, bbox=bbox)
     else:

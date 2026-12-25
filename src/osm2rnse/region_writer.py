@@ -6,6 +6,7 @@ import collections
 import heapq
 import math
 import struct
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 
 from osm2rnse.kiwi_geo import (
@@ -13,8 +14,11 @@ from osm2rnse.kiwi_geo import (
     KIWI_LON_MIN,
     LEVEL_BY_ID,
     ParcelData,
+    ParcelMap,
     douglas_peucker,
+    unpack_parcel,
 )
+from osm2rnse.parallel import PointArray, WorkerPool
 
 SECTOR_SIZE = 2048
 LOG_SIZE = 32
@@ -36,7 +40,7 @@ AVERAGE_OF_LIMIT = 0.75       # typical driving speed as a share of the limit
 @dataclass(slots=True)
 class RoutableLink:
     link_id: int
-    points: list[tuple[int, int]]  # Global Level-0 units: (gx * 4096 + lx, gy * 4096 + ly)
+    points: Sequence[tuple[int, int]]  # Global Level-0 units: (gx * 4096 + lx, gy * 4096 + ly)
     rtype: int
     oneway: int  # 1 along points, -1 against, 0 both
     name: str | None = None
@@ -83,7 +87,7 @@ def _encode_s24_region(deg: float) -> bytes:
     return units.to_bytes(3, "big")
 
 
-def _l0_metric_scales(center_lat: float) -> tuple[float, float]:
+def l0_metric_scales(center_lat: float) -> tuple[float, float]:
     """Return (mlon, mlat) metres per global Level-0 coordinate unit."""
     spec0 = LEVEL_BY_ID[0]
     mlat = (spec0.dlat / 4096.0) * 111_320.0
@@ -97,42 +101,31 @@ def _estimate_shape_words(pts: list[tuple[int, int]]) -> int:
     return 1 + len(pts) - 1  # 1 header word + (n - 1) 2-byte deltas
 
 
-def _partition_fits(
-    parcel_keys: list[tuple[int, int]],
-    l0_parcels: dict[tuple[int, int], ParcelData],
-) -> bool:
+def _parcel_load(packed: tuple | ParcelData) -> tuple[int, bytes, list[tuple[int, int]], int]:
+    """Return (links, raw end nodes, Slot-7 cells, shape words) that a Level-0 parcel adds to its region."""
+    pdata = unpack_parcel(packed)
+    gx_off, gy_off = pdata.gx * 4096, pdata.gy * 4096
     nodes: set[tuple[int, int]] = set()
-    cells: set[tuple[int, int]] = set()
-    n_links = 0
-    shape_words = 0
+    n_links = shape_words = 0
+    for road in pdata.roads:
+        if len(road.points) < 2 or tuple(road.points[0]) == tuple(road.points[-1]):
+            continue
+        n_links += 1
+        nodes.update((gx_off + x, gy_off + y) for x, y in (road.points[0], road.points[-1]))
+        shape_words += _estimate_shape_words(road.points)
+    lonlats = [_l0_global_to_lonlat(pt) for pt in nodes]
+    cells = {(int(round(lat * 12 * 4096)) >> 12, int(round(lon * 8 * 4096)) >> 12) for lon, lat in lonlats}
+    return n_links, PointArray.of(nodes).raw, sorted(cells), shape_words
 
-    for key in parcel_keys:
-        pdata = l0_parcels[key]
-        gx_off = pdata.gx * 4096
-        gy_off = pdata.gy * 4096
-        for road in pdata.roads:
-            if len(road.points) < 2:
-                continue
-            p0 = (gx_off + road.points[0][0], gy_off + road.points[0][1])
-            p1 = (gx_off + road.points[-1][0], gy_off + road.points[-1][1])
-            if p0 == p1:
-                continue
-            n_links += 1
-            if n_links > MAX_REGION_LINKS:
-                return False
-            nodes.add(p0)
-            nodes.add(p1)
-            if len(nodes) > MAX_REGION_NODES:
-                return False
-            for pt in (p0, p1):
-                lon, lat = _l0_global_to_lonlat(pt)
-                cells.add((int(round(lat * 12 * 4096)) >> 12, int(round(lon * 8 * 4096)) >> 12))
-            if len(cells) > MAX_REGION_CELLS:
-                return False
-            shape_words += _estimate_shape_words(road.points)
 
-    slot9_words = 8 + n_links + shape_words
-    return slot9_words <= MAX_REGION_SLOT9_WORDS
+def _partition_fits(parcel_keys: list[tuple[int, int]], loads: dict[tuple[int, int], tuple]) -> bool:
+    mine = [loads[key] for key in parcel_keys]
+    n_links = sum(load[0] for load in mine)
+    if n_links > MAX_REGION_LINKS or 8 + n_links + sum(load[3] for load in mine) > MAX_REGION_SLOT9_WORDS:
+        return False
+    if len({cell for load in mine for cell in load[2]}) > MAX_REGION_CELLS:
+        return False
+    return len({pt for load in mine for pt in PointArray(load[1])}) <= MAX_REGION_NODES
 
 
 def _parcel_bbox(parcel_keys: list[tuple[int, int]]) -> tuple[float, float, float, float]:
@@ -150,7 +143,8 @@ def _parcel_bbox(parcel_keys: list[tuple[int, int]]) -> tuple[float, float, floa
 
 
 def partition_l0_parcels(
-    l0_parcels: dict[tuple[int, int], ParcelData],
+    l0_parcels: Mapping[tuple[int, int], ParcelData],
+    pool: WorkerPool | None = None,
 ) -> tuple[list[RegionPartition], dict[tuple[int, int], int]]:
     """Spatially partition Level-0 parcels into routing regions within KIWI block limits."""
     if not l0_parcels:
@@ -158,9 +152,11 @@ def partition_l0_parcels(
         return [part], {}
 
     all_keys = sorted(l0_parcels.keys())
+    packed = (l0_parcels.packed(k) if isinstance(l0_parcels, ParcelMap) else l0_parcels[k] for k in all_keys)
+    loads = dict(zip(all_keys, (pool or WorkerPool(1)).map(_parcel_load, packed)))
 
     def _split_recursive(keys: list[tuple[int, int]]) -> list[list[tuple[int, int]]]:
-        if len(keys) <= 1 or _partition_fits(keys, l0_parcels):
+        if len(keys) <= 1 or _partition_fits(keys, loads):
             return [keys]
         xs = [k[0] for k in keys]
         ys = [k[1] for k in keys]
@@ -281,7 +277,7 @@ def _build_frames_7_9(
             shapes.extend(rec)
 
     sec = struct.pack(">H", len(tab)) + struct.pack(f">{len(tab)}H", *tab) + bytes(shapes)
-    f9 = bytes(16) + struct.pack(">7H", 7, 7, 0, 7, 0, 7, (len(sec) // 2) & 0xFFFF) + sec
+    f9 = bytes(16) + struct.pack(">7H", 7, 7, 0, 7, 0, 7, len(sec) // 2) + sec
     return f7, f9, len(cells)
 
 
@@ -732,17 +728,19 @@ def build_region_kwi(
     links_by_region: dict[int, list[RoutableLink]],
     partitions: list[RegionPartition],
     overall_bbox: tuple[float, float, float, float],
+    levels: list[Level] | None = None,
 ) -> tuple[bytes, RegionBuildStats]:
     """Build complete synthetic REGION.KWI: Level-2 regions and, where major roads exist, Levels 4/6/8.
 
-    Upper links need link IDs in the order that order_links() assigns.
+    Upper links need link IDs in the order that order_links() assigns. ``levels`` is the result of
+    build_hierarchy() if it is already there.
     """
     if not partitions:
         partitions = [RegionPartition(region_idx=0, parcel_keys=[], bbox=overall_bbox)]
 
     n_reg = len(partitions)
-    mlon, mlat = _l0_metric_scales(0.5 * (overall_bbox[1] + overall_bbox[3]))
-    levels = build_hierarchy({p.region_idx: links_by_region.get(p.region_idx, []) for p in partitions}, mlon, mlat)
+    mlon, mlat = l0_metric_scales(0.5 * (overall_bbox[1] + overall_bbox[3]))
+    levels = levels or build_hierarchy({p.region_idx: links_by_region.get(p.region_idx, []) for p in partitions}, mlon, mlat)
 
     stats = RegionBuildStats(num_regions=n_reg)
     stats.total_nodes = sum(len(x) for x in levels[0].nids.values())
