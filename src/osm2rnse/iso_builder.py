@@ -15,6 +15,7 @@ from osm2rnse.compress_bpe import (
     compress_file_expbpe,
 )
 from osm2rnse.iso_pure import build_pure_iso
+from osm2rnse.voice_writer import link_voicedat
 
 IsoBackend = Literal["auto", "xorriso", "pure"]
 
@@ -51,17 +52,28 @@ class CompressionStats:
 
 def _is_compressible_kiwi_file(rel_path: str) -> bool:
     norm = rel_path.lstrip("/").upper()
-    if norm in ("ALLDATA.KWI", "REGION.KWI", "INDEXDAT.KWI"):
+    if norm in ("ALLDATA.KWI", "REGION.KWI", "INDEXDAT.KWI", "VOICEDAT.KWI"):
         return True
     return norm.startswith("IDX/") and norm.endswith(".IDX")
+
+
+def _add_voicedat(
+    alldata_bytes: bytes, extra_files: dict[str, bytes] | None, voicedat_bytes: bytes
+) -> tuple[bytes, dict[str, bytes]]:
+    if extra_files and "05.CMP" in extra_files:
+        raise ValueError("ALLDATA.KWI is already compressed: give voicedat_bytes to compress_disc_files")
+    return link_voicedat(alldata_bytes, voicedat_bytes), {**(extra_files or {}), "VOICEDAT.KWI": voicedat_bytes}
 
 
 def compress_disc_files(
     alldata_bytes: bytes,
     extra_files: dict[str, bytes] | None = None,
     workers: int | None = None,
+    voicedat_bytes: bytes | None = None,
 ) -> tuple[bytes, dict[str, bytes], CompressionStats]:
-    """Compress ALLDATA.KWI, REGION.KWI, INDEXDAT.KWI, and IDX/*.IDX with EXPBPE + 05.CMP."""
+    """Compress ALLDATA, REGION, INDEXDAT, VOICEDAT.KWI, and IDX/*.IDX with EXPBPE + 05.CMP."""
+    if voicedat_bytes is not None:
+        alldata_bytes, extra_files = _add_voicedat(alldata_bytes, extra_files, voicedat_bytes)
     cmp_entries: list[CompressedFileData] = []
     file_stats: list[CompressionFileStat] = []
 
@@ -127,10 +139,14 @@ def build_iso(
     extra_files: dict[str, bytes] | None = None,
     compress: bool = False,
     backend: IsoBackend = "auto",
+    voicedat_bytes: bytes | None = None,
 ) -> Path:
-    """Write ALLDATA.KWI (+ optional routing/index/05.CMP files) + PAD.BIN and build plain ISO-9660 DVD."""
+    """Write ALLDATA.KWI (+ optional routing/index/voice/05.CMP files) + PAD.BIN and build plain ISO-9660 DVD."""
     out_path = Path(out_iso)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if voicedat_bytes is not None:
+        alldata_bytes, extra_files = _add_voicedat(alldata_bytes, extra_files, voicedat_bytes)
 
     if compress and (not extra_files or "05.CMP" not in extra_files):
         alldata_bytes, extra_files, _ = compress_disc_files(alldata_bytes, extra_files)
