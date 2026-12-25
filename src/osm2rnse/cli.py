@@ -7,6 +7,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from osm2rnse import voice_tts
 from osm2rnse.countries import COUNTRIES
 from osm2rnse.iso_builder import build_iso, compress_disc_files
 from osm2rnse.kiwi_geo import tile_dataset
@@ -30,8 +31,8 @@ def main(argv: list[str] | None = None) -> int:
         prog="osm2rnse",
         description="Compile OpenStreetMap (.osm.pbf or .gpkg) into an Audi RNS-E 193 KIWI DVD-ISO.",
     )
-    parser.add_argument("input", type=Path, help="Input .osm.pbf or .gpkg file")
-    parser.add_argument("-o", "--output", type=Path, required=True, help="Output .iso or .img path")
+    parser.add_argument("input", type=Path, nargs="?", help="Input .osm.pbf or .gpkg file")
+    parser.add_argument("-o", "--output", type=Path, help="Output .iso or .img path")
     parser.add_argument(
         "--format",
         choices=("auto", "iso", "sd"),
@@ -85,7 +86,55 @@ def main(argv: list[str] | None = None) -> int:
         help="ISO-9660 writer backend: auto (xorriso if available, else pure Python), xorriso, or pure (default: auto)",
     )
     parser.add_argument("--keep-dir", type=Path, default=None, help="Optional directory to keep staging files")
+    voice = parser.add_argument_group("voice guidance (VOICEDAT.KWI)")
+    source = voice.add_mutually_exclusive_group()
+    source.add_argument("--voice-pack", metavar="PATH", help="Use an existing or cached VOICEDAT.KWI")
+    source.add_argument("--voice-dir", metavar="DIR", help="Build VOICEDAT.KWI from WAV files named by hex phrase ID")
+    source.add_argument("--voice-tts", choices=voice_tts.TTS_ENGINES, help="Synthesise VOICEDAT.KWI locally")
+    voice.add_argument("--voice-lang", choices=("de", "en"), default="de", help="Voice language (default: de)")
+    voice.add_argument("--voice-model", metavar="NAME", help="Piper voice name or Qwen3 mode/model")
+    voice.add_argument("--voice-preset", choices=voice_tts.PRESETS, default="core", help="Phrase set (default: core)")
+    voice.add_argument("--voice-speed", type=float, default=1.0, help="Piper speaking speed, 0.75..1.35 (default: 1.0)")
+    voice.add_argument("--voice-prompt", metavar="TEXT", default="", help="Qwen3 Voice Design description")
+    voice.add_argument("--voice-clone-wav", metavar="PATH", help="Qwen3 voice clone reference WAV (3-10 s)")
+    voice.add_argument(
+        "--voice-setup", choices=voice_tts.TTS_ENGINES, help="Install a voice engine into its own venv and exit"
+    )
     args = parser.parse_args(argv)
+
+    if args.voice_setup:
+        try:
+            piper_voice = None
+            if args.voice_setup == "piper":
+                piper_voice = voice_tts.VoiceConfig("piper", lang=args.voice_lang, model=args.voice_model).voice_name()
+            voice_tts.install_voice_engine(args.voice_setup, print, voice=piper_voice)
+        except voice_tts.VoiceError as exc:
+            parser.exit(1, f"osm2rnse: voice setup failed: {exc}\n")
+        return 0
+    if args.input is None or args.output is None:
+        parser.error("the following arguments are required: input, -o/--output")
+
+    voicedat: bytes | None = None
+    engine = args.voice_tts or ("wav-dir" if args.voice_dir else "prebuilt" if args.voice_pack else None)
+    if engine:
+        config = voice_tts.VoiceConfig(
+            engine,
+            lang=args.voice_lang,
+            model=args.voice_model,
+            preset=args.voice_preset,
+            speed=args.voice_speed,
+            prompt=args.voice_prompt,
+            clone_wav=args.voice_clone_wav,
+            wav_dir=args.voice_dir,
+            pack=args.voice_pack,
+        )
+        # Before the map build, so a voice problem shows up at once.
+        try:
+            pack = voice_tts.build_voice_pack(config)
+        except voice_tts.VoiceError as exc:
+            parser.exit(1, f"osm2rnse: voice failed: {exc}\n")
+        voicedat = pack.data
+        print(f"[voice] {pack.path.name}: {pack.info['phrase_count']} clips, {len(voicedat):,} B")
 
     t0 = time.perf_counter()
     dataset = read_osm(args.input, bbox=args.bbox)
@@ -135,7 +184,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.compress:
         tc0 = time.perf_counter()
-        alldata, extra_files, cstats = compress_disc_files(alldata, extra_files or None)
+        alldata, extra_files, cstats = compress_disc_files(alldata, extra_files or None, voicedat_bytes=voicedat)
         tc1 = time.perf_counter()
         idx_before = sum(s.before_bytes for s in cstats.files if s.name.upper().startswith("IDX/"))
         idx_after = sum(s.after_bytes for s in cstats.files if s.name.upper().startswith("IDX/"))
@@ -154,6 +203,7 @@ def main(argv: list[str] | None = None) -> int:
             f"total={cstats.total_before_bytes:,}->{cstats.total_after_with_cmp_bytes:,} B ({total_pct:.1f}%)"
         )
         t3 = tc1
+        voicedat = None  # already linked into ALLDATA.KWI and listed in 05.CMP
 
     out_fmt = args.format
     if out_fmt == "auto":
@@ -168,6 +218,7 @@ def main(argv: list[str] | None = None) -> int:
                 keep_dir=args.keep_dir,
                 extra_files=extra_files or None,
                 backend=args.iso_backend,
+                voicedat_bytes=voicedat,
             )
             t4 = time.perf_counter()
             print(f"[4/5] Built staging ISO {iso_path} in {t4 - t3:.2f}s")
@@ -186,6 +237,7 @@ def main(argv: list[str] | None = None) -> int:
             keep_dir=args.keep_dir,
             extra_files=extra_files or None,
             backend=args.iso_backend,
+            voicedat_bytes=voicedat,
         )
         t4 = time.perf_counter()
         if args.sd_image is not None:

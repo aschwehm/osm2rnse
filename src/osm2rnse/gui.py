@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from osm2rnse import voice_tts
 from osm2rnse.countries import COUNTRIES
 from osm2rnse.cli import parse_bbox
 from osm2rnse.iso_builder import build_iso, compress_disc_files, resolve_iso_backend
@@ -49,6 +50,7 @@ class BuildJob:
     cancel_event: threading.Event = field(default_factory=threading.Event)
     cond: threading.Condition = field(default_factory=threading.Condition)
     created_at: float = field(default_factory=time.time)
+    kind: str = "build"  # build | setup
 
     def log(self, msg: str) -> None:
         ts = time.strftime("%H:%M:%S")
@@ -79,6 +81,7 @@ class BuildJob:
                     }
             return {
                 "job_id": self.job_id,
+                "kind": self.kind,
                 "status": self.status,
                 "stage": self.stage,
                 "stage_index": self.stage_index,
@@ -105,6 +108,8 @@ class GuiState:
         self.lock = threading.Lock()
         self.jobs: dict[str, BuildJob] = {}
         self.uploads: dict[str, Path] = {}
+        self.voice_lock = threading.Lock()  # one synthesis or installation at a time
+        self.voice_packs_dir = project_root / "out" / "voice-packs"
 
     def default_output_dir(self) -> Path:
         if (self.project_root / "fixtures" / "osm").is_dir() or (self.project_root / "out").is_dir():
@@ -166,6 +171,60 @@ def _check_cancel(job: BuildJob) -> None:
         raise BuildCancelled("Cancelled by user")
 
 
+def _voice_config(body: dict[str, Any], state: GuiState) -> voice_tts.VoiceConfig:
+    """Voice settings of a request; uploads and pack names are resolved on the server."""
+
+    def text(key: str) -> str:
+        return str(body.get(key) or "").strip()
+
+    clone = None
+    if text("clone_upload_id"):
+        path = state.get_upload(text("clone_upload_id"))
+        if path is None or path.suffix.lower() != ".wav":
+            raise voice_tts.VoiceError("Uploaded reference WAV not found")
+        clone = str(path)
+    config = voice_tts.VoiceConfig(
+        text("engine"),
+        lang=text("lang") or "de",
+        model=text("model") or None,
+        preset=text("preset") or "core",
+        speed=float(body.get("speed") or 1.0),
+        expressiveness=float(body.get("expressiveness", 0.667)),
+        prompt=text("prompt")[:500],
+        clone_wav=clone,
+        wav_dir=text("wav_dir") or None,
+        pack=text("pack") or None,
+    )
+    if config.engine == "prebuilt" and not config.pack:
+        raise voice_tts.VoiceError("Select a cached voice pack")
+    if config.engine == "wav-dir" and not config.wav_dir:
+        raise voice_tts.VoiceError("Enter the folder with your WAV files")
+    return config.validate()
+
+
+def _run_setup_job(job: BuildJob, state: GuiState) -> None:
+    engine = job.config["engine"]
+    with job.cond:
+        job.status = "running"
+    job.set_progress(f"Installing {engine}", 1, 1, 30)
+    try:
+        with state.voice_lock:
+            voice_tts.install_voice_engine(
+                engine, job.log, voice=job.config["voice"], cancel=job.cancel_event.is_set
+            )
+        status, stage, error = "completed", "Completed", None
+    except voice_tts.VoiceCancelled:
+        status, stage, error = "cancelled", "Cancelled", "Installation cancelled by user"
+    except Exception as exc:
+        status, stage, error = "failed", "Failed", str(exc)
+        job.log(f"ERROR: {exc}")
+    job.set_progress(stage, 1, 1, 100 if status == "completed" else 30)
+    with job.cond:
+        job.error = error
+        job.status = status
+        job.cond.notify_all()
+
+
 def _run_build_job(job: BuildJob, state: GuiState) -> None:
     cfg = job.config
     t0 = time.perf_counter()
@@ -189,7 +248,10 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
         iso_backend = cfg["iso_backend"]
         sd_fat_mb: int = cfg["sd_fat_mb"]
 
+        voice_cfg: voice_tts.VoiceConfig | None = cfg.get("voice")
         total_stages = 5 if compress else 4
+        if voice_cfg is not None:
+            total_stages += 1
         if out_fmt in ("sd", "both"):
             total_stages += 1
 
@@ -254,12 +316,40 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
         _check_cancel(job)
 
         stage_idx = 3
+        voicedat: bytes | None = None
+        voice_stats: dict[str, Any] | None = None
+        if voice_cfg is not None:
+            stage_idx += 1
+            job.set_progress("Voice guidance", stage_idx, total_stages, 56)
+
+            def _voice_progress(n: int, total: int) -> None:
+                job.set_progress(f"Encoding voice {n}/{total}", stage_idx, total_stages, 56 + 10 * n // total)
+
+            tv0 = time.perf_counter()
+            with state.voice_lock:
+                pack = voice_tts.build_voice_pack(
+                    voice_cfg, state.voice_packs_dir, log=job.log,
+                    cancel=job.cancel_event.is_set, progress=_voice_progress,
+                )  # fmt: skip
+            voicedat = pack.data
+            voice_stats = {
+                "bytes": len(voicedat),
+                "clips": pack.info["phrase_count"],
+                "engine": pack.info.get("engine", voice_cfg.engine),
+                "pack": pack.path.name,
+            }
+            job.log(
+                f"[{stage_idx}/{total_stages}] VOICEDAT.KWI {pack.path.name} in {time.perf_counter() - tv0:.2f}s: "
+                f"{voice_stats['clips']} clips, {len(voicedat):,} B"
+            )
+            _check_cancel(job)
+
         comp_stats_dict: dict[str, Any] | None = None
         if compress:
             stage_idx += 1
             job.set_progress("Compressing 05.CMP EXPBPE", stage_idx, total_stages, 68)
             tc0 = time.perf_counter()
-            alldata, extra_files, cstats = compress_disc_files(alldata, extra_files or None)
+            alldata, extra_files, cstats = compress_disc_files(alldata, extra_files or None, voicedat_bytes=voicedat)
             tc1 = time.perf_counter()
             ratio_pct = round(100.0 * cstats.ratio, 1)
             comp_stats_dict = {
@@ -274,6 +364,7 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
                 f"{cstats.total_before_bytes:,} -> {cstats.total_after_with_cmp_bytes:,} B "
                 f"({ratio_pct:.1f}%, 05.CMP={cstats.cmp_table_bytes:,} B)"
             )
+            voicedat = None  # already linked into ALLDATA.KWI and listed in 05.CMP
             _check_cancel(job)
 
         # Stage 4/5: Package ISO
@@ -290,6 +381,7 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
                     iso_tmp,
                     extra_files=extra_files or None,
                     backend=resolved_backend,
+                    voicedat_bytes=voicedat,
                 )
                 ti1 = time.perf_counter()
                 job.log(f"[{stage_idx}/{total_stages}] Built staging ISO in {ti1 - ti0:.2f}s")
@@ -313,6 +405,7 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
                 iso_path,
                 extra_files=extra_files or None,
                 backend=resolved_backend,
+                voicedat_bytes=voicedat,
             )
             ti1 = time.perf_counter()
             artifacts["iso"] = str(iso_path)
@@ -354,6 +447,7 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
             "pois": stats.poi_stats.pois if stats.poi_stats else 0,
             "poi_meshes": stats.poi_stats.meshes if stats.poi_stats else 0,
             "compression": comp_stats_dict,
+            "voice": voice_stats,
         }
 
         with job.cond:
@@ -367,7 +461,7 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
             job.cond.notify_all()
         job.log(f"Build completed in {duration:.2f}s.")
 
-    except BuildCancelled:
+    except (BuildCancelled, voice_tts.VoiceCancelled):
         with job.cond:
             job.status = "cancelled"
             job.stage = "Cancelled"
@@ -463,6 +557,14 @@ def _make_handler(state: GuiState) -> type[BaseHTTPRequestHandler]:
                 )
                 return
 
+            if path == "/api/voice/status":
+                self._send_json(HTTPStatus.OK, voice_tts.detect_voice_environment(state.voice_packs_dir))
+                return
+
+            if path == "/api/voice/packs":
+                self._send_json(HTTPStatus.OK, {"packs": voice_tts.list_voice_packs(state.voice_packs_dir)})
+                return
+
             if path.startswith("/api/jobs/"):
                 jid = path[len("/api/jobs/") :].strip("/")
                 job = state.get_job(jid)
@@ -549,17 +651,62 @@ def _make_handler(state: GuiState) -> type[BaseHTTPRequestHandler]:
             parsed = urlparse(self.path)
             path = parsed.path
 
+            if path in ("/api/voice/setup", "/api/voice/preview"):
+                # A JSON content type forces a CORS preflight, so other sites cannot trigger installs.
+                if not self.headers.get("Content-Type", "").startswith("application/json"):
+                    self.close_connection = True
+                    self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "Expected application/json"})
+                    return
+                try:
+                    body = self._read_json_body()
+                    if path == "/api/voice/setup":
+                        engine = str(body.get("engine") or "")
+                        if engine not in voice_tts.TTS_ENGINES:
+                            raise voice_tts.VoiceError("Only 'piper' and 'qwen3' can be installed")
+                        piper_voice = None
+                        if engine == "piper":
+                            lang = str(body.get("lang") or "de")
+                            model = str(body.get("model") or "") or None
+                            piper_voice = voice_tts.VoiceConfig(engine, lang=lang, model=model).validate().voice_name()
+                        job = state.create_job({"engine": engine, "voice": piper_voice})
+                        job.kind = "setup"
+                        threading.Thread(target=_run_setup_job, args=(job, state), daemon=True).start()
+                        self._send_json(HTTPStatus.ACCEPTED, {"job_id": job.job_id, "status": job.status})
+                        return
+                    config = _voice_config(body, state)
+                    if not state.voice_lock.acquire(blocking=False):
+                        raise voice_tts.VoiceError("The voice engine is busy; try again after the running job")
+                    try:
+                        audio = voice_tts.synthesize_preview_wav(
+                            config, bool(body.get("simulate", True)), state.voice_packs_dir
+                        )
+                    finally:
+                        state.voice_lock.release()
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "audio/wav")
+                    self.send_header("Content-Length", str(len(audio)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(audio)
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
             if path == "/api/upload":
                 try:
                     raw_name = self.headers.get("X-Filename", "upload.osm.pbf")
                     safe_name = Path(raw_name).name
-                    if not safe_name.lower().endswith((".pbf", ".gpkg")):
+                    if not safe_name.lower().endswith((".pbf", ".gpkg", ".wav")):
                         self._send_json(
                             HTTPStatus.BAD_REQUEST,
                             {"error": "Unsupported file type (expected .osm.pbf or .gpkg)"},
                         )
                         return
                     length = int(self.headers.get("Content-Length", "-1"))
+                    if safe_name.lower().endswith(".wav") and length > 20_000_000:
+                        self.close_connection = True
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Reference WAV is larger than 20 MB"})
+                        return
                     if length <= 0:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing or empty Content-Length"})
                         return
@@ -649,8 +796,14 @@ def _make_handler(state: GuiState) -> type[BaseHTTPRequestHandler]:
                     if not (16 <= sd_fat_mb <= 2000):
                         raise ValueError("sd_fat_mb must be between 16 and 2000 MiB")
 
+                    voice_cfg = None
+                    if body.get("voice"):
+                        voice_cfg = _voice_config(dict(body["voice"]), state)
+                        voice_tts.check_ready(voice_cfg, state.voice_packs_dir)
+
                     job = state.create_job(
                         {
+                            "voice": voice_cfg,
                             "input_path": str(input_path),
                             "output_format": out_fmt,
                             "output_dir": str(out_dir),
@@ -734,6 +887,7 @@ _INDEX_HTML = r"""<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>osm2rnse — RNS-E 193 KIWI Map Compiler</title>
+<link rel="icon" href="data:,">
 <style>
   @font-face {
     font-family: "Oxanium";
@@ -1854,6 +2008,42 @@ _INDEX_HTML = r"""<!DOCTYPE html>
 
   .hidden { display: none !important; }
 
+  /* ── Voice Studio ── */
+  .voice-studio {
+    margin: 0 0 15px;
+    padding: 12px 0 14px;
+    border-top: 1px dotted var(--dotted);
+    border-bottom: 1px dotted var(--dotted);
+    animation: rowReveal 240ms var(--ease-2007);
+  }
+  .voice-head, .voice-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+  .voice-head { justify-content: space-between; margin-bottom: 10px; }
+  .voice-title, .voice-badge {
+    font-family: "Michroma", var(--tech);
+    font-size: 11px;
+    font-weight: 400;
+    letter-spacing: 0.08em;
+    margin: 0;
+  }
+  .voice-badge { color: var(--ink-muted); }
+  .voice-badge.ready { color: var(--ink); }
+  .voice-studio .chevron-tabs { flex-wrap: wrap; margin-bottom: 11px; }
+  .voice-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 11px 14px; margin-bottom: 11px; }
+  .voice-grid > * { min-width: 0; }
+  .voice-studio input[type="range"] { width: 100%; height: 33px; margin: 0; accent-color: #dcdfe4; }
+  .voice-studio input[type="file"] { width: 100%; font-size: 11.5px; color: var(--ink-muted); }
+  .voice-studio input[type="file"]::file-selector-button {
+    background: linear-gradient(180deg, #1f2228 0%, #121418 100%);
+    color: #c6cbd4;
+    border: 1px solid #353942;
+    border-radius: 3px;
+    padding: 5px 10px;
+    margin-right: 8px;
+    cursor: pointer;
+  }
+  .voice-studio audio { width: 100%; height: 36px; margin-top: 10px; color-scheme: dark; }
+  .voice-note { font-size: 11.5px; color: var(--ink-dim); margin-top: 8px; overflow-wrap: anywhere; }
+
   /* ── Responsive Breakpoints ── */
   @media (max-width: 960px) {
     .stage-wrap { padding: 0; align-items: stretch; }
@@ -1896,7 +2086,7 @@ _INDEX_HTML = r"""<!DOCTYPE html>
     .wordmark { font-size: 21px; }
     .header-utility { gap: 10px; font-size: 11.5px; }
     .util-sep-lead { display: none; }
-    .form-grid { grid-template-columns: 1fr; }
+    .form-grid, .voice-grid { grid-template-columns: 1fr; }
     .chevron-tabs { flex-wrap: wrap; gap: 4px; }
     .chev-wrap { margin-right: 0; }
     .cta-row { flex-direction: column; align-items: stretch; }
@@ -2085,6 +2275,91 @@ _INDEX_HTML = r"""<!DOCTYPE html>
             <span class="dot-toggle-label" data-i18n="tog_compress">05.CMP EXPBPE Compression</span>
             <span class="dot-toggle-sub">(~50% smaller)</span>
           </label>
+          <label class="dot-toggle">
+            <input type="checkbox" id="opt-voice" aria-controls="voice-studio">
+            <span class="dot-toggle-label" data-i18n="tog_voice">Voice Guidance</span>
+            <span class="dot-toggle-sub">(VOICEDAT.KWI)</span>
+          </label>
+        </div>
+
+        <div class="voice-studio hidden" id="voice-studio">
+          <div class="voice-head">
+            <h2 class="voice-title">VOICE STUDIO</h2>
+            <span class="voice-badge" id="voice-badge" aria-live="polite">CHECKING</span>
+          </div>
+          <div class="chevron-tabs" id="voice-tabs" role="group" aria-label="Voice Engine">
+            <span class="chev-wrap is-active">
+              <button type="button" class="chev-btn active" data-engine="piper" aria-pressed="true">
+                <span>Piper CPU</span>
+                <svg class="chev-icon" viewBox="0 0 8 8" fill="currentColor" aria-hidden="true"><polygon points="1,1 7,4 1,7"/></svg>
+              </button>
+            </span>
+            <span class="chev-wrap">
+              <button type="button" class="chev-btn" data-engine="qwen3" aria-pressed="false">
+                <span>Qwen3 GPU</span>
+                <svg class="chev-icon" viewBox="0 0 8 8" fill="currentColor" aria-hidden="true"><polygon points="1,1 7,4 1,7"/></svg>
+              </button>
+            </span>
+            <span class="chev-wrap">
+              <button type="button" class="chev-btn" data-engine="wav-dir" aria-pressed="false">
+                <span data-i18n="v_tab_wav">Custom WAV</span>
+                <svg class="chev-icon" viewBox="0 0 8 8" fill="currentColor" aria-hidden="true"><polygon points="1,1 7,4 1,7"/></svg>
+              </button>
+            </span>
+            <span class="chev-wrap">
+              <button type="button" class="chev-btn" data-engine="prebuilt" aria-pressed="false">
+                <span data-i18n="v_tab_pack">Cached Pack</span>
+                <svg class="chev-icon" viewBox="0 0 8 8" fill="currentColor" aria-hidden="true"><polygon points="1,1 7,4 1,7"/></svg>
+              </button>
+            </span>
+          </div>
+          <div class="voice-grid">
+            <div data-for="piper qwen3 wav-dir">
+              <label class="group-label" for="voice-lang" data-i18n="v_lang">Language</label>
+              <select id="voice-lang"><option value="de">Deutsch</option><option value="en">English</option></select>
+            </div>
+            <div data-for="piper qwen3">
+              <label class="group-label" for="voice-model" data-i18n="v_model">Voice / Model</label>
+              <select id="voice-model"></select>
+            </div>
+            <div data-for="piper qwen3">
+              <label class="group-label" for="voice-preset" data-i18n="v_scope">Phrase Scope</label>
+              <select id="voice-preset">
+                <option value="core" id="voice-core">Core</option>
+                <option value="full" id="voice-full">Full</option>
+              </select>
+            </div>
+            <div data-for="piper">
+              <label class="group-label" for="voice-speed"><span data-i18n="v_speed">Speed</span> <span id="voice-speed-val">1.00x</span></label>
+              <input type="range" id="voice-speed" min="0.8" max="1.25" step="0.05" value="1">
+            </div>
+            <div class="field-span" data-for="qwen3" id="voice-prompt-wrap">
+              <label class="group-label" for="voice-prompt" data-i18n="v_prompt">Voice Design Prompt</label>
+              <input type="text" id="voice-prompt" maxlength="500" placeholder="Calm, warm, clear navigation voice">
+            </div>
+            <div class="field-span" data-for="qwen3" id="voice-clone-wrap">
+              <label class="group-label" for="voice-clone" data-i18n="v_clone">Reference WAV (3-10 s)</label>
+              <input type="file" id="voice-clone" accept=".wav">
+            </div>
+            <div class="field-span" data-for="wav-dir">
+              <label class="group-label" for="voice-wav-dir" data-i18n="v_wavdir">WAV Folder (140001.wav, ...)</label>
+              <input type="text" id="voice-wav-dir" class="mono">
+            </div>
+            <div class="field-span" data-for="prebuilt">
+              <label class="group-label" for="voice-pack" data-i18n="v_pack">Cached Voice Pack</label>
+              <select id="voice-pack"></select>
+            </div>
+          </div>
+          <div class="voice-row">
+            <button type="button" class="btn-cancel" id="voice-preview" data-i18n="v_preview">Preview Voice</button>
+            <button type="button" class="btn-cancel hidden" id="voice-setup" data-i18n="v_install">Install Prerequisites</button>
+            <label class="dot-toggle">
+              <input type="checkbox" id="voice-simulate" checked>
+              <span class="dot-toggle-label" data-i18n="v_sim">Simulate RNS-E 18.9 kHz ADPCM</span>
+            </label>
+          </div>
+          <audio controls id="voice-audio" class="hidden"></audio>
+          <div class="voice-note" id="voice-note" aria-live="polite"></div>
         </div>
 
         <div class="cta-row">
@@ -2187,6 +2462,29 @@ _INDEX_HTML = r"""<!DOCTYPE html>
 <script>
 const I18N = {
   en: {
+    tog_voice: "Voice Guidance",
+    v_tab_wav: "Custom WAV",
+    v_tab_pack: "Cached Pack",
+    v_lang: "Language",
+    v_model: "Voice / Model",
+    v_scope: "Phrase Scope",
+    v_speed: "Speed",
+    v_prompt: "Voice Design Prompt",
+    v_clone: "Reference WAV (3-10 s)",
+    v_wavdir: "WAV Folder (140001.wav, ...)",
+    v_pack: "Cached Voice Pack",
+    v_preview: "Preview Voice",
+    v_install: "Install Prerequisites",
+    v_sim: "Simulate RNS-E 18.9 kHz ADPCM",
+    v_ready: "READY",
+    v_missing: "NOT INSTALLED",
+    v_checking: "CHECKING",
+    v_core: "Core",
+    v_full: "Full",
+    v_no_pack: "No cached packs yet",
+    v_busy: "Synthesising the sample. The first run downloads the model.",
+    v_first: "Models are downloaded on first use.",
+    v_license: "Voice license: ",
     fmt_both: "Both",
     ch_0: "Source",
     ch_1: "OSM",
@@ -2233,6 +2531,29 @@ const I18N = {
     map_zoom_out: "Zoom out"
   },
   de: {
+    tog_voice: "Sprachführung",
+    v_tab_wav: "Eigene WAVs",
+    v_tab_pack: "Cache-Paket",
+    v_lang: "Sprache",
+    v_model: "Stimme / Modell",
+    v_scope: "Ansagen-Umfang",
+    v_speed: "Tempo",
+    v_prompt: "Stimmbeschreibung (Voice Design)",
+    v_clone: "Referenz-WAV (3-10 s)",
+    v_wavdir: "WAV-Ordner (140001.wav, ...)",
+    v_pack: "Gespeichertes Sprachpaket",
+    v_preview: "Stimme anhören",
+    v_install: "Voraussetzungen installieren",
+    v_sim: "RNS-E-Klang (18,9 kHz ADPCM)",
+    v_ready: "BEREIT",
+    v_missing: "NICHT INSTALLIERT",
+    v_checking: "PRÜFE",
+    v_core: "Kern",
+    v_full: "Vollständig",
+    v_no_pack: "Noch keine Pakete",
+    v_busy: "Hörprobe wird erzeugt. Beim ersten Mal wird das Modell geladen.",
+    v_first: "Modelle werden beim ersten Gebrauch geladen.",
+    v_license: "Stimmlizenz: ",
     fmt_both: "Beide",
     ch_0: "Quelle",
     ch_1: "OSM",
@@ -2313,6 +2634,7 @@ function updateReadyPreview() {
   if ($("opt-routing").checked) mods.push("Routing");
   if ($("opt-search").checked && $("opt-routing").checked) mods.push("Search + House Nr.");
   if ($("opt-pois").checked) mods.push("POIs & Shields");
+  if ($("opt-voice").checked) mods.push("Voice");
   $("ready-modules").textContent = mods.length ? mods.join(" · ") : "Basemap only";
   $("ready-compress").textContent = $("opt-compress").checked ? "05.CMP EXPBPE (~50%)" : "Off (uncompressed)";
   $("ready-backend").textContent = $("iso-backend").value;
@@ -2347,6 +2669,7 @@ function applyLang(lang) {
   $("map-zoom-in").setAttribute("aria-label", dict.map_zoom_in);
   $("map-zoom-out").setAttribute("aria-label", dict.map_zoom_out);
   renderPresets();
+  renderVoice();
 }
 
 function renderPresets() {
@@ -2737,6 +3060,173 @@ async function loadDefaults() {
   }
 }
 
+let voiceEnv = null;
+let voiceEngine = "piper";
+let cloneUpload = null;
+let voiceAudioUrl = null;
+const QWEN_LABELS = {
+  "voice-design": "Voice Design 1.7B",
+  "voice-clone": "Voice Clone 1.7B",
+  "custom-voice": "Custom Voice 0.6B (4 GB)"
+};
+
+function fillSelect(sel, items) {
+  const prev = sel.value;
+  sel.replaceChildren(...items.map(([value, label]) => new Option(label, value)));
+  if (items.some(([value]) => value === prev)) sel.value = prev;
+}
+
+function renderVoice() {
+  const t = I18N[currentLang];
+  document.querySelectorAll("#voice-studio [data-for]").forEach((el) => {
+    el.classList.toggle("hidden", !el.dataset.for.split(" ").includes(voiceEngine));
+  });
+  const lang = $("voice-lang").value;
+  const voices = voiceEnv ? voiceEnv.piper_voices : [];
+  fillSelect($("voice-model"), voiceEngine === "qwen3"
+    ? Object.entries(QWEN_LABELS)
+    : voices.filter((v) => v.lang === lang).map((v) => [v.name, v.name]));
+  if (voiceEngine === "qwen3") {
+    $("voice-prompt-wrap").classList.toggle("hidden", $("voice-model").value !== "voice-design");
+    $("voice-clone-wrap").classList.toggle("hidden", $("voice-model").value !== "voice-clone");
+  }
+  const count = voiceEnv ? voiceEnv.phrase_counts : null;
+  $("voice-core").textContent = t.v_core + (count ? ` (${count.core})` : "");
+  $("voice-full").textContent = t.v_full + (count ? ` (${count.full})` : "");
+  const packs = voiceEnv ? voiceEnv.packs : [];
+  fillSelect($("voice-pack"), packs.length
+    ? packs.map((p) => [p.name, `${p.engine} · ${p.voice} · ${p.lang} · ${p.phrase_count} · ${fmtBytes(p.size)}`])
+    : [["", t.v_no_pack]]);
+
+  const installable = voiceEngine === "piper" || voiceEngine === "qwen3";
+  const ready = !!voiceEnv && (!installable || voiceEnv.engines[voiceEngine]);
+  const badge = $("voice-badge");
+  const gpu = voiceEnv && voiceEngine === "qwen3" ? ` · ${voiceEnv.gpu.backend.toUpperCase()}` : "";
+  badge.textContent = (voiceEnv ? (ready ? t.v_ready : t.v_missing) : t.v_checking) + gpu;
+  badge.className = "voice-badge" + (ready ? " ready" : "");
+  $("voice-setup").classList.toggle("hidden", !voiceEnv || ready);
+  const picked = voices.find((v) => v.name === $("voice-model").value);
+  $("voice-note").textContent = voiceEngine === "piper" && picked
+    ? t.v_license + picked.license + ". " + t.v_first
+    : voiceEngine === "qwen3" ? (voiceEnv ? voiceEnv.gpu.name + ". " : "") + t.v_first : "";
+}
+
+async function loadVoiceStatus() {
+  try {
+    const res = await fetch("/api/voice/status");
+    voiceEnv = await res.json();
+  } catch (err) {
+    voiceEnv = null;
+  }
+  renderVoice();
+}
+
+function voicePayload() {
+  return {
+    engine: voiceEngine,
+    lang: $("voice-lang").value,
+    model: voiceEngine === "piper" || voiceEngine === "qwen3" ? $("voice-model").value : "",
+    preset: $("voice-preset").value,
+    speed: voiceEngine === "piper" ? Number($("voice-speed").value) : 1,
+    prompt: $("voice-prompt").value.trim(),
+    clone_upload_id: voiceEngine === "qwen3" && $("voice-model").value === "voice-clone" && cloneUpload ? cloneUpload : "",
+    wav_dir: $("voice-wav-dir").value.trim(),
+    pack: voiceEngine === "prebuilt" ? $("voice-pack").value : ""
+  };
+}
+
+function showError(message) {
+  $("error-box").style.display = "block";
+  $("error-box").textContent = message;
+}
+
+async function previewVoice() {
+  const btn = $("voice-preview");
+  btn.disabled = true;
+  $("error-box").style.display = "none";
+  $("voice-note").textContent = I18N[currentLang].v_busy;
+  try {
+    const res = await fetch("/api/voice/preview", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...voicePayload(), simulate: $("voice-simulate").checked })
+    });
+    if (!res.ok) throw new Error((await res.json()).error || "Preview failed");
+    if (voiceAudioUrl) URL.revokeObjectURL(voiceAudioUrl);
+    voiceAudioUrl = URL.createObjectURL(await res.blob());
+    const audio = $("voice-audio");
+    audio.src = voiceAudioUrl;
+    audio.classList.remove("hidden");
+    audio.play().catch(() => {});
+    renderVoice();
+  } catch (err) {
+    renderVoice();
+    showError(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function setupVoice() {
+  $("error-box").style.display = "none";
+  try {
+    const res = await fetch("/api/voice/setup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(voicePayload())
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Setup failed");
+    activeJobId = data.job_id;
+    $("start-btn").disabled = true;
+    $("cancel-btn").disabled = false;
+    pollJob(activeJobId);
+  } catch (err) {
+    showError(err.message);
+  }
+}
+
+async function uploadCloneWav(file) {
+  cloneUpload = null;
+  if (!file) return;
+  try {
+    const res = await fetch("/api/upload", { method: "POST", headers: { "X-Filename": "reference.wav" }, body: file });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Upload failed");
+    cloneUpload = data.upload_id;
+  } catch (err) {
+    showError(err.message);
+  }
+}
+
+function initVoice() {
+  $("opt-voice").addEventListener("change", () => {
+    $("voice-studio").classList.toggle("hidden", !$("opt-voice").checked);
+    if ($("opt-voice").checked) loadVoiceStatus();
+    updateReadyPreview();
+  });
+  document.querySelectorAll("#voice-tabs .chev-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      voiceEngine = btn.dataset.engine;
+      document.querySelectorAll("#voice-tabs .chev-btn").forEach((b) => {
+        b.classList.toggle("active", b === btn);
+        b.setAttribute("aria-pressed", String(b === btn));
+        b.parentElement.classList.toggle("is-active", b === btn);
+      });
+      $("voice-audio").classList.add("hidden");
+      renderVoice();
+    });
+  });
+  $("voice-lang").addEventListener("change", renderVoice);
+  $("voice-model").addEventListener("change", renderVoice);
+  $("voice-speed").addEventListener("input", () => {
+    $("voice-speed-val").textContent = Number($("voice-speed").value).toFixed(2) + "x";
+  });
+  $("voice-clone").addEventListener("change", () => uploadCloneWav($("voice-clone").files[0]));
+  $("voice-preview").addEventListener("click", previewVoice);
+  $("voice-setup").addEventListener("click", setupVoice);
+}
+
 async function uploadSelectedFile(file) {
   if (!file) return;
   $("upload-status").textContent = "Uploading " + file.name + " (" + fmtBytes(file.size) + ")...";
@@ -2807,7 +3297,13 @@ function updateJobUI(snap) {
   $("start-btn").disabled = running;
   $("cancel-btn").disabled = !running;
 
+  if (snap.kind === "setup") {
+    if (!running) loadVoiceStatus();
+    return;
+  }
+
   if (snap.status === "completed" && snap.stats) {
+    if (snap.stats.voice) loadVoiceStatus();
     const firstComplete = !hasCompletedResult;
     hasCompletedResult = true;
     const st = snap.stats;
@@ -2819,6 +3315,7 @@ function updateJobUI(snap) {
       ["POIs & Shields", st.pois ? `${st.pois.toLocaleString()} POIs / ${st.poi_meshes || 0} Meshes` : "Disabled"],
       ["05.CMP EXPBPE", st.compression ? `${st.compression.ratio_pct}% (${fmtBytes(st.compression.after_bytes)})` : `Uncompressed (${st.iso_backend})`]
     ];
+    if (st.voice) rows.push(["VOICEDAT.KWI", `${fmtBytes(st.voice.bytes)} / ${st.voice.clips} clips (${st.voice.engine})`]);
     const grid = $("stats-grid");
     grid.innerHTML = "";
     grid.classList.remove("animate-rows");
@@ -2912,7 +3409,8 @@ async function startBuild() {
     iso_backend: $("iso-backend").value,
     sd_fat_mb: parseInt($("sd-fat-mb").value || "16", 10),
     output_dir: $("output-dir").value.trim(),
-    output_name: $("output-name").value.trim()
+    output_name: $("output-name").value.trim(),
+    voice: $("opt-voice").checked ? voicePayload() : null
   };
 
   try {
@@ -2943,6 +3441,7 @@ async function cancelBuild() {
 document.addEventListener("DOMContentLoaded", () => {
   loadDefaults();
   initMap();
+  initVoice();
   $("lang-toggle").addEventListener("click", () => applyLang(currentLang === "en" ? "de" : "en"));
 
   document.querySelectorAll("#format-seg .chev-btn").forEach((btn) => {

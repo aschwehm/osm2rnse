@@ -14,6 +14,9 @@
 DVD-ISO or SD card image (0x96)
 ```
 
+`voice_tts` optionally supplies `VOICEDAT.KWI` (cached pack, WAV folder, or Piper / Qwen3-TTS running in a venv
+of their own, so the core keeps no dependencies); `voice_writer` encodes it and links it into `ALLDATA.KWI`.
+
 `cli` and `gui` drive the same pipeline. The sources are in [`src/osm2rnse`](../src/osm2rnse).
 
 ## Files on the disc
@@ -24,6 +27,7 @@ DVD-ISO or SD card image (0x96)
 | `REGION.KWI` | Routing graph | [REGION.KWI](formats/REGION_KWI.md) |
 | `INDEXDAT.KWI`, `IDX/*.IDX` | City, street, house number, intersection and POI search | [Address and intersections](formats/ADDRESS_AND_INTERSECTION_IDX.md), [POI](formats/POI_IDX.md) |
 | `VERPARA.KWI`, `PCT2MNG.KWI` | Road shield and POI icon definitions | [Shields](formats/VERPARA_AND_SHIELDS.md) |
+| `VOICEDAT.KWI` | Spoken guidance prompts (optional) | [VOICEDAT.KWI](formats/VOICEDAT_KWI.md) |
 | `05.CMP` | Block table of the compressed files (`--compress`) | [05.CMP](formats/05_CMP.md) |
 | `PAD.BIN` | Padding so the unit detects a DVD | [Disc and SD layout](formats/DISC_AND_SD_LAYOUT.md) |
 

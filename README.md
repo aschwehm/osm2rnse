@@ -2,7 +2,7 @@
 
 [English](README.md) | [Deutsch](README.de.md)
 
-![Version 0.0.1c (Alpha)](https://img.shields.io/badge/version-0.0.1c%20(Alpha)-red)
+![Version 0.0.2a (Alpha)](https://img.shields.io/badge/version-0.0.2a%20(Alpha)-red)
 [![CI](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml)
 [![Release](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
@@ -23,7 +23,7 @@ On-screen menus and controls belong to that firmware and its rights holders.*
 ## Emulator only: real-hardware testers wanted
 
 > [!WARNING]
-> `v0.0.1c` (Alpha) is verified **only in the [jroark/rnse](https://github.com/jroark/rnse) emulator** so far.
+> `v0.0.2a` (Alpha) is verified **only in the [jroark/rnse](https://github.com/jroark/rnse) emulator** so far.
 > It has **not** been tested on real hardware. Use at your own risk and do **not** modify the unit's firmware.
 
 If you own an RNS-E 193 and want to try a disc, please
@@ -59,11 +59,11 @@ Failures are as useful as successes. Read [hardware testing](docs/HARDWARE_TESTI
 | `05.CMP` `EXPBPE` compression (about 50% smaller) | ✅ |
 | Pure-Python ISO 9660 and `0x96` SD card image | ✅ |
 | Browser GUI (Linux, Windows `.bat` / `.exe`) with map bounding box selection | ✅ |
+| Spoken voice guidance: `VOICEDAT.KWI`, built by the Voice Studio (WAV folder, Piper, Qwen3-TTS); real-car audio untested | ✅ |
 
 | Not yet / untested | |
 |---|---|
 | Real hardware: physical RNS-E 193 unit | 🚧 |
-| Spoken voice guidance / TTS audio | 🚧 |
 | TMC / dynamic traffic | 🚧 |
 | Cross-border multi-country PBF builds | 🚧 |
 | RNS-E 192 (non-193PU) | 🚧 |

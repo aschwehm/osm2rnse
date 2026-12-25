@@ -14,6 +14,7 @@ so you can read the table and then jump to working code in [`src/osm2rnse`](../.
 | [Address and intersection search](ADDRESS_AND_INTERSECTION_IDX.md) | `INDEXDAT.KWI`, `ZONESEL`, `ZN*SRC`, `FMCDT`, `SADSR`, `ITSSR`, `ITSDT` | `index_writer.py`, `countries.py` |
 | [POI search](POI_IDX.md) | `ARGSR`, `ARSSR`, `POIDT`, `POISR`, `ZNPOISRC` | `poi_writer.py` |
 | [Road shields and icons](VERPARA_AND_SHIELDS.md) | `VERPARA.KWI`, `PCT2MNG.KWI` | `verpara_writer.py` |
+| [Spoken guidance](VOICEDAT_KWI.md) | `VOICEDAT.KWI`: phrase table and ADPCM clips | `voice_writer.py`, `voice_phrases.py` |
 
 ## How much to trust a field
 

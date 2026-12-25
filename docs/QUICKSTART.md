@@ -71,3 +71,36 @@ Get an extract from [Geofabrik](https://download.geofabrik.de/). On Windows use 
 ```
 
 `osm2rnse --help` lists all options.
+
+## Voice guidance (Voice Studio)
+
+Without a voice the unit navigates silently. In the GUI, switch on **Voice Guidance**. On the command line,
+pick one source:
+
+```bash
+# Piper (CPU): install once, then build
+.venv/bin/osm2rnse --voice-setup piper
+.venv/bin/osm2rnse region.osm.pbf -o out/bk.iso --voice-tts piper --voice-lang de
+
+# Qwen3-TTS (GPU, several GB of downloads): designed or cloned voice
+.venv/bin/osm2rnse --voice-setup qwen3
+.venv/bin/osm2rnse region.osm.pbf -o out/bk.iso --voice-tts qwen3 --voice-prompt "Calm, clear German voice"
+.venv/bin/osm2rnse region.osm.pbf -o out/bk.iso --voice-tts qwen3 --voice-clone-wav me.wav
+
+# Your own recordings (16-bit mono WAV, named by phrase ID, e.g. 140001.wav), or an existing VOICEDAT.KWI
+.venv/bin/osm2rnse region.osm.pbf -o out/bk.iso --voice-dir my-voice/
+.venv/bin/osm2rnse region.osm.pbf -o out/bk.iso --voice-pack out/voice-packs/name.kwi
+```
+
+| Flag | Meaning |
+|---|---|
+| `--voice-preset core\|full` | Essential metric turn-by-turn phrases (default) or all 597 |
+| `--voice-model NAME` | Piper voice, or `voice-design`, `voice-clone`, `custom-voice` (0.6B, 4 GB VRAM) |
+| `--voice-speed 0.75..1.35` | Speaking speed, Piper only |
+
+Engines are installed into `out/voice-venv` (`OSM2RNSE_VOICE_VENV` overrides it); clips and finished packs are
+cached in `out/voice-packs`, so an interrupted run resumes. `OSM2RNSE_TORCH_INDEX` overrides the PyTorch wheel index.
+
+Licenses: the `piper-tts` package is GPL-3.0 and runs as a separate program; every Piper voice has its own
+license (Thorsten and Kerstin are CC0, `en_US-lessac` is limited to research use), see the voice's model card.
+Qwen3-TTS is Apache-2.0. Only clone voices you have permission to use.
