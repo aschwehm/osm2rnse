@@ -3,6 +3,11 @@ name: Release
 on:
   push:
     branches: [main]
+    paths:
+      - "src/**"
+      - "pyproject.toml"
+      - "scripts/osm2rnse*"
+      - "scripts/build_windows_exe.ps1"
   workflow_dispatch:
 
 permissions:
@@ -104,16 +109,16 @@ jobs:
             TAG="${BASE_TAG}"
           fi
 
-          PRERELEASE="false"
+          IS_ALPHA="false"
           if [[ "$TAG" =~ (alpha|beta|rc|-r|[0-9][a-z]) ]]; then
-            PRERELEASE="true"
+            IS_ALPHA="true"
           fi
 
           (cd release-assets && sha256sum * > SHA256SUMS.txt)
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
-          echo "Resolved release tag: ${TAG} (prerelease=${PRERELEASE})"
+          echo "is_alpha=${IS_ALPHA}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: ${TAG} (alpha=${IS_ALPHA})"
 
       - name: Create GitHub Release
         env:
@@ -121,10 +126,8 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${{ steps.meta.outputs.tag }}"
-          PRERELEASE_FLAG=""
           TITLE="${TAG}"
-          if [ "${{ steps.meta.outputs.prerelease }}" = "true" ]; then
-            PRERELEASE_FLAG="--prerelease"
+          if [ "${{ steps.meta.outputs.is_alpha }}" = "true" ]; then
             TITLE="${TAG} (Alpha)"
           fi
 
@@ -132,4 +135,4 @@ jobs:
             --target "$GITHUB_SHA" \
             --title "$TITLE" \
             --generate-notes \
-            $PRERELEASE_FLAG
+            --latest
