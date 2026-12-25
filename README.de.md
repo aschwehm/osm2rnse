@@ -2,155 +2,93 @@
 
 [English](README.md) | [Deutsch](README.de.md)
 
-![Version: 0.0.1c (Alpha)](https://img.shields.io/badge/version-0.0.1c%20(Alpha)-red)
+![Version 0.0.1c (Alpha)](https://img.shields.io/badge/version-0.0.1c%20(Alpha)-red)
+[![CI](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml)
+[![Release](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
-![License: MIT](https://img.shields.io/badge/license-MIT-green)
-![Platform: Linux | Windows](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-lightgrey)
-![Format: JIS D 0810 (KIWI)](https://img.shields.io/badge/format-JIS%20D%200810%20(KIWI)-orange)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 **Eigene Navigationskarten für das Audi RNS-E 193 / 193PU aus OpenStreetMap.**
-osm2rnse macht aus einem `.osm.pbf`- oder `.gpkg`-Auszug ein routingfähiges DVD-ISO oder SD-Karten-Image
-mit Karte, Straßenschildern, Routing und Zielsuche. Reines Python ohne Laufzeitabhängigkeiten, unter
-Linux und Windows, per Kommandozeile oder lokaler Browser-Oberfläche.
+osm2rnse macht aus einem `.osm.pbf`- oder `.gpkg`-Auszug ein routingfähiges DVD-ISO oder SD-Karten-Image:
+reines Python ohne Laufzeitabhängigkeiten, Linux und Windows, Kommandozeile oder lokale Browser-Oberfläche.
+
+**[Projekt-Website](https://aschwehm.github.io/osm2rnse/)** · **[Releases](https://github.com/aschwehm/osm2rnse/releases)**
 
 ![3D-Ansicht einer aus OpenStreetMap-Daten gebauten Karte](docs/images/map-3d-birdview.png)
 
-*Die Emulator-Screenshots zeigen vollständig aus OpenStreetMap abgeleitete Karten (© OpenStreetMap-Mitwirkende),
-dargestellt im Emulator [jroark/rnse](https://github.com/jroark/rnse) mit selbst bereitgestellter Firmware,
-die nicht enthalten ist. Menüs und Bedienelemente gehören zu dieser Firmware und ihren Rechteinhabern.*
+*Emulator-Screenshot einer aus OpenStreetMap abgeleiteten Karte (© OpenStreetMap-Mitwirkende) in
+[jroark/rnse](https://github.com/jroark/rnse) mit selbst bereitgestellter Firmware, die nicht enthalten ist.
+Menüs und Bedienelemente gehören zu dieser Firmware und ihren Rechteinhabern.*
+
+## Nur im Emulator geprüft: Tester mit echter Hardware gesucht
 
 > [!WARNING]
-> **Aktuelle Version: `v0.0.1c` (Alpha) — Experimentell.** Nur im Emulator geprüft; ein Test auf echter Hardware steht noch aus.
-> Nutzung auf eigenes Risiko. Die Gerätefirmware **nicht** verändern.
+> `v0.0.1c` (Alpha) ist bisher **nur im Emulator [jroark/rnse](https://github.com/jroark/rnse)** geprüft.
+> Ein Test auf echter Hardware steht **noch aus**. Nutzung auf eigenes Risiko, die Gerätefirmware **nicht** verändern.
 
-## Funktionen
+Du hast ein RNS-E 193 und willst eine Disc ausprobieren? Dann
+**[erstelle einen Hardware-Testbericht](https://github.com/aschwehm/osm2rnse/issues/new?template=hardware-test-report.md)**.
+Fehlschläge helfen genauso wie Erfolge. Lies vorher die Hinweise zum [Hardwaretest](docs/HARDWARE_TESTING.md)
+oder kopiere diese Tabelle:
 
-| Bereich | Was geht |
+```markdown
+| Feld | Dein Ergebnis |
 |---|---|
-| Grundkarte | 2D und 3D (Vogelperspektive), Straßen- und Ortsnamen, Gewässer und Flächennutzung |
-| Straßenschilder | Gelbe und blaue Schilder (`VERPARA` / `PCT2MNG`) |
-| Routing | Hierarchie mit Level 0/2/4/6/8, straßenfolgende Übersichtslinie, `maxspeed`, Einbahnstraßen, Kreisverkehre, Fahrzeiten nach Tempolimit |
-| Suche | Orte, Straßen, echte Hausnummernbereiche, Kreuzungen |
-| Sonderziele | In der Nähe, im Ort, per Name; strenge Qualitätsfilter und Deduplizierung |
-| Länder | DE, AT, CH, LI, FR, NL, BE, LU (Codes für FR, NL, BE, LU sind abgeleitet und weniger geprüft) |
-| Kompression | `05.CMP` `EXPBPE` in reinem Python, Kartendaten etwa 50 % kleiner |
-| Ausgabe | ISO 9660 in reinem Python (oder `xorriso`), optional SD-Image mit `0x96`-Partition |
-| GUI | Lokale Browser-Oberfläche (EN/DE), Ausschnittwahl auf der Karte, Linux-Starter und Windows-`.bat` |
-
-## Galerie
-
-### 2D-Karte mit blauem A61-Autobahnschild
-
-![2D-Karte mit blauem A61-Autobahnschild](docs/images/map-shields-2d.png)
-
-### 2D-Karte mit gelbem B41-Bundesstraßenschild
-
-![2D-Karte mit gelbem B41-Bundesstraßenschild](docs/images/map-shields-b41.png)
-
-### Routenübersicht, 14 km und 30 km
-
-![Routenübersicht, 14 km und 30 km](docs/images/routing-longrange.png)
-
-### Routing durch Einbahn-Kreisverkehre
-
-![Routing durch Einbahn-Kreisverkehre](docs/images/routing-roundabout.png)
-
-### Zieleingabe per Kreuzung
-
-![Zieleingabe per Kreuzung](docs/images/search-intersection.png)
-
-### Sonderziel im Ort
-
-![Sonderziel im Ort](docs/images/poi-in-city.png)
-
-### Browser-GUI nach fertigem Build
-
-![Browser-GUI nach fertigem Build](docs/images/gui-cockpit.png)
-
-### Auswahl des Kartenausschnitts
-
-![Auswahl des Kartenausschnitts](docs/images/gui-bbox-map.png)
-
-## Schnellstart
-
-Benötigt Python 3.11 oder neuer. `xorriso` ist optional.
-
-### Installation (Linux, dann Windows)
-
-```bash
-git clone https://github.com/aschwehm/osm2rnse.git && cd osm2rnse
-python3 -m venv .venv
-.venv/bin/pip install -e .
+| Hardware / Geräteindex | |
+| Firmware | |
+| Medium (DVD / SD 0x96) | |
+| Kartenregion / Quelle | |
+| Start (Boot) | |
+| 2D-Karte | |
+| 3D-Ansicht | |
+| Routing | |
+| Suche | |
+| Sonderziele | |
+| Notizen | |
 ```
 
-```bat
-py -m venv .venv
-.venv\Scripts\pip install -e .
-```
+## Stand
 
-### Browser-GUI (Linux, Windows, optional Windows-`.exe` mit PyInstaller)
-
-Die Oberfläche lauscht standardmäßig nur auf `127.0.0.1`.
-
-```bash
-./scripts/osm2rnse-gui
-```
-
-```bat
-scripts\osm2rnse-gui.bat
-```
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\build_windows_exe.ps1
-```
-
-### Kommandozeile
-
-Kartenauszüge gibt es bei [Geofabrik](https://download.geofabrik.de/). Unter Windows `.venv\Scripts\osm2rnse` verwenden.
-
-```bash
-# PBF zu komprimiertem DVD-ISO
-.venv/bin/osm2rnse liechtenstein.osm.pbf -o out/li.iso --compress --iso-backend pure
-
-# Ein Land, ein Ausschnitt (min_lon,min_lat,max_lon,max_lat)
-.venv/bin/osm2rnse region.osm.pbf -o out/bk.iso --country DE --bbox 7.747,49.755,8.045,49.928
-
-# SD-Karten-Image (0x96)
-.venv/bin/osm2rnse region.osm.pbf -o out/bk.img
-```
-
-`osm2rnse --help` zeigt alle Optionen.
-
-## Aufbau und Formate
-
-`osm_reader` liest die Eingabe, `kiwi_geo` kachelt sie, die Writer-Module erzeugen die Dateien,
-`iso_pure` / `sd_builder` verpacken sie.
-
-| Datei | Inhalt |
+| Im Emulator geprüft | |
 |---|---|
-| `ALLDATA.KWI` | Kartenparzellen, mehrere Zoomstufen |
-| `REGION.KWI` | Routing-Graph |
-| `INDEXDAT.KWI, IDX/*.IDX` | Suche: Orte, Straßen, Hausnummern, Kreuzungen, Sonderziele |
-| `VERPARA.KWI` | Definitionen der Straßenschilder |
-| `05.CMP` | Blocktabelle der komprimierten Dateien (`--compress`) |
-| `PAD.BIN` | Fülldatei, damit das Gerät eine DVD erkennt |
+| 2D und 3D (Vogelperspektive) mit kalibrierten Straßennamen | ✅ |
+| Gelbe und blaue Straßenschilder (`VERPARA` / `PCT2MNG`) | ✅ |
+| Routing mit Level 0/2/4/6/8 über Regionen, Übersichtslinie, `maxspeed`, Einbahn, Kreisverkehre | ✅ |
+| Suche: Ort, Straße, Hausnummer, Kreuzung | ✅ |
+| Qualitätsgefilterte Sonderziele: Nähe, im Ort, per Name | ✅ |
+| 8 europäische Länder: DE/AT/CH/LI geprüft; Codes für FR/NL/BE/LU abgeleitet | ✅ |
+| `05.CMP`-`EXPBPE`-Kompression (etwa 50 % kleiner) | ✅ |
+| ISO 9660 in reinem Python und `0x96`-SD-Image | ✅ |
+| Browser-GUI (Linux, Windows `.bat` / `.exe`) mit Ausschnittwahl auf der Karte | ✅ |
 
-## Emulator-Verifikation und Upstream-Patches
+| Noch nicht / ungetestet | |
+|---|---|
+| Echte Hardware: physisches RNS-E 193 | 🚧 |
+| Sprachausgabe der Zielführung / TTS-Audio | 🚧 |
+| TMC / dynamische Verkehrsdaten | 🚧 |
+| Grenzüberschreitende Builds aus Mehrländer-PBF | 🚧 |
+| RNS-E 192 (nicht 193PU) | 🚧 |
 
-Geprüft wird mit dem Emulator [jroark/rnse](https://github.com/jroark/rnse) von John Roark und den Skripten
-`scripts/test_*_in_emu.sh`. Die Firmware muss selbst bereitgestellt werden. Dabei gefundene Darstellungsfehler behebt
-[scripts/rnse_q2_fixes.patch](scripts/rnse_q2_fixes.patch), beschrieben in
-[docs/UPSTREAM_RNSE_PR.md](docs/UPSTREAM_RNSE_PR.md).
+## Dokumentation (Englisch)
 
-## Rechtliches
+| Seite | Inhalt |
+|---|---|
+| [Schnellstart](docs/QUICKSTART.md) | Installation unter Linux / Windows, Browser-GUI, Windows-`.exe`, Kommandozeile |
+| [Galerie](docs/GALLERY.md) | Neun Screenshots der OpenStreetMap-Karten und der GUI |
+| [Architektur](docs/ARCHITECTURE.md) | Pipeline, Dateien der Disc, Emulator-Prüfung und Upstream-Patches |
+| [Hardwaretest](docs/HARDWARE_TESTING.md) | Sicherheitshinweise und Checkliste für den Testbericht |
 
-osm2rnse ist eine unabhängige Open-Source-Implementierung von JIS D 0810 (KIWI) zur Interoperabilität,
-von Grund auf in Python geschrieben, ohne proprietäre Firmware, OEM-Code oder kommerzielle Kartendaten.
-Die Formatdetails stammen aus öffentlichen Quellen sowie aus Beobachtung und Analyse von Referenzmedien
-und Firmware zum Zweck der Interoperabilität.
+## Hinweis zur KI-Entwicklung
 
+Große Teile von Reverse Engineering, Code, Tests, Oberfläche und Dokumentation sind mit KI-Unterstützung entstanden,
+mit Claude Opus 5.6, Claude Sonnet 5.6, DeepSeek v4.1 Flash, Gemini 4 Helium und Gemini 4 Neon.
+
+## Rechtliches und Lizenz
+
+osm2rnse ist eine unabhängige Open-Source-Implementierung von JIS D 0810 (KIWI) zur Interoperabilität, von
+Grund auf geschrieben, ohne proprietäre Firmware, OEM-Code oder kommerzielle Kartendaten. Die Formatdetails
+stammen aus öffentlichen Quellen und aus der Analyse von Referenzmedien und Firmware zur Interoperabilität.
 Keine Verbindung zu AUDI AG, Volkswagen AG oder Aisin AW; weder unterstützt noch gesponsert.
-Alle Produktnamen und Marken gehören ihren jeweiligen Inhabern.
+Kartendaten © OpenStreetMap-Mitwirkende ([ODbL](https://www.openstreetmap.org/copyright)).
 
-Lizenz: [MIT](LICENSE). Fremdmaterial: [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
-Mitmachen: [CONTRIBUTING.md](CONTRIBUTING.md).
+[MIT-Lizenz](LICENSE) · [Fremdmaterial](THIRD_PARTY_LICENSES.md) · [Mitmachen](CONTRIBUTING.md)

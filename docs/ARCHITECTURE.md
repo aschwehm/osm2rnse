@@ -1,0 +1,45 @@
+# Architecture
+
+[README](../README.md) · [Quickstart](QUICKSTART.md) · [Gallery](GALLERY.md) · [Hardware testing](HARDWARE_TESTING.md)
+
+## Pipeline
+
+```text
+.osm.pbf / .gpkg
+      |  osm_reader     parse roads, areas, places, addresses, POIs
+      |  kiwi_geo       tile into KIWI parcels and zoom levels
+      |  writers        kiwi_writer, region_writer, index_writer, poi_writer, verpara_writer
+      |  compress_bpe   optional 05.CMP EXPBPE compression
+      v  iso_pure / iso_builder (xorriso) / sd_builder
+DVD-ISO or SD card image (0x96)
+```
+
+`cli` and `gui` drive the same pipeline. The sources are in [`src/osm2rnse`](../src/osm2rnse).
+
+## Files on the disc
+
+| File | Content |
+|---|---|
+| `ALLDATA.KWI` | Map parcels, multiple zoom levels |
+| `REGION.KWI` | Routing graph |
+| `INDEXDAT.KWI`, `IDX/*.IDX` | City, street, house number, intersection and POI search |
+| `VERPARA.KWI` | Road shield definitions |
+| `05.CMP` | Block table of the compressed files (`--compress`) |
+| `PAD.BIN` | Padding so the unit detects a DVD |
+
+## Emulator verification
+
+Verification uses the [jroark/rnse](https://github.com/jroark/rnse) emulator by John Roark with these harnesses.
+You need to supply the firmware yourself.
+
+- [scripts/test_in_emu.sh](../scripts/test_in_emu.sh)
+- [scripts/test_route_in_emu.sh](../scripts/test_route_in_emu.sh)
+- [scripts/test_search_in_emu.sh](../scripts/test_search_in_emu.sh)
+
+## Upstream emulator patches
+
+Rendering fixes found along the way (Q2 graphics engine):
+
+- [scripts/rnse_q2_fixes.patch](../scripts/rnse_q2_fixes.patch): the patch itself
+- [RNSE_Q2_PATCH.md](RNSE_Q2_PATCH.md): why each change is needed
+- [UPSTREAM_RNSE_PR.md](UPSTREAM_RNSE_PR.md): upstream pull request draft
