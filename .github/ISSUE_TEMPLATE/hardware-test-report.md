@@ -25,5 +25,6 @@ labels: hardware-test
 | Search (city, street, house number, intersection) | | |
 | POIs | | |
 | Road shields | | |
+| Voice guidance (`VOICEDAT.KWI`, if enabled) | | |
 
 ## Observations / photos

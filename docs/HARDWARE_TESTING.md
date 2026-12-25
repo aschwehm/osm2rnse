@@ -43,8 +43,7 @@ has been tested on a physical unit yet.
 - **If testing via SD Slot 2 (`0x96`, custom firmware with SD Maps enabled):**
   - Write the `.img` to a **separate 4–32 GB SDHC card** and insert it into **Slot 2 (right slot)**.
   - Slot 2 overrides any DVD in the optical drive; pulling the card restores the DVD immediately.
-- **Voice guidance note:** osm2rnse discs currently do not include `VOICEDAT.KWI`, so spoken turn-by-turn prompts
-  will stay silent (or may show a benign missing-voice notice).
+- **Voice guidance note:** Optional spoken guidance (`VOICEDAT.KWI`) can be generated via Voice Studio (Piper CPU, Qwen3-TTS GPU, or custom WAVs). Without it, visual guidance works silently; real-car audio playback is untested so far.
 - **Privacy in reports:** Never attach firmware, OEM map data, or OEM disc images. Hide VIN, licence plate, and
   home address in photos.
 
@@ -71,6 +70,7 @@ or copy this:
 | Search (city, street, house number, intersection) | | |
 | POIs | | |
 | Road shields | | |
+| Voice guidance (`VOICEDAT.KWI`, if enabled) | | |
 
 **Observations / photos:**
 ```
