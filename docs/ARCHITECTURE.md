@@ -18,14 +18,16 @@ DVD-ISO or SD card image (0x96)
 
 ## Files on the disc
 
-| File | Content |
-|---|---|
-| `ALLDATA.KWI` | Map parcels, multiple zoom levels |
-| `REGION.KWI` | Routing graph |
-| `INDEXDAT.KWI`, `IDX/*.IDX` | City, street, house number, intersection and POI search |
-| `VERPARA.KWI` | Road shield definitions |
-| `05.CMP` | Block table of the compressed files (`--compress`) |
-| `PAD.BIN` | Padding so the unit detects a DVD |
+| File | Content | Format |
+|---|---|---|
+| `ALLDATA.KWI` | Map parcels, multiple zoom levels | [ALLDATA.KWI](formats/ALLDATA_KWI.md) |
+| `REGION.KWI` | Routing graph | [REGION.KWI](formats/REGION_KWI.md) |
+| `INDEXDAT.KWI`, `IDX/*.IDX` | City, street, house number, intersection and POI search | [Address and intersections](formats/ADDRESS_AND_INTERSECTION_IDX.md), [POI](formats/POI_IDX.md) |
+| `VERPARA.KWI`, `PCT2MNG.KWI` | Road shield and POI icon definitions | [Shields](formats/VERPARA_AND_SHIELDS.md) |
+| `05.CMP` | Block table of the compressed files (`--compress`) | [05.CMP](formats/05_CMP.md) |
+| `PAD.BIN` | Padding so the unit detects a DVD | [Disc and SD layout](formats/DISC_AND_SD_LAYOUT.md) |
+
+[Format overview](formats/README.md): common primitives and links to every page.
 
 ## Emulator verification
 

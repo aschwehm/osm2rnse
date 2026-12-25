@@ -77,6 +77,18 @@ Failures are as useful as successes. Read [hardware testing](docs/HARDWARE_TESTI
 | [Architecture](docs/ARCHITECTURE.md) | Pipeline, disc files, emulator verification and upstream patches |
 | [Hardware testing](docs/HARDWARE_TESTING.md) | Safety notes and the test report checklist |
 
+## Reversed file formats
+
+Byte layouts of every file, starting at the [format overview](docs/formats/README.md):
+
+[Disc and SD layout](docs/formats/DISC_AND_SD_LAYOUT.md) ·
+[05.CMP](docs/formats/05_CMP.md) ·
+[ALLDATA.KWI](docs/formats/ALLDATA_KWI.md) ·
+[REGION.KWI](docs/formats/REGION_KWI.md) ·
+[Address and intersection search](docs/formats/ADDRESS_AND_INTERSECTION_IDX.md) ·
+[POI search](docs/formats/POI_IDX.md) ·
+[VERPARA and road shields](docs/formats/VERPARA_AND_SHIELDS.md)
+
 ## AI development disclaimer
 
 Large parts of the reverse engineering, code, tests, UI and documentation were developed with AI assistance, using

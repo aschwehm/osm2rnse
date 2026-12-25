@@ -78,6 +78,18 @@ oder kopiere diese Tabelle:
 | [Architektur](docs/ARCHITECTURE.md) | Pipeline, Dateien der Disc, Emulator-Prüfung und Upstream-Patches |
 | [Hardwaretest](docs/HARDWARE_TESTING.md) | Sicherheitshinweise und Checkliste für den Testbericht |
 
+## Dokumentierte Dateiformate (Englisch)
+
+Byte-Aufbau aller Dateien, Einstieg über die [Format-Übersicht](docs/formats/README.md):
+
+[Disc- und SD-Aufbau](docs/formats/DISC_AND_SD_LAYOUT.md) ·
+[05.CMP](docs/formats/05_CMP.md) ·
+[ALLDATA.KWI](docs/formats/ALLDATA_KWI.md) ·
+[REGION.KWI](docs/formats/REGION_KWI.md) ·
+[Adress- und Kreuzungssuche](docs/formats/ADDRESS_AND_INTERSECTION_IDX.md) ·
+[Sonderzielsuche](docs/formats/POI_IDX.md) ·
+[VERPARA und Straßenschilder](docs/formats/VERPARA_AND_SHIELDS.md)
+
 ## Hinweis zur KI-Entwicklung
 
 Große Teile von Reverse Engineering, Code, Tests, Oberfläche und Dokumentation sind mit KI-Unterstützung entstanden,

@@ -1,0 +1,165 @@
+# ALLDATA.KWI (map parcels)
+
+[Format index](README.md) · Writers: [`kiwi_writer.py`](../../src/osm2rnse/kiwi_writer.py),
+[`kiwi_geo.py`](../../src/osm2rnse/kiwi_geo.py). Units, grid and DSA: [common primitives](README.md#common-primitives).
+
+## File layout
+
+| Sector | Content |
+|---|---|
+| 0 | Data volume header |
+| 1 | Management records: 34 × `(u32 DSA, u16 size/32, char name[12])` |
+| 2 | Metadata table (charset, 8 UI language codes) |
+| 3.. | Parcel distribution header (PDMDH) with block tables |
+| then | Parcels, 32-byte aligned |
+| then | Parcel management tables, sector aligned |
+
+Used management records: `0` PDMDH, `1` `REGION.KWI`, `2` `INDEXDAT.KWI`, `29` metadata, `30` `PCT2MNG.KWI`.
+The rest are `FFFFFFFF, 0`.
+
+### Volume header (selected fields)
+
+| Offset | Content |
+|---|---|
+| `0x000` | Media ID (PID + 4 bytes) |
+| `0x00C` | Format string `AFEU:2.45,AGEU:2.45` (**verified**: checked on load) |
+| `0x040`, `0x080` | Data and system media IDs, each followed by a vendor string |
+| `0x0A0`, `0x0E0` | Format version and data version text |
+| `0x120` | Disc title |
+| `0x1C8`, `0x1D0` | Bounding box south-west and north-east (PID) |
+| `0x1D8` | `u16 32` logical sector, `u16 2048` sector size, `u16 0` |
+
+## Parcel lookup
+
+```text
+PDMDH -> level record (LMR) -> block set record -> block table -> parcel table -> parcel
+```
+
+- PDMDH header (30 bytes): `u16 words, 3 × u16 0`, four geonums (max lat, min lat, min lon, max lon),
+  then `u16` LMR words, block-set record words, `3`, level count `7`, block-set count `532`.
+- LMR (170 bytes): `u16 level<<10|…`, `u16`, `u32 scales[5]`, `u8 dims[12]` (block sets, blocks, parcels as
+  count-1, lat before lon), `u16` offset of its block-set records, `u16`, draw-order tables from byte 40.
+  **Verified:** without the draw-order tables only roads are drawn.
+- Block-set record (10 bytes): `u16 (level<<10)|index`, `u32` block table word offset, `u32` table words.
+- Block table: `(u32 DSA, u16 size/32)` per block, pointing at a parcel table.
+- Parcel table: `u16 0, u16 0xFFFF`, then 4096 × `(u32 DSA, u16 size/32)`, row-major from south-west.
+
+## Parcel
+
+### Header (124 bytes)
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | u16 | Header words (62) |
+| 2 | PID | South-west corner |
+| 10 | u16 | `(py << 8) \| px` within the block |
+| 12 | u16 | `0xE000` (single, non-integrated parcel) |
+| 14 | u32 | Per-level constant |
+| 18 | u16 | `0x00FA` |
+| 20 | u16 × 2 | Real parcel size, per level (**inferred** meaning) |
+| 24 | u16 × 2 | 0 |
+| 28 | u32, u16 | No route guidance frame: `FFFFFFFF`, 0 |
+| 34 | u16 | Region count 1 |
+| 36 | u32 | `max(level,2) << 26 \| region index`, see [REGION.KWI](REGION_KWI.md) |
+| 40 | 6 × (u32, u16) | Frame table: word offset from parcel start, size in words |
+| 76 | 8 × (u32, u16) | Neighbour parcels, all `FFFFFFFF, 0` |
+
+Frames 0..2 are road, background and name data; 3..5 are unused. A parcel is kept below 115,000 bytes
+(dense parcels are thinned: labels first, then minor roads).
+
+## Road frame
+
+Header (100 bytes): `u16 0x32`, `u16 0xFFFF`, `u8 16` display classes, `u8 7` additional slots,
+`u16 max(level,2) << 10`, then 16 × `(u16 word offset, u16 count)` and 7 × `(u16 offset, u16 words)`.
+Each class list starts with `u16 0xF000` (display flags), followed by its MultiLinks.
+Offsets count from the start of the road frame.
+
+### Road classes (verified styles)
+
+| Display class | rtype | OSM `highway` | Look |
+|---|---|---|---|
+| 12 | 0 | motorway | thick red |
+| 10 | 1, 2 | trunk, primary | thick red |
+| 9 | 3 | secondary | yellow |
+| 8 | 4 | tertiary | yellow |
+| 7 | 6, 7 | residential, unclassified, living street, pedestrian | white |
+| 4 | 7 | service (L0 only) | thin white |
+
+### Shape
+
+```text
+node  = u16 flags|delta_count(10 bit), u16 x, u16 y
+shape = node, deltas (int8 dx, int8 dy)..., node [, deltas..., node]
+```
+
+Flags: `0x2000` one-way along the points, `0x4000` against; set on both end nodes.
+Tunnel and bridge bits are not written.
+
+### MultiLink, map only (22-byte header)
+
+`u32 (total_words << 16) | 11`, `u16` nodes, `u16` shape words, `u16` table words, `u16 0`, `u16 0`,
+`u16 lattr`, `u32 link_id`, `u16 span`; then shape, `conn_info`, table.
+
+`lattr = rtype << 12`, plus `0x08C0` (one link) or `0x0880` (span > 0). With no `link_id` the low bits are 0.
+**Verified:** setting bit `0x0040` with a span > 0 crashes the unit.
+
+### MultiLink, routable L0 (28-byte header)
+
+`u32 ((total_words & 0xFFF) << 16) | 0x0900 | 14`, `u16 2`, `u16` shape words, `u16 3`, `u16 0`, `u16 0`,
+`u16 lattr`, `u32 link_id`, `u16 0, 1, 2, 5`; then shape, `conn_info` (16), table (6), fixed trailer (16, **inferred**).
+
+`lattr = rtype << 12 | 0x08D0` for rtype ≤ 4, else `| 0x08C0`. Bit `0x0010` lets destination search snap to the road.
+
+### conn_info (8 bytes per node)
+
+| Node | u32 key | u16 flags |
+|---|---|---|
+| first | `41 FF FF FF` | `0x4020 \| link_type` |
+| middle | `01 FF FF FF` | `0x8020 \| link_type` |
+| last | `81 FF FF FF` | `0x0020 \| link_type` |
+
+Then `u16` word offset of the node's table entry. The low 25 bits of the key name the next road section;
+all ones = none. **Verified:** a non-existent ID makes intersection search loop forever. Flag `0x0020` marks
+the link end used for distance calculation. Link types: 0 roundabout, 1 single, 2 dual carriageway, 5 ramp.
+
+The table holds, per node, the word offset of its shape; the first is followed by `0x0240`, each middle one by
+the number of the link (within the span) starting there.
+
+### Link ID table (additional slot 6, L0 routable)
+
+36-byte header (`u32 0, 0, 0, 0xAF542305`, then `u16 6, 6, 1, 4, 10, 3n, 0x0401, 0, n, 3`), followed by
+`n` sorted ranges `(u32 first_link_id, u16 count - 1)`.
+
+## Background frame
+
+`u16 0x41`, then 32 slots `(u16 word offset, u16 words)`. A slot holds `u16 1` (types), `u16 3`,
+`u16 (shape_class << 14) | count` (class 1 line, 2 polygon), then the records:
+
+`u16 words`, `u16 (scale_mask << 11) | n`, `u16 code`, `u16 log2(multiplier)`, `u16 x`, `u16 y`, `n × (int8, int8)`.
+
+| Code | Slot | Feature |
+|---|---|---|
+| `0x0140` | 0 | residential area (beige) |
+| `0x0141` | 0 | forest, park (green) |
+| `0x0123` | 1 area, 3 line | water |
+| `0x0142` | 6 | industrial, commercial |
+| `0x0242` | 7 line | railway (dashed) |
+| `0x0131` | 16 | country polygon; trailing `u16 country_code * 1000` |
+
+Polygons are closed, counter-clockwise rings. Country codes: see [address search](ADDRESS_AND_INTERSECTION_IDX.md#countries-and-zones).
+
+## Name frame
+
+`u16 0x21`, then 16 lists `(u16 word offset, u16 count)`. Every record is
+`u16 words, u16 (mask<<11)|(type<<8)|0x20, u16 attr, u16 0, u16 x, u16 y, …, u16 text_words, text`
+(Latin-1, zero padded to even length). The writer uses mask `0x1E`.
+
+| List | Type | Use | attr | Extra field before the length |
+|---|---|---|---|---|
+| 3 | 5 | street name | `0x0216` | `u16 0x1600 \| bearing` |
+| 4 | 1 | road shield | `0x01FE` | none, text `<code>\t<ref>`, see [shields](VERPARA_AND_SHIELDS.md) |
+| 5 | 6 | place name | `0x0104` city/town, `0x0106` other | `u16 0x8000` |
+
+`bearing` is the text direction in compass degrees folded into `0..179`: `round((90 - angle_ccw_from_east) % 180)`.
+The angle is measured in metric space, not raw parcel units. **Verified:** the same record renders correctly in
+2D and 3D birdview.
