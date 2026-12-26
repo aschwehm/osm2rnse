@@ -13,6 +13,7 @@ import pytest
 from test_gui_bbox import _post, base_url  # noqa: F401 - fixture
 
 from osm2rnse.cli import main
+from osm2rnse.iso_builder import build_iso
 from osm2rnse.iso_pure import build_pure_iso
 from osm2rnse.sd_builder import CARD_GB_CHOICES, build_sd_image, card_fat_mb
 
@@ -173,3 +174,34 @@ def test_pure_iso_root_directory_spanning_sectors(tmp_path: Path) -> None:
         records = _read(out, lba * 2048, size)
         assert records.count(b";1") == count + 1 and b"PAD.BIN;1" in records
         assert struct.unpack_from("<I", records, 10)[0] == size  # "." agrees with the PVD root record
+
+
+@pytest.mark.parametrize("backend", ["pure", "xorriso"])
+def test_sd_fit_data_omits_pad_bin_and_shrinks_part2(tmp_path: Path, backend: str) -> None:
+    if backend == "xorriso" and not shutil.which("xorriso"):
+        pytest.skip("xorriso not installed")
+    alldata = b"\xAA" * (64 * 1024)
+    region = b"\xBB" * (16 * 1024)
+    compact_iso = build_iso(
+        alldata,
+        tmp_path / f"compact_{backend}.iso",
+        extra_files={"REGION.KWI": region},
+        backend=backend,
+        min_sectors=0,
+    )
+    iso_sz = compact_iso.stat().st_size
+    # Compact ISO has valid PVD, NO PAD.BIN, and is tiny (< 2 MiB instead of ~883 MiB)
+    assert _read(compact_iso, 16 * 2048, 6) == b"\x01CD001"
+    lba, size = (struct.unpack("<I", _read(compact_iso, 16 * 2048 + o, 4))[0] for o in (158, 166))
+    root_recs = _read(compact_iso, lba * 2048, size)
+    assert b"ALLDATA.KWI;1" in root_recs and b"REGION.KWI;1" in root_recs
+    assert b"PAD.BIN" not in root_recs
+    assert iso_sz < 2 * 1024 * 1024
+
+    # Building a 32 GB SD image with compact ISO gives almost the full card to FAT32 Partition 1
+    sd_img = tmp_path / f"sd_{backend}.img"
+    stats = build_sd_image(compact_iso, sd_img, card_gb=32)
+    assert stats.fat_type == 0x0C
+    assert stats.part2_sectors == (iso_sz + 511) // 512
+    assert stats.fat_sectors // 2048 > 29_500  # ~880 MiB saved over padded 883 MiB ISO
+    assert _read(sd_img, stats.part2_start_lba * 512 + 16 * 2048, 6) == b"\x01CD001"

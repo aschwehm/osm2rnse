@@ -2,7 +2,7 @@
 
 [English](README.md) | [Deutsch](README.de.md)
 
-![Version 0.0.3a (Alpha)](https://img.shields.io/badge/version-0.0.3a%20(Alpha)-red)
+![Version 0.0.3b (Alpha)](https://img.shields.io/badge/version-0.0.3b%20(Alpha)-red)
 [![CI](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml)
 [![Release](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
@@ -24,9 +24,9 @@ On-screen menus and controls belong to that firmware and its rights holders.*
 
 > [!NOTE]
 > `v0.0.2b` booted and navigated on a **real Audi RNS-E 193** (`pcbbc 0310` firmware, SD Slot 2 `0x96`).
-> **`v0.0.3a` (Alpha)** fixes every issue found on that first road test (live turn-by-turn guidance, maneuver
+> **`v0.0.3b` (Alpha)** fixes every issue found on that first road test (live turn-by-turn guidance, maneuver
 > symbols, residential street snapping, multi-region overview lines, zoomed-out label clutter, saved-destination
-> country codes, and FAT32 4–32 GB SD card images) — verified in the emulator and ready for the next road test.
+> country codes, FAT32 4–32 GB SD card images, and optional auto-sized `0x96` Partition 2) — verified in the emulator and ready for the next road test.
 > Use at your own risk and do **not** modify the unit's firmware.
 
 If you own an RNS-E 193 and want to try a disc, please

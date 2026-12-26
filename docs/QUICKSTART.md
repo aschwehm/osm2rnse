@@ -67,6 +67,9 @@ Get an extract from [Geofabrik](https://download.geofabrik.de/). On Windows use 
 .venv/bin/osm2rnse region.osm.pbf -o out/bk.img
 .venv/bin/osm2rnse region.osm.pbf -o out/bk_32gb.img --sd-card-gb 32
 
+# Auto-size Partition 2 strictly to the generated nav data (omit ~883 MiB DVD PAD.BIN)
+.venv/bin/osm2rnse region.osm.pbf -o out/bk_32gb.img --sd-card-gb 32 --sd-fit-data
+
 # DVD-ISO plus SD card image in one run
 .venv/bin/osm2rnse region.osm.pbf -o out/bk.iso --sd-image out/bk.img --sd-card-gb 32
 ```

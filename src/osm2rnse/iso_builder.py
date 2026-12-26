@@ -141,8 +141,9 @@ def build_iso(
     compress: bool = False,
     backend: IsoBackend = "auto",
     voicedat_bytes: bytes | None = None,
+    min_sectors: int = MIN_DVD_SECTORS,
 ) -> Path:
-    """Write ALLDATA.KWI (+ optional routing/index/voice/05.CMP files) + PAD.BIN and build plain ISO-9660 DVD."""
+    """Write ALLDATA.KWI (+ optional routing/index/voice/05.CMP files) + optional PAD.BIN and build plain ISO-9660."""
     out_path = Path(out_iso)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -162,7 +163,7 @@ def build_iso(
             files,
             out_path,
             volume_id=volume_id,
-            min_sectors=MIN_DVD_SECTORS,
+            min_sectors=min_sectors,
             keep_dir=keep_dir,
         )
 
@@ -173,7 +174,7 @@ def build_iso(
     if extra_files:
         for data in extra_files.values():
             total_secs += (len(data) + SECTOR_SIZE - 1) // SECTOR_SIZE
-    pad_secs = max(1, MIN_DVD_SECTORS - total_secs)
+    pad_secs = max(1, min_sectors - total_secs) if min_sectors > 0 else 0
 
     def _populate_and_run(work_dir: Path) -> None:
         work_dir.mkdir(parents=True, exist_ok=True)
@@ -187,8 +188,9 @@ def build_iso(
                 dst = work_dir / clean
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 dst.write_bytes(data)
-        with (work_dir / "PAD.BIN").open("wb") as pf:
-            pf.truncate(pad_secs * SECTOR_SIZE)
+        if pad_secs > 0:
+            with (work_dir / "PAD.BIN").open("wb") as pf:
+                pf.truncate(pad_secs * SECTOR_SIZE)
 
         cmd = [
             "xorriso",
@@ -203,7 +205,8 @@ def build_iso(
         if has_cmp:
             # APM exp_headcreate_05 requires 05.CMP at a lower LBA than compressed files
             cmd.extend(["--sort-weight", "1000", "/05.CMP"])
-        cmd.extend(["--sort-weight", "-1000", "/PAD.BIN"])
+        if pad_secs > 0:
+            cmd.extend(["--sort-weight", "-1000", "/PAD.BIN"])
         cmd.extend([
             "-o",
             str(out_path),

@@ -74,7 +74,10 @@ LBA 2048+F     partition 2: type 0x96, ISO 9660 image
 `F = fat_mb * 2048` (512-byte sectors, default 16 MiB, allowed 16..30000 MiB). With `--sd-fs auto` (default),
 volumes `16..511 MiB` use FAT16 (`0x06`) and `512..30000 MiB` use FAT32 (`0x0C`, with FSInfo at sector 1 and
 backup boot sector at sector 6). `--sd-card-gb {4,8,16,32}` automatically sizes Partition 1 to fill an SDHC card
-with a ~2% flash-variance margin so the `.img` flashes cleanly with Rufus or `dd`.
+with a ~2% flash-variance margin so the `.img` flashes cleanly with Rufus or `dd`. Passing `--sd-fit-data`
+omits `PAD.BIN` from the SD ISO so Partition 2 (`0x96`) matches the exact size of the generated navigation files
+(giving ~750–850 MiB back to FAT32 Partition 1 on regional builds; note that the `jroark/rnse` emulator's
+`is_dvd()` check still expects > 450,000 sectors).
 
 ### MBR (512 bytes)
 

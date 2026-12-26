@@ -27,7 +27,7 @@ from urllib.parse import unquote, urlparse
 from osm2rnse import voice_tts
 from osm2rnse.countries import COUNTRIES
 from osm2rnse.cli import parse_bbox
-from osm2rnse.iso_builder import build_iso, compress_disc_files, resolve_iso_backend
+from osm2rnse.iso_builder import MIN_DVD_SECTORS, build_iso, compress_disc_files, resolve_iso_backend
 from osm2rnse.kiwi_geo import tile_dataset
 from osm2rnse.kiwi_writer import build_kiwi_disc_files
 from osm2rnse.osm_reader import BBox, read_osm
@@ -329,6 +329,7 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
         compress: bool = cfg["compress"]
         iso_backend = cfg["iso_backend"]
         sd_opts = {"fat_mb": cfg["sd_fat_mb"], "fs": cfg["sd_fs"], "card_gb": cfg["sd_card_gb"]}
+        sd_fit_data: bool = bool(cfg.get("sd_fit_data", False))
 
         voice_cfg: voice_tts.VoiceConfig | None = cfg.get("voice")
         total_stages = 5 if compress else 4
@@ -471,9 +472,13 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
                     extra_files=extra_files or None,
                     backend=resolved_backend,
                     voicedat_bytes=voicedat,
+                    min_sectors=0 if sd_fit_data else MIN_DVD_SECTORS,
                 )
                 ti1 = time.perf_counter()
-                job.log(f"[{stage_idx}/{total_stages}] Built staging ISO in {ti1 - ti0:.2f}s")
+                job.log(
+                    f"[{stage_idx}/{total_stages}] Built staging ISO "
+                    f"({iso_tmp.stat().st_size / (1024 * 1024):.1f} MiB) in {ti1 - ti0:.2f}s"
+                )
                 _check_cancel(job)
 
                 stage_idx += 1
@@ -485,7 +490,8 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
                 artifacts["sd"] = str(sd_path)
                 job.log(
                     f"[{stage_idx}/{total_stages}] Built SD image {sd_path.name} "
-                    f"({sd_stats.image_bytes:,} B) in {tsd1 - tsd0:.2f}s"
+                    f"({sd_stats.image_bytes:,} B; P1 {sd_stats.fat_sectors // 2048} MiB, "
+                    f"P2 0x96 {sd_stats.iso_bytes / (1024 * 1024):.1f} MiB) in {tsd1 - tsd0:.2f}s"
                 )
         else:
             iso_path = out_dir / f"{out_base}.iso"
@@ -508,12 +514,26 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
                 job.set_progress("Writing SD Card (FAT16/FAT32 + 0x96)", stage_idx, total_stages, 94)
                 sd_path = out_dir / f"{out_base}.img"
                 tsd0 = time.perf_counter()
-                sd_stats = build_sd_image(iso_path, sd_path, **sd_opts)
+                if sd_fit_data:
+                    with work_dir(out_dir) as tmpdir:
+                        sd_iso = tmpdir / f"{out_base}_sd.iso"
+                        build_iso(
+                            alldata,
+                            sd_iso,
+                            extra_files=extra_files or None,
+                            backend=resolved_backend,
+                            voicedat_bytes=voicedat,
+                            min_sectors=0,
+                        )
+                        sd_stats = build_sd_image(sd_iso, sd_path, **sd_opts)
+                else:
+                    sd_stats = build_sd_image(iso_path, sd_path, **sd_opts)
                 tsd1 = time.perf_counter()
                 artifacts["sd"] = str(sd_path)
                 job.log(
                     f"[{stage_idx}/{total_stages}] Built SD image {sd_path.name} "
-                    f"({sd_stats.image_bytes:,} B) in {tsd1 - tsd0:.2f}s"
+                    f"({sd_stats.image_bytes:,} B; P1 {sd_stats.fat_sectors // 2048} MiB, "
+                    f"P2 0x96 {sd_stats.iso_bytes / (1024 * 1024):.1f} MiB) in {tsd1 - tsd0:.2f}s"
                 )
 
         duration = round(time.perf_counter() - t0, 2)
@@ -913,6 +933,7 @@ def _make_handler(state: GuiState) -> type[BaseHTTPRequestHandler]:
                     sd_fat_mb = int(body.get("sd_fat_mb") or 16)
                     sd_card_gb = int(body["sd_card_gb"]) if body.get("sd_card_gb") else None
                     sd_fs = str(body.get("sd_fs") or "auto").lower()
+                    sd_fit_data = bool(body.get("sd_fit_data", False))
                     check_sd_options(sd_fat_mb, sd_fs, sd_card_gb)
 
                     voice_cfg = None
@@ -939,6 +960,7 @@ def _make_handler(state: GuiState) -> type[BaseHTTPRequestHandler]:
                             "sd_fat_mb": sd_fat_mb,
                             "sd_card_gb": sd_card_gb,
                             "sd_fs": sd_fs,
+                            "sd_fit_data": sd_fit_data,
                         }
                     )
                     worker = threading.Thread(target=_run_build_job, args=(job, state), daemon=True)
@@ -2500,6 +2522,14 @@ _INDEX_HTML = r"""<!DOCTYPE html>
               <option value="custom" data-i18n="sd_custom">Custom size (MiB)</option>
             </select>
             <input type="number" id="sd-fat-mb" class="hidden" min="16" max="30000" value="1024" aria-label="Music partition size in MiB">
+            <div class="toggle-row" style="margin-top:8px;">
+              <label class="dot-toggle">
+                <input type="checkbox" id="opt-sd-fit-data">
+                <span class="dot-toggle-label" data-i18n="tog_sd_fit_data">Auto-size Partition 2 to nav data</span>
+                <span class="dot-toggle-sub" data-i18n="tog_sd_fit_sub">(no 883 MiB DVD pad)</span>
+              </label>
+              <button type="button" class="help-tip" data-tip="tip_sd_fit_data" aria-label="Help: Auto-size Partition 2">?</button>
+            </div>
           </div>
         </div>
 
@@ -2843,6 +2873,9 @@ const I18N = {
     tip_output_dir: "Folder where finished .iso/.img files and temporary staging data are saved (keeps C:\\Temp clean on Windows).",
     tip_output_name: "Output filename without extension (e.g. rlp_map -> rlp_map.iso). Leave empty to derive automatically from the input file.",
     tip_sd_fat: "Partition 1 holds your MP3 music, the RNS-E map sits behind it in Partition 2 (type 0x96). Pick your card size to fill the whole card (FAT32, SDHC up to 32 GB). Compact keeps the file small. Custom: 16..30000 MiB, FAT32 from 512 MiB. A card-sized image is as large as the card, so flashing takes a while.",
+    tog_sd_fit_data: "Auto-size Partition 2 to nav data",
+    tog_sd_fit_sub: "(no 883 MiB DVD pad)",
+    tip_sd_fit_data: "Sizes Partition 2 (0x96) strictly to the generated navigation files by omitting the ~883 MiB DVD PAD.BIN. Saves ~750–850 MiB for MP3s in Partition 1 on regional maps. Keep unchecked if booting the .img in the jroark/rnse emulator (its DVD check expects > 879 MiB).",
     tip_routing: "Generates the multi-level routing graph (REGION.KWI) with speed limits, one-ways, and roundabouts. Uncheck for a map-only view.",
     tip_search: "Builds city, street, and house-number search indexes (IDX) for the RNS-E destination entry menu. Requires Routing Graph.",
     tip_pois: "Adds highway/federal road shields (e.g. A61, B41) and Special Destinations (fuel, parking, hospitals, restaurants, hotels, etc.).",
@@ -2947,6 +2980,9 @@ const I18N = {
     tip_output_dir: "Zielordner für die fertigen .iso/.img-Dateien sowie temporäre Arbeitsdaten (lässt C:\\Temp auf Windows sauber).",
     tip_output_name: "Dateiname ohne Endung (z. B. rlp_karte -> rlp_karte.iso). Leer lassen, um automatisch den Namen der Eingabedatei zu verwenden.",
     tip_sd_fat: "Partition 1 nimmt deine MP3-Musik auf, die RNS-E-Karte liegt dahinter in Partition 2 (Typ 0x96). Mit der passenden Kartengröße wird die ganze Karte genutzt (FAT32, SDHC bis 32 GB). Kompakt hält die Datei klein. Eigene Größe: 16..30000 MiB, ab 512 MiB FAT32. Ein Image in Kartengröße ist so groß wie die Karte, das Flashen dauert entsprechend.",
+    tog_sd_fit_data: "Partition 2 an Kartendaten anpassen",
+    tog_sd_fit_sub: "(ohne 883-MiB-DVD-Pad)",
+    tip_sd_fit_data: "Macht Partition 2 (0x96) exakt so groß wie die erzeugten Navigationsdateien und lässt das ~883-MiB-DVD-Padding (PAD.BIN) weg. Spart bei Bundesländern ~750–850 MiB zugunsten der Musikpartition (FAT32). Deaktiviert lassen, wenn das .img im jroark/rnse-Emulator gebootet werden soll (DVD-Prüfung erwartet > 879 MiB).",
     tip_routing: "Erzeugt den mehrstufigen Routing-Graphen (REGION.KWI) inkl. Tempolimits, Einbahnstraßen und Kreisverkehren. Ohne Haken entsteht eine reine Anzeigekarte.",
     tip_search: "Erstellt Orts-, Straßen- und Hausnummern-Suchindizes (IDX) für die RNS-E-Zieleingabe. Benötigt den Routing-Graph.",
     tip_pois: "Fügt Autobahn-/Bundesstraßenschilder (z. B. A61, B41) sowie Sonderziele (Tankstellen, Parkplätze, Kliniken, Restaurants, Hotels usw.) hinzu.",
@@ -3916,9 +3952,10 @@ async function startBuild() {
 
 function sdPayload() {
   const preset = $("sd-preset").value;
-  if (preset === "compact") return { sd_fat_mb: 16, sd_fs: "fat16" };
-  if (preset === "custom") return { sd_fat_mb: parseInt($("sd-fat-mb").value || "16", 10), sd_fs: "auto" };
-  return { sd_card_gb: parseInt(preset, 10), sd_fs: "fat32" };
+  const fit = $("opt-sd-fit-data").checked;
+  if (preset === "compact") return { sd_fat_mb: 16, sd_fs: "fat16", sd_fit_data: fit };
+  if (preset === "custom") return { sd_fat_mb: parseInt($("sd-fat-mb").value || "16", 10), sd_fs: "auto", sd_fit_data: fit };
+  return { sd_card_gb: parseInt(preset, 10), sd_fs: "fat32", sd_fit_data: fit };
 }
 
 async function cancelBuild() {

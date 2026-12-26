@@ -9,7 +9,7 @@ from pathlib import Path
 
 from osm2rnse import voice_tts
 from osm2rnse.countries import COUNTRIES
-from osm2rnse.iso_builder import build_iso, compress_disc_files
+from osm2rnse.iso_builder import MIN_DVD_SECTORS, build_iso, compress_disc_files
 from osm2rnse.kiwi_geo import tile_dataset
 from osm2rnse.kiwi_writer import build_kiwi_disc_files
 from osm2rnse.osm_reader import BBox, read_osm
@@ -66,6 +66,11 @@ def main(argv: list[str] | None = None) -> int:
         choices=CARD_GB_CHOICES,
         default=None,
         help="Size Partition 1 so the image fills an SD card of this size (overrides --sd-fat-mb)",
+    )
+    parser.add_argument(
+        "--sd-fit-data",
+        action="store_true",
+        help="Size SD Partition 2 (0x96) strictly to the generated navigation files (omit ~883 MiB DVD PAD.BIN)",
     )
     parser.add_argument(
         "--bbox",
@@ -248,6 +253,7 @@ def _build(args: argparse.Namespace, pool: WorkerPool, voicedat: bytes | None) -
     if out_fmt == "auto":
         out_fmt = "sd" if args.output.suffix.lower() == ".img" else "iso"
 
+    sd_min_sectors = 0 if args.sd_fit_data else MIN_DVD_SECTORS
     if out_fmt == "sd":
         with work_dir(args.output.parent) as tmpdir:
             iso_tmp = (args.keep_dir / "disc.iso") if args.keep_dir is not None else (tmpdir / "disc.iso")
@@ -258,6 +264,7 @@ def _build(args: argparse.Namespace, pool: WorkerPool, voicedat: bytes | None) -
                 extra_files=extra_files or None,
                 backend=args.iso_backend,
                 voicedat_bytes=voicedat,
+                min_sectors=sd_min_sectors,
             )
             t4 = time.perf_counter()
             print(f"[4/5] Built staging ISO {iso_path} in {t4 - t3:.2f}s")
@@ -283,9 +290,24 @@ def _build(args: argparse.Namespace, pool: WorkerPool, voicedat: bytes | None) -
         t4 = time.perf_counter()
         if args.sd_image is not None:
             print(f"[4/5] Built ISO {iso_path} in {t4 - t3:.2f}s")
-            sd_stats = build_sd_image(
-                iso_path, args.sd_image, fat_mb=args.sd_fat_mb, fs=args.sd_fs, card_gb=args.sd_card_gb
-            )
+            if args.sd_fit_data:
+                with work_dir(args.sd_image.parent) as tmpdir:
+                    sd_iso = tmpdir / "sd_compact.iso"
+                    build_iso(
+                        alldata,
+                        sd_iso,
+                        extra_files=extra_files or None,
+                        backend=args.iso_backend,
+                        voicedat_bytes=voicedat,
+                        min_sectors=0,
+                    )
+                    sd_stats = build_sd_image(
+                        sd_iso, args.sd_image, fat_mb=args.sd_fat_mb, fs=args.sd_fs, card_gb=args.sd_card_gb
+                    )
+            else:
+                sd_stats = build_sd_image(
+                    iso_path, args.sd_image, fat_mb=args.sd_fat_mb, fs=args.sd_fs, card_gb=args.sd_card_gb
+                )
             t5 = time.perf_counter()
             print(
                 f"[5/5] Built SD image {sd_stats.image_path} ({sd_stats.image_bytes:,} B; "

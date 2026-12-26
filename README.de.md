@@ -2,7 +2,7 @@
 
 [English](README.md) | [Deutsch](README.de.md)
 
-![Version 0.0.3a (Alpha)](https://img.shields.io/badge/version-0.0.3a%20(Alpha)-red)
+![Version 0.0.3b (Alpha)](https://img.shields.io/badge/version-0.0.3b%20(Alpha)-red)
 [![CI](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml)
 [![Release](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
@@ -24,9 +24,9 @@ Menüs und Bedienelemente gehören zu dieser Firmware und ihren Rechteinhabern.*
 
 > [!NOTE]
 > `v0.0.2b` lief auf einem **echten Audi RNS-E 193** (`pcbbc 0310`, SD-Slot 2 `0x96`) mit Karte, Suche, POIs und Routing.
-> **`v0.0.3a` (Alpha)** behebt alle Befunde der ersten Testfahrt (Live-Zielführung, Abbiegeboxen & Kreuzungszoom,
+> **`v0.0.3b` (Alpha)** behebt alle Befunde der ersten Testfahrt (Live-Zielführung, Abbiegeboxen & Kreuzungszoom,
 > Wohnstraßen-Snap, Mehrregionen-Übersichtslinie, saubere Orts-/Straßennamen beim Rauszoomen, OEM-kompatible
-> Länder-Zonen-IDs und FAT32-SD-Images für 4–32 GB) — im Emulator verifiziert und bereit für die nächste Probefahrt.
+> Länder-Zonen-IDs, FAT32-SD-Images für 4–32 GB und optional exakt an die Kartendaten angepasste Partition 2) — im Emulator verifiziert und bereit für die nächste Probefahrt.
 > Nutzung auf eigenes Risiko, die Gerätefirmware **nicht** verändern.
 
 Du hast ein RNS-E 193 und willst eine Disc ausprobieren? Dann

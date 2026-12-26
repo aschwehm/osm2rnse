@@ -166,7 +166,8 @@ def build_pure_iso(
     ts17 = _pvd_timestamp(now)
 
     # An auto-generated PAD.BIN needs its root record counted in the directory size
-    if pad_bytes_explicit is None:
+    auto_pad = pad_bytes_explicit is None and min_sectors > 0
+    if auto_pad:
         root.files.append(("PAD.BIN", b""))
 
     # Compute each directory's byte size using dummy LBA 0 first (record sizes don't depend on LBA)
@@ -216,11 +217,16 @@ def build_pure_iso(
 
     # Assign file LBAs starting right after Path Tables
     files_start_lba = cur_lba
-    if pad_bytes_explicit is None:
+    if auto_pad:
         pad_secs = max(1, min_sectors - (files_start_lba + non_pad_secs))
         pad_size = pad_secs * SECTOR_SIZE
         has_pad = False
         ordered_with_pad = [(p, d) for p, d in ordered_files if p != "PAD.BIN"] + [("PAD.BIN", b"")]
+    elif pad_bytes_explicit is None:
+        pad_secs = 0
+        pad_size = 0
+        has_pad = True
+        ordered_with_pad = ordered_files
     else:
         pad_secs = (pad_bytes_explicit + SECTOR_SIZE - 1) // SECTOR_SIZE
         pad_size = pad_bytes_explicit
