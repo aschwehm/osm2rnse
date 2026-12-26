@@ -24,7 +24,7 @@ The rest are `FFFFFFFF, 0`.
 | `0x000` | Media ID (PID + 4 bytes) |
 | `0x00C` | Format string `AFEU:2.45,AGEU:2.45` (**verified**: checked on load) |
 | `0x040`, `0x080` | Data and system media IDs, each followed by a vendor string |
-| `0x0A0`, `0x0E0` | Format version and data version text |
+| `0x0A0`, `0x0E0` | Format version and data version text (`DATA VERSION NN/NN/NN/NN`, content-hashed from the map body so the unit re-snaps saved NVRAM destinations after a map update) |
 | `0x120` | Disc title |
 | `0x1C8`, `0x1D0` | Bounding box south-west and north-east (PID) |
 | `0x1D8` | `u16 32` logical sector, `u16 2048` sector size, `u16 0` |

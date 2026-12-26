@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import bisect
+import hashlib
 import itertools
 import math
 import pickle
@@ -192,11 +193,30 @@ def chunk_deltas(dx: int, dy: int, step_max: int = 120) -> list[tuple[int, int]]
     return pts
 
 
+def content_version(parts: Iterable[bytes]) -> str:
+    """Return a data version that changes with the map data, in the form of the reference disc (``NN/NN/NN/NN``).
+
+    The unit stores a destination as parcel, display class and position of its road, together with the data
+    version of the disc. While that version stays the same it uses the stored position without looking at the
+    road, so after a map update with the same version the route ends at whatever road is there now. With
+    another version it searches the road at the stored coordinates again.
+    """
+    digest = hashlib.sha256()
+    for part in parts:
+        digest.update(part)
+    digits = f"{int.from_bytes(digest.digest()[:8], 'big') % 10**8:08d}"
+    return "/".join(digits[i : i + 2] for i in range(0, 8, 2))
+
+
 def build_datavol(
     title: str = "OSM2RNSE",
     bbox: tuple[float, float, float, float] | None = None,
+    data_version: str = "00/00/00/00",
 ) -> bytes:
-    """Build Sector 0 (2048 B) datavol_t passing dvc_chksysmid/dvc_chkafmtver/lblread."""
+    """Build Sector 0 (2048 B) datavol_t passing dvc_chksysmid/dvc_chkafmtver/lblread.
+
+    ``data_version`` (``NN/NN/NN/NN``) must differ between discs with different maps, see content_version().
+    """
     buf = bytearray(SECTOR_SIZE)
     buf[0x000:0x008] = encode_pid(52.435, 10.7775)
     buf[0x008:0x00C] = struct.pack(">BBH", 0x00, 0x00, 0x0722)
@@ -210,7 +230,7 @@ def build_datavol(
     buf[0x08C:0x095] = b"aisin-aw\x00"
 
     buf[0x0A0 : 0x0A0 + 27] = b"FORMAT VERSION KIWI01-22-00"
-    buf[0x0E0 : 0x0E0 + 24] = b"DATA VERSION 26/12/24/01"
+    buf[0x0E0 : 0x0E0 + 24] = b"DATA VERSION " + data_version.encode("ascii")
     raw_title = encode_latin1(title, max_len=120) or b"OSM2RNSE"
     buf[0x120 : 0x120 + len(raw_title)] = raw_title
     buf[0x1A8 : 0x1A8 + 10] = b"V 00.01.00"
@@ -1775,7 +1795,8 @@ def _assemble_alldata_internal(
         struct.pack_into(">IH12s", mhr, 30 * 18, 0, 1, b"PCT2MNG.KWI\x00")
 
     del all_parcel_blobs
-    out = b"".join([build_datavol(title=title, bbox=bbox), mhr, meta_bytes, pdmdh_bytes, *parcel_stream, parman_stream])
+    body = [mhr, meta_bytes, pdmdh_bytes, *parcel_stream, parman_stream]
+    out = b"".join([build_datavol(title=title, bbox=bbox, data_version=content_version(body)), *body])
     stats.alldata_bytes = len(out)
     return out, stats, hierarchy, partitions
 

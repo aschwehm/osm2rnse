@@ -2,7 +2,7 @@
 
 [English](README.md) | [Deutsch](README.de.md)
 
-![Version 0.0.5a (Alpha)](https://img.shields.io/badge/version-0.0.5a%20(Alpha)-red)
+![Version 0.0.5b (Alpha)](https://img.shields.io/badge/version-0.0.5b%20(Alpha)-red)
 [![CI](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml)
 [![Release](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
@@ -26,10 +26,11 @@ On-screen menus and controls belong to that firmware and its rights holders.*
 > `v0.0.3b` passed a **live real-car road test on an Audi RNS-E 193** (`pcbbc 0310` firmware, SD Slot 2 `0x96`):
 > 2D/3D maps, search, routing, roundabout exit announcements, one-way icons, 3–4 s rerouting, clean zoomed-out
 > overview labels, and **spoken `VOICEDAT.KWI` voice guidance over car speakers** all worked.
-> **`v0.0.5a` (Alpha)** adds **on-screen speed-limit signs** directly from OpenStreetMap (`maxspeed`,
+> **`v0.0.5b` (Alpha)** adds **on-screen speed-limit signs** directly from OpenStreetMap (`maxspeed`,
 > `maxspeed:forward` / `:backward`, `none` / `DE:motorway` → red-bordered numeric signs + blue German `130`
-> advisory sign via the MultiLink trailer and generated `SPW.CFG`), on top of the `v0.0.4a` routing & guidance
-> fixes (no more straight-on maneuver spam, no regional detours, car access filtering, improved snapping & labels).
+> advisory sign via the MultiLink trailer and generated `SPW.CFG`), fixes **stale saved NVRAM destinations
+> after map updates** by deriving a content-hashed `DATA VERSION` per build, and includes the `v0.0.4a`
+> routing & guidance fixes (real-car verified: straight-on spam eliminated!).
 > Use at your own risk and do **not** modify the unit's firmware.
 
 If you own an RNS-E 193 and want to try a disc, please

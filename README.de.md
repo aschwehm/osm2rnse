@@ -2,7 +2,7 @@
 
 [English](README.md) | [Deutsch](README.de.md)
 
-![Version 0.0.5a (Alpha)](https://img.shields.io/badge/version-0.0.5a%20(Alpha)-red)
+![Version 0.0.5b (Alpha)](https://img.shields.io/badge/version-0.0.5b%20(Alpha)-red)
 [![CI](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml)
 [![Release](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
@@ -26,10 +26,11 @@ Menüs und Bedienelemente gehören zu dieser Firmware und ihren Rechteinhabern.*
 > `v0.0.3b` hat die **Live-Testfahrt auf einem echten Audi RNS-E 193** (`pcbbc 0310`, SD-Slot 2 `0x96`) bestanden:
 > 2D/3D-Karte, Zielsuche, Routing, Kreisverkehr-Ausfahrtsansagen, Einbahn-Symbole, 3–4-s-Rerouting, saubere
 > Übersichtskarte und **gesprochene `VOICEDAT.KWI`-Sprachausgabe über die Autolautsprecher** liefen stabil.
-> **`v0.0.5a` (Alpha)** ergänzt **Tempolimit-Schilder direkt auf der Karte** aus OpenStreetMap (`maxspeed`,
+> **`v0.0.5b` (Alpha)** ergänzt **Tempolimit-Schilder direkt auf der Karte** aus OpenStreetMap (`maxspeed`,
 > `maxspeed:forward` / `:backward`, `none` / `DE:motorway` → rot umrandete Zahlenschilder + blaues `130`-Schild
-> Richtgeschwindigkeit über den MultiLink-Trailer und generierte `SPW.CFG`), zusätzlich zu den `v0.0.4a`-Fixes
-> (kein Geradeaus-Manöver-Spam, keine regionalen Umwege, Pkw-Zugangsfilter, besserer Snap & 1-km-Ortsnamen).
+> Richtgeschwindigkeit über den MultiLink-Trailer und generierte `SPW.CFG`), behebt **veraltete gespeicherte
+> NVRAM-Ziele nach Karten-Updates** über eine inhaltsabhängige `DATA VERSION` je Build und enthält die im Auto
+> bestätigten `v0.0.4a`-Fixes (kein Geradeaus-Manöver-Spam mehr!).
 > Nutzung auf eigenes Risiko, die Gerätefirmware **nicht** verändern.
 
 Du hast ein RNS-E 193 und willst eine Disc ausprobieren? Dann
