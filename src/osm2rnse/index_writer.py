@@ -576,13 +576,18 @@ def build_area_chain(base_w: int, dict_path: str, dict_hdr_words: int) -> bytes:
 
 
 def make_link_resolver(links):
-    """Return f(lat, lon) -> (link_id, lat, lon) snapped onto the nearest L0 link of the same parcel."""
+    """Return f(lat, lon) -> (link_id, lat, lon) snapped onto the nearest suitable L0 link.
+
+    The parcel of the point comes first, the ones around it only count if it has no link. A road gets a
+    handicap if it is probably not the one a place belongs to: motorways and unnamed service roads.
+    """
     spec = LEVEL_BY_ID[0]
     by_parcel: dict[tuple[int, int], list] = {}
     for lnk in links:
         xs, ys = [p[0] for p in lnk.points], [p[1] for p in lnk.points]
         x0, y0 = min(xs), min(ys)
-        by_parcel.setdefault((x0 // 4096, y0 // 4096), []).append((x0, y0, max(xs), max(ys), lnk))
+        extra = 90.0 if lnk.rtype <= 1 else 50.0 if lnk.rtype == 7 and not lnk.name else 0.0  # units of about 0.5 m
+        by_parcel.setdefault((x0 // 4096, y0 // 4096), []).append((x0, y0, max(xs), max(ys), lnk, extra))
 
     def resolve(lat: float, lon: float) -> tuple[int, float, float]:
         gx, gy = grid_index_for_lonlat(lon, lat, spec)
@@ -590,18 +595,22 @@ def make_link_resolver(links):
         x, y = wgs84_to_parcel_local(lon, lat, ll_lon, ll_lat, spec)
         x += gx * 4096
         y += gy * 4096
+        squeeze = math.cos(math.radians(lat)) * spec.dlon / spec.dlat  # units are shorter from west to east
         best = (math.inf, 0, x, y)
-        for x0, y0, x1, y1, lnk in by_parcel.get((gx, gy), ()):
-            if max(x0 - x, 0, x - x1) ** 2 + max(y0 - y, 0, y - y1) ** 2 > best[0]:
+        near = by_parcel.get((gx, gy)) or [
+            item for dx in range(-3, 4) for dy in range(-3, 4) for item in by_parcel.get((gx + dx, gy + dy), ())
+        ]
+        for x0, y0, x1, y1, lnk, extra in near:
+            if math.hypot(max(x0 - x, 0, x - x1) * squeeze, max(y0 - y, 0, y - y1)) + extra > best[0]:
                 continue
             for (ax, ay), (bx, by) in zip(lnk.points, lnk.points[1:]):
                 dx, dy = bx - ax, by - ay
                 if not (dx or dy):
                     continue
-                t = ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)
+                t = ((x - ax) * dx * squeeze**2 + (y - ay) * dy) / (dx * dx * squeeze**2 + dy * dy)
                 t = min(0.95, max(0.05, t))  # stay inside the segment, never on a parcel edge
                 qx, qy = ax + t * dx, ay + t * dy
-                best = min(best, ((x - qx) ** 2 + (y - qy) ** 2, lnk.link_id, qx, qy))
+                best = min(best, (math.hypot((x - qx) * squeeze, y - qy) + extra, lnk.link_id, qx, qy))
         _d, lid, qx, qy = best
         return lid, ll_lat + (qy / 4096 - gy) * spec.dlat, ll_lon + (qx / 4096 - gx) * spec.dlon
 
@@ -797,9 +806,14 @@ def build_sadsr_idx(
         lk_kych = _to_search_key(lnk.name, max_len=48)
         if not lk_kych:
             continue
-        mid_lon, mid_lat = _l0_global_to_lonlat(lnk.points[len(lnk.points) // 2])
+        # Centre of the middle segment: an end point is a junction and may lie in the next parcel
+        k = (len(lnk.points) - 1) // 2
+        (ax, ay), (bx, by) = lnk.points[k], lnk.points[k + 1]
+        mid_lon, mid_lat = _l0_global_to_lonlat(((ax + bx) / 2, (ay + by) / 2))
         links_by_street[lk_kych].append((lnk.link_id, mid_lon, mid_lat))
 
+    resolve_link = make_link_resolver(links)
+    known_streets = {key for key, _display in global_streets}
     nearest_link: dict[bytes, NearestPoint] = {}
     # Aggregated per-(kych, link_id): [min_hn, max_hn, lat, lon, Counter[postcode]]
     global_hn_by_link: dict[tuple[bytes, int], list] = {}
@@ -812,13 +826,16 @@ def build_sadsr_idx(
         if not nums:
             continue
         cands = links_by_street.get(kych)
-        if not cands:
+        squeeze = math.cos(math.radians(addr.lat))
+        if cands:
+            if kych not in nearest_link:
+                nearest_link[kych] = NearestPoint([(c[2], c[1]) for c in cands])
+            best_lid, best_lon, best_lat = cands[nearest_link[kych].find(addr.lat, addr.lon, squeeze)]
+        elif links and kych in known_streets:  # closed to cars: lead to the nearest open road
+            best_lid, best_lat, best_lon = resolve_link(addr.lat, addr.lon)
+        else:
             continue
-        cos2 = math.cos(math.radians(addr.lat)) ** 2
-        if kych not in nearest_link:
-            nearest_link[kych] = NearestPoint([(c[2], c[1]) for c in cands])
-        best_lid, best_lon, best_lat = cands[nearest_link[kych].find(addr.lat, addr.lon, cos2)]
-        if (addr.lat - best_lat) ** 2 + ((addr.lon - best_lon) * cos2) ** 2 > 0.025 * 0.025:
+        if (addr.lat - best_lat) ** 2 + ((addr.lon - best_lon) * squeeze) ** 2 > 0.025 * 0.025:
             continue
         plz = _normalize_postcode(addr.postcode)
         if plz:
@@ -845,15 +862,13 @@ def build_sadsr_idx(
         )
         item = (lid, l_lat, l_lon, plz, lo_n, hi_n)
         global_hn_ranges[kych].append(item)
-        cos2 = math.cos(math.radians(l_lat)) ** 2
-        for c in finder.at(l_lat, l_lon, cos2):
+        for c in finder.at(l_lat, l_lon):
             city_hn_ranges[(c[0], kych)].append(item)
 
     # Build SRT1 (ADDRESS RANGE) records: 20 B bare or 28/32/34 B with OSM house-number ranges
     raw_srt1_recs: list[bytes] = []
     srt1_cur_w = 0
     hn_range_count = 0
-    resolve_link = make_link_resolver(links)
 
     def _emit_street_srt1(
         kych: bytes,

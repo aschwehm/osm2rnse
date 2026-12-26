@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import marshal
 import math
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -12,6 +12,7 @@ from osm2rnse.osm_reader import (
     OsmDataset,
     PlaceFeature,
     RoadFeature,
+    junction_links,
     shared_vertices,
     split_points,
     split_road,
@@ -144,12 +145,15 @@ ROUTE_CLASS: dict[str, int] = {
     "primary_link": 2,
     "secondary": 1,
     "secondary_link": 1,
+    "tertiary": 1,
+    "tertiary_link": 1,
 }
 
 # KIWI link types (Slot 2 +8 bits 4..6, Slot 2 +16 bits 11..13, MultiLink conn_info bits 0..3)
 LINK_ROUNDABOUT = 0
 LINK_SINGLE = 1  # single carriageway
 LINK_DUAL = 2  # one carriageway of a divided road
+LINK_JUNCTION = 4  # piece of road inside a junction
 LINK_RAMP = 5
 
 
@@ -162,6 +166,8 @@ def road_type(road: RoadFeature) -> tuple[int, int, int]:
         rtype = 2
     if road.roundabout:
         link_type = LINK_ROUNDABOUT
+    elif road.in_junction:
+        link_type = LINK_JUNCTION
     elif road.highway.endswith("_link"):
         link_type = LINK_RAMP
     elif road.oneway and road.highway in ("motorway", "trunk"):
@@ -205,6 +211,7 @@ class ClippedRoad:
     speed: int = 50
     route_class: int = 0
     top_level: int = 0  # coarsest map level that shows the road
+    routable: bool = True  # False: drawn without a routing link
     span: int = 0  # number of further link IDs the road covers
     nodes: tuple[tuple[int, int], ...] = ()  # (point index, link number within the span) where a further link begins
     link_id: int | None = None  # fixed routing link ID (points then are exactly one link)
@@ -267,6 +274,7 @@ class ParcelData:
     places: list[ClippedPlace] = field(default_factory=list)
     road_labels: list[ClippedRoadLabel] = field(default_factory=list)
     shields: list[ClippedShield] = field(default_factory=list)
+    min_named_dc: int = 0  # roads of a lower display class get no name for the turn boxes
 
 
 def grid_index_for_lonlat(lon: float, lat: float, spec: LevelSpec) -> tuple[int, int]:
@@ -588,6 +596,8 @@ def quantize_polyline(
         elif preserve_endpoints and len(out) >= 2 and out[-1] != (ex, ey):
             if (ex, ey) != out[-2]:
                 out[-1] = (ex, ey)
+            else:
+                out.append((ex, ey))
     if len(out) < 2 or _polyline_length(out) < min_total_len:
         return []
     return out
@@ -698,7 +708,7 @@ def _initial_place_ds(place: str, population: int, level: int) -> int:
         if place == "town":
             return 0x1E if population >= 15_000 else 0x1C
         if place == "village":
-            return 0x18 if population >= 2_000 else 0x10
+            return 0x1C  # places too close to a more important one drop out per scale
         return 0x10  # suburb: 400m only
     if level == 4:
         if place == "city":
@@ -868,7 +878,7 @@ def _tile_road(road: RoadFeature, level: int, levels: tuple[int, ...], out: _Til
                 preserve_endpoints=(level == 0),
             )
             if len(q) >= 2:
-                # Fields of ClippedRoad up to top_level
+                # Fields of ClippedRoad up to routable
                 out.part(gx, gy)[0].append(
                     (
                         _raw(q),
@@ -883,6 +893,7 @@ def _tile_road(road: RoadFeature, level: int, levels: tuple[int, ...], out: _Til
                         speed,
                         route_class,
                         top_level,
+                        road.routable,
                     )
                 )
 
@@ -896,12 +907,12 @@ def _tile_features(task: tuple[str, Any, tuple[int, ...]]) -> dict[int, tuple[di
         eps = _simplify_eps(level)
         res = _TileResult()
         if kind == "roads":
-            for road, cuts in items:
+            for road, cuts, inside in items:
                 if not _allowed_road(road.highway, level):
                     continue
                 _tile_road_texts(road, level, res)
                 # Split at junctions on Level 0 for a connected routing graph
-                for part in split_road(road, cuts) if level == 0 and cuts is not None else (road,):
+                for part in split_road(road, cuts, inside) if level == 0 and cuts is not None else (road,):
                     _tile_road(part, level, levels, res)
         elif kind == "bg_lines":
             for bl in items:
@@ -930,7 +941,7 @@ def _tile_features(task: tuple[str, Any, tuple[int, ...]]) -> dict[int, tuple[di
     return out
 
 
-def _by_points(items: list[Any], size: Callable[[Any], int], limit: int = 40_000) -> Iterator[list[Any]]:
+def _by_points(items: Iterable[Any], size: Callable[[Any], int], limit: int = 40_000) -> Iterator[list[Any]]:
     """Split features into consecutive groups of similar work."""
     group: list[Any] = []
     total = 0
@@ -952,11 +963,18 @@ def tile_dataset(
 ) -> dict[int, ParcelMap]:
     """Tile WGS84 OSM features into KIWI parcels across requested zoom levels."""
     pool = pool or WorkerPool(1)
-    shared = shared_vertices(dataset.roads) if split_junctions else set()
+    cuts: list[list[int] | None] = [None] * len(dataset.roads)
+    inside: dict[int, set[int]] = {}
+    if split_junctions:
+        shared = shared_vertices(dataset.roads)
+        cuts = [split_points(r, shared) for r in dataset.roads]
+        inside = junction_links(dataset.roads, cuts)
+        del shared
 
     def tasks() -> Iterator[tuple[str, Any, tuple[int, ...]]]:
-        for roads in _by_points(dataset.roads, lambda r: len(r.coords)):
-            yield "roads", [(r, split_points(r, shared) if split_junctions else None) for r in roads], levels
+        rows = ((r, cuts[n], inside.get(n, ())) for n, r in enumerate(dataset.roads))
+        for roads in _by_points(rows, lambda row: len(row[0].coords)):
+            yield "roads", roads, levels
         for lines in _by_points(dataset.bg_lines, lambda b: len(b.coords)):
             yield "bg_lines", lines, levels
         for polygons in _by_points(dataset.polygons, lambda p: sum(len(r) for r in p.rings)):

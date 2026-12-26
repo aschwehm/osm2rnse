@@ -6,7 +6,7 @@ import collections
 import heapq
 import math
 import struct
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 
 from osm2rnse.kiwi_geo import (
@@ -23,13 +23,16 @@ from osm2rnse.parallel import PointArray, WorkerPool
 SECTOR_SIZE = 2048
 LOG_SIZE = 32
 
-MAX_REGION_NODES = 7500       # Safe margin below 13-bit limit (8191)
+# Regions about as large as the largest on the reference disc (6,920 links, 5,958 nodes, 306 KB), because
+# outside the regions of start and destination the firmware only uses roads of the upper levels.
+MAX_REGION_NODES = 5500
 MAX_REGION_CELLS = 200        # Safe margin below 8-bit Slot-7 cell index (256)
-MAX_REGION_LINKS = 4500       # Safe margin below 16-bit Slot-1/Slot-2 word size limits
+MAX_REGION_LINKS = 6000       # 7,281 fit in Slot 2, together with links of neighbouring regions
 MAX_REGION_SLOT9_WORDS = 28000  # Safe margin below 0x7FFF Slot-9 shape offset limit
 MAX_NODE_DEGREE = 16          # 4-bit (deg - 1) field in Slot 0
 UPPER_LEVELS = (4, 6, 8)
 FIRST_LINK_ID = 0x00010001
+MIN_ISLAND_LINKS = 100       # smaller pieces of the network without connection to the rest are only drawn
 MAX_CONTINUATION_TURN = 60    # degrees; a sharper bend is no straight-on continuation
 
 # Speeds in km/h the firmware assumes per rtype: (built-up, rural); measured from arrival times
@@ -108,7 +111,7 @@ def _parcel_load(packed: tuple | ParcelData) -> tuple[int, bytes, list[tuple[int
     nodes: set[tuple[int, int]] = set()
     n_links = shape_words = 0
     for road in pdata.roads:
-        if len(road.points) < 2 or tuple(road.points[0]) == tuple(road.points[-1]):
+        if not road.routable or len(road.points) < 2 or tuple(road.points[0]) == tuple(road.points[-1]):
             continue
         n_links += 1
         nodes.update((gx_off + x, gy_off + y) for x, y in (road.points[0], road.points[-1]))
@@ -335,64 +338,146 @@ def _strong_components(links: list[RoutableLink]) -> dict[Node, int]:
     return comp
 
 
-def _weak_components(links: list[RoutableLink]) -> dict[Node, int]:
-    return _strong_components([replace(lnk, oneway=0) for lnk in links])
+def _weak_components(links: list[RoutableLink]) -> dict[Node, Node]:
+    """Return a common node for all nodes that roads connect, one-way or not."""
+    parent: dict[Node, Node] = {}
+
+    def root(node: Node) -> Node:
+        while (up := parent.setdefault(node, node)) != node:
+            parent[node] = parent[up]
+            node = up
+        return node
+
+    for lnk in links:
+        parent[root(lnk.points[0])] = root(lnk.points[-1])
+    return {node: root(node) for node in list(parent)}
+
+
+def find_islands(links: list[RoutableLink]) -> set[int]:
+    """Return the IDs of links in small pieces of the network that no road connects to the rest.
+
+    A car there would be matched to a road from which no route starts, and a destination there is out of reach.
+    """
+    part = _weak_components(links)
+    size = collections.Counter(part[lnk.points[0]] for lnk in links)
+    limit = min(MIN_ISLAND_LINKS, max(size.values(), default=0))
+    return {lnk.link_id for lnk in links if size[part[lnk.points[0]]] < limit}
+
+
+def main_network(links: list[RoutableLink]) -> list[RoutableLink]:
+    """Return the links that can be reached and left again, the ones a destination may refer to."""
+    comp = _strong_components(links)
+    size = collections.Counter(comp[lnk.points[0]] for lnk in links if comp[lnk.points[0]] == comp[lnk.points[-1]])
+    limit = min(MIN_ISLAND_LINKS, max(size.values(), default=0))
+    good = {c for c, n in size.items() if n >= limit}
+    return [lnk for lnk in links if comp[lnk.points[0]] == comp[lnk.points[-1]] and comp[lnk.points[0]] in good] or links
+
+
+Hop = tuple[RoutableLink, Node]
+
+
+def _nearest_upper(moves: dict[Node, list[Hop]], upper: set[Node]) -> tuple[dict[Node, float], dict[Node, Hop]]:
+    """Return the driving time to ``upper`` for every node that ``moves`` connects, and the next hop towards it."""
+    dist = dict.fromkeys(upper, 0.0)
+    toward: dict[Node, Hop] = {}
+    heap = [(0.0, pt) for pt in sorted(upper)]
+    while heap:
+        d, node = heapq.heappop(heap)
+        if d > dist[node]:
+            continue
+        for lnk, far in moves[node]:
+            nd = d + sum(math.dist(p, q) for p, q in zip(lnk.points, lnk.points[1:])) / max(1, lnk.speed)
+            if nd < dist.get(far, math.inf):
+                dist[far] = nd
+                toward[far] = (lnk, node)
+                heapq.heappush(heap, (nd, far))
+    return dist, toward
+
+
+def _keep_main_network(every: list[RoutableLink], whole: dict[Node, Node], cls: int) -> None:
+    """Take links that are cut off from the main network of a class out of that class."""
+    upper = [lnk for lnk in every if lnk.route_class >= cls]
+    comp = _strong_components(upper)
+    size = collections.Counter(comp.values())
+    main: dict[Node, int] = {}  # part of the map -> its largest component
+    for node, c in comp.items():
+        best = main.setdefault(whole[node], c)
+        if (size[c], c) > (size[best], best):
+            main[whole[node]] = c
+    for lnk in upper:
+        a, b = lnk.points[0], lnk.points[-1]
+        if not comp[a] == comp[b] == main[whole[a]]:
+            lnk.route_class = cls - 1
+
+
+def _hops(links: Iterable[RoutableLink]) -> tuple[dict[Node, list[Hop]], dict[Node, list[Hop]]]:
+    """Return the hops {node: [(link, node before it)]} and {node: [(link, node after it)]}."""
+    before: dict[Node, list[Hop]] = collections.defaultdict(list)
+    after: dict[Node, list[Hop]] = collections.defaultdict(list)
+    for lnk in links:
+        for a, b, blocked in ((lnk.points[0], lnk.points[-1], -1), (lnk.points[-1], lnk.points[0], 1)):
+            if lnk.oneway != blocked:
+                after[a].append((lnk, b))
+                before[b].append((lnk, a))
+    return before, after
+
+
+def _connect_regions(links_by_region: dict[int, list[RoutableLink]], cls: int) -> None:
+    """Raise roads to a class until every node of the class below has a way to it, and back, inside its region."""
+    groups = {r: [lnk for lnk in lnks if lnk.route_class >= cls - 1] for r, lnks in sorted(links_by_region.items())}
+    every = [lnk for lnks in groups.values() for lnk in lnks]
+    upper = {pt for lnk in every if lnk.route_class >= cls for pt in (lnk.points[0], lnk.points[-1])}
+    ways = [_nearest_upper(moves, upper) for moves in _hops(every)]  # to the class, from the class
+    for lnks in groups.values():
+        nodes = {pt for lnk in lnks for pt in (lnk.points[0], lnk.points[-1])}
+        cut_off = {pt for pt in nodes if all(pt in dist for dist, _toward in ways)}
+        inside = [(moves, set[Node]()) for moves in _hops(lnks)]
+        fresh = nodes & upper
+        while True:
+            for moves, seen in inside:
+                todo = list(fresh - seen)
+                seen.update(todo)
+                while todo:
+                    for _lnk, far in moves[todo.pop()]:
+                        if far not in seen:
+                            seen.add(far)
+                            todo.append(far)
+            cut_off -= inside[0][1] & inside[1][1]
+            if not cut_off:
+                break
+            best = min(cut_off, key=lambda pt: (sum(dist[pt] for dist, _toward in ways), pt))
+            fresh = {best}
+            for _dist, toward in ways:
+                node = best
+                while node in toward:
+                    lnk, node = toward[node]
+                    lnk.route_class = max(lnk.route_class, cls)
+                    fresh.add(node)
+            upper |= fresh
+            fresh &= nodes
 
 
 def assign_upper_classes(links_by_region: dict[int, list[RoutableLink]]) -> None:
     """Adapt route_class (in place) so that long routes never get stuck.
 
-    The search enters the upper levels inside the region of the start and of the destination only,
-    and does not come down again on the way. So every part of a region needs a road that goes on in
-    Level 4, and an upper level must not hold roads that are cut off from its main network.
+    The search uses Level 2 inside the region of the start and of the destination only, and the upper
+    levels only in the regions above these two. So there must be a way to the next level and back that
+    stays in the region and respects one-way roads, and an upper level must not hold roads that are cut
+    off from its main network.
     """
     every = [lnk for lnks in links_by_region.values() for lnk in lnks]
-    at_node: dict[Node, list[RoutableLink]] = collections.defaultdict(list)
-    for lnk in every:
-        at_node[lnk.points[0]].append(lnk)
-        at_node[lnk.points[-1]].append(lnk)
-
-    # Shortest way from every node to a road of class 1 or higher
-    dist = {pt: 0.0 for lnk in every if lnk.route_class for pt in (lnk.points[0], lnk.points[-1])}
-    toward: dict[Node, tuple[RoutableLink, Node]] = {}
-    heap = [(0.0, pt) for pt in dist]
-    heapq.heapify(heap)
-    while heap:
-        d, node = heapq.heappop(heap)
-        if d > dist[node]:
-            continue
-        for lnk in at_node[node]:
-            far = lnk.points[-1] if lnk.points[0] == node else lnk.points[0]
-            nd = d + sum(math.dist(p, q) for p, q in zip(lnk.points, lnk.points[1:]))
-            if nd < dist.get(far, math.inf):
-                dist[far] = nd
-                toward[far] = (lnk, node)
-                heapq.heappush(heap, (nd, far))
-    for _r, lnks in sorted(links_by_region.items()):
-        parts: dict[int, list[Node]] = collections.defaultdict(list)
-        for node, c in _weak_components(lnks).items():
-            parts[c].append(node)
-        for nodes in parts.values():
-            node = min(nodes, key=lambda pt: (dist.get(pt, math.inf), pt))
-            if dist.get(node):
-                while node in toward:
-                    lnk, node = toward[node]
-                    lnk.route_class = max(lnk.route_class, 1)
-
     whole = _weak_components(every)
+    groups = links_by_region
     for cls in range(1, len(UPPER_LEVELS) + 1):
-        upper = [lnk for lnk in every if lnk.route_class >= cls]
-        comp = _strong_components(upper)
-        size = collections.Counter(comp.values())
-        main: dict[int, int] = {}  # part of the map -> its largest component
-        for node, c in comp.items():
-            best = main.setdefault(whole[node], c)
-            if (size[c], c) > (size[best], best):
-                main[whole[node]] = c
-        for lnk in upper:
-            a, b = lnk.points[0], lnk.points[-1]
-            if not comp[a] == comp[b] == main[whole[a]]:
-                lnk.route_class = cls - 1
+        _keep_main_network(every, whole, cls)
+        _connect_regions(groups, cls)
+        if cls == 1:
+            # The regions above Level 2 follow later; they are these groups or several of them together
+            upper = {r: [lnk for lnk in lnks if lnk.route_class] for r, lnks in links_by_region.items()}
+            parts = _halves(
+                sorted(upper), lambda part: _upper_partition_fits([lnk for r in part for lnk in upper[r]], UPPER_LEVELS[0])
+            )
+            groups = {part[0]: [lnk for r in part for lnk in upper[r]] for part in parts}
 
 
 def _degree(incident: list[tuple[RoutableLink, int]], route_class: int) -> int:
@@ -518,6 +603,14 @@ class Level:
             self.n_boundary[r] = len(shared)
 
 
+def _halves(regions: list[int], fits: Callable[[list[int]], bool]) -> list[list[int]]:
+    """Cut a list of regions in half until every part fits."""
+    if len(regions) <= 1 or fits(regions):
+        return [regions]
+    mid = len(regions) // 2
+    return _halves(regions[:mid], fits) + _halves(regions[mid:], fits)
+
+
 def _upper_partition_fits(lnks: list[RoutableLink], level: int) -> bool:
     nodes = {pt for lnk in lnks for pt in (lnk.points[0], lnk.points[-1])}
     if len(lnks) > MAX_REGION_LINKS or len(nodes) > MAX_REGION_NODES:
@@ -544,7 +637,8 @@ def build_hierarchy(
 
     # Coarsest level first: a node of one level has to be a node of every level below it
     top = max((lnk.route_class for lnks in links_by_region.values() for lnk in lnks), default=0)
-    forced: set[Node] = set()
+    # A node that several regions share stays one: a neighbour may have its only way up there
+    forced: set[Node] = {pt for pt, around in base.at_node.items() if len({r for _lnk, r in around}) > 1}
     merged: dict[int, dict[int, list[RoutableLink]]] = {}
     for cls in range(min(top, len(UPPER_LEVELS)), 0, -1):
         merged[cls] = {
@@ -556,14 +650,10 @@ def build_hierarchy(
     for cls in sorted(merged):
         level = UPPER_LEVELS[cls - 1]
 
-        def split(regions: list[int]) -> list[list[int]]:
-            lnks = [lnk for r in regions for r2 in group[r] for lnk in merged[cls][r2]]
-            if len(regions) == 1 or _upper_partition_fits(lnks, level):
-                return [regions]
-            mid = len(regions) // 2
-            return split(regions[:mid]) + split(regions[mid:])
+        def fits(regions: list[int]) -> bool:
+            return _upper_partition_fits([lnk for r in regions for r2 in group[r] for lnk in merged[cls][r2]], level)
 
-        parts = split(sorted(group))
+        parts = _halves(sorted(group), fits)
         upper = Level(level, {})
         for idx, regions in enumerate(parts):
             upper.children[idx] = regions

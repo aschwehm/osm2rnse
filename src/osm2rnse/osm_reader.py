@@ -11,6 +11,7 @@ import sys
 import zlib
 from array import array
 from bisect import bisect_left, bisect_right
+from collections import Counter
 from collections.abc import Callable, Container, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import accumulate
@@ -62,6 +63,8 @@ class RoadFeature:
     bridge: bool = False
     maxspeed: int | None = None  # km/h
     roundabout: bool = False
+    routable: bool = True  # False: drawn, but closed to cars
+    in_junction: bool = False  # short piece inside a junction, see junction_links()
 
 
 @dataclass(slots=True)
@@ -114,6 +117,7 @@ class OsmDataset:
     places: list[PlaceFeature] = field(default_factory=list)
     addresses: list[AddressPoint] = field(default_factory=list)
     pois: list[PoiFeature] = field(default_factory=list)
+    barriers: list[tuple[float, float]] = field(default_factory=list)  # points that no car can pass
     bbox: BBox | None = None
 
 
@@ -438,6 +442,57 @@ def road_oneway(tags: dict[str, str], highway: str) -> int:
 
 
 
+_CAR_ACCESS_KEYS = ("motorcar", "motor_vehicle", "vehicle", "access")  # most specific first
+_NO_CAR_ACCESS = _POI_BLOCKED_ACCESS | {"agricultural", "forestry"}
+_PRIVATE_SERVICE = frozenset({"driveway", "parking_aisle", "emergency_access", "drive-through", "bus_bay"})
+_CAR_BARRIERS = frozenset(
+    {
+        "block",
+        "bollard",
+        "bus_trap",
+        "chain",
+        "cycle_barrier",
+        "debris",
+        "fence",
+        "full-height_turnstile",
+        "hampshire_gate",
+        "jersey_barrier",
+        "kissing_gate",
+        "log",
+        "motorcycle_barrier",
+        "planter",
+        "stile",
+        "sump_buster",
+        "turnstile",
+        "wall",
+    }
+)
+_OPEN_BARRIERS = frozenset({"border_control", "cattle_grid", "entrance", "height_restrictor", "kerb", "toll_booth"})
+
+
+def car_access(tags: dict[str, str]) -> bool | None:
+    """Return whether the general public may drive here, None if no tag says so."""
+    value = next((v for k in _CAR_ACCESS_KEYS if (v := (tags.get(k) or "").strip().lower())), None)
+    return None if value is None else any(v.strip() not in _NO_CAR_ACCESS for v in value.split(";"))
+
+
+def road_use(tags: dict[str, str], highway: str) -> bool | None:
+    """Return True for a road open to cars, False for one that is only drawn, None for one that is left out."""
+    access = car_access(tags)
+    if highway == "service":
+        return None if access is False or tags.get("service") in _PRIVATE_SERVICE else True
+    return access is True if highway == "pedestrian" else access is not False
+
+
+def is_car_barrier(tags: dict[str, str]) -> bool:
+    """True for a point such as a bollard or a closed gate that a car cannot pass."""
+    kind = tags.get("barrier")
+    if not kind or kind in _OPEN_BARRIERS:
+        return False
+    access = car_access(tags)
+    return kind in _CAR_BARRIERS if access is None else not access
+
+
 def _compute_dataset_bbox(ds: OsmDataset) -> BBox:
     min_lon = 180.0
     min_lat = 90.0
@@ -645,7 +700,7 @@ def read_gpkg(path: Path, bbox: BBox | None = None) -> OsmDataset:
                 if not lines:
                     continue
                 tags = parse_hstore_tags(other_tags)
-                if highway in SUPPORTED_HIGHWAYS:
+                if highway in SUPPORTED_HIGHWAYS and (use := road_use(tags, highway)) is not None:
                     ref = tags.get("ref")
                     oneway = road_oneway(tags, highway)
                     tunnel = _parse_bool_tag(tags.get("tunnel"))
@@ -664,6 +719,7 @@ def read_gpkg(path: Path, bbox: BBox | None = None) -> OsmDataset:
                                 bridge=bridge,
                                 maxspeed=road_maxspeed(tags),
                                 roundabout=tags.get("junction") in _ROUNDABOUT,
+                                routable=use,
                             )
                         )
                 bg_kind = None
@@ -729,17 +785,23 @@ def read_gpkg(path: Path, bbox: BBox | None = None) -> OsmDataset:
                         "other_tags LIKE '%railway%'",
                     ]
                 )
-            sql_cols = ", ".join(c if c in cols else "NULL" for c in (geom_col, "name", "place", "other_tags"))
-            for blob, name, place, other_tags in cur.execute(
+            if "barrier" in cols:
+                where_parts.append("barrier IS NOT NULL")
+            elif has_other:
+                where_parts.append("other_tags LIKE '%barrier%'")
+            sql_cols = ", ".join(c if c in cols else "NULL" for c in (geom_col, "name", "place", "barrier", "other_tags"))
+            for blob, name, place, barrier, other_tags in cur.execute(
                 f'SELECT {sql_cols} FROM "points" WHERE {" OR ".join(where_parts)}'
             ):
                 decoded = decode_gpkg_geom(blob)
                 if not decoded or decoded[0] != "Point":
                     continue
                 lon, lat = decoded[1]  # type: ignore[misc]
+                tags = parse_hstore_tags(other_tags) if other_tags else {}
+                if is_car_barrier({**tags, "barrier": barrier} if barrier else tags):
+                    ds.barriers.append((lon, lat))
                 if bbox and not (bbox[0] <= lon <= bbox[2] and bbox[1] <= lat <= bbox[3]):
                     continue
-                tags = parse_hstore_tags(other_tags) if other_tags else {}
                 if place in SUPPORTED_PLACES and name:
                     ds.places.append(
                         PlaceFeature(
@@ -932,6 +994,7 @@ _NODE_KV_KEYS = (
     "access",
     "phone",
     "contact:phone",
+    "barrier",
 )
 
 
@@ -1142,9 +1205,10 @@ def _scan_blob(task: tuple[str, int, int, BBox | None]) -> tuple[Any, ...]:
     places: list[tuple] = []
     addresses: list[tuple] = []
     pois: list[tuple] = []
+    barriers: list[tuple[float, float]] = []
     if kinds & {1, 2}:
         keys = {sid: k for sid, k in enumerate(st) if k in _NODE_KV_KEYS or _POI_TAG_RE.match(k)}
-        want_tags = not {"place", "addr:housenumber", "amenity", "tourism", "railway", "shop"}.isdisjoint(st)
+        want_tags = not {"place", "addr:housenumber", "amenity", "tourism", "railway", "shop", "barrier"}.isdisjoint(st)
         if bbox is not None:
             pad = 0.05
             lon0 = math.floor(((bbox[0] - pad) * 1e9 - lon_offset) / granularity) - 1
@@ -1179,6 +1243,8 @@ def _scan_blob(task: tuple[str, int, int, BBox | None]) -> tuple[Any, ...]:
                     continue
                 lat = (lat_offset + granularity * y) * 1e-9
                 lon = (lon_offset + granularity * x) * 1e-9
+                if is_car_barrier(tags):
+                    barriers.append((lon, lat))
                 if not _inside(lon, lat, bbox):
                     continue
                 name, place = tags.get("name"), tags.get("place")
@@ -1191,7 +1257,7 @@ def _scan_blob(task: tuple[str, int, int, BBox | None]) -> tuple[Any, ...]:
                     ctgy, pname, address, phone = poi
                     pois.append((lon, lat, pname, ctgy, address, phone))
         id_range = (min(lo), max(hi)) if lo else None
-    return id_range, 3 in kinds, near.tobytes(), places, addresses, pois, relations
+    return id_range, 3 in kinds, near.tobytes(), places, addresses, pois, barriers, relations
 
 
 def _contains(ids: Any, value: int) -> bool:
@@ -1248,7 +1314,7 @@ def _scan_ways(task: tuple[str, int, int, Any, Any]) -> tuple[bytes, bytes, list
             name = tags.get("name")
             before = len(roads) + len(bg_lines) + len(polygons) + len(addresses) + len(pois)
             hw = tags.get("highway")
-            if hw in SUPPORTED_HIGHWAYS and len(refs) >= 2:
+            if hw in SUPPORTED_HIGHWAYS and len(refs) >= 2 and (use := road_use(tags, hw)) is not None:
                 roads.append(
                     (
                         raw,
@@ -1260,6 +1326,7 @@ def _scan_ways(task: tuple[str, int, int, Any, Any]) -> tuple[bytes, bytes, list
                         _parse_bool_tag(tags.get("bridge")),
                         road_maxspeed(tags),
                         tags.get("junction") in _ROUNDABOUT,
+                        use,
                     )
                 )
             if (bg_kind := _classify_bg_line(tags)) and len(refs) >= 2:
@@ -1405,7 +1472,7 @@ def read_pbf(path: Path, bbox: BBox | None = None, pool: WorkerPool | None = Non
     near = array("q")
     scans = pool.map(_scan_blob, ((file, offset, size, bbox) for offset, size in data_blobs))
     for (offset, size), scan in zip(data_blobs, scans):
-        id_range, has_ways, near_raw, places, addresses, pois, rels = scan
+        id_range, has_ways, near_raw, places, addresses, pois, barriers, rels = scan
         if id_range:
             node_blobs.append((offset, size, *id_range))
         if has_ways:
@@ -1414,6 +1481,7 @@ def read_pbf(path: Path, bbox: BBox | None = None, pool: WorkerPool | None = Non
         ds.places.extend(PlaceFeature(*p) for p in places)
         add_addresses(addresses)
         ds.pois.extend(PoiFeature(*p) for p in pois)
+        ds.barriers.extend(barriers)
         relations.extend(rels)
     if any(a[3] >= b[2] for a, b in zip(node_blobs, node_blobs[1:])):  # file is not sorted by ID
         near = array("q", sorted(near))
@@ -1489,22 +1557,83 @@ def read_pbf(path: Path, bbox: BBox | None = None, pool: WorkerPool | None = Non
     return ds
 
 
+def _point_key(lon: float, lat: float) -> int:
+    """One integer per point, 1e-7 degrees (~1.1 cm) precise."""
+    return (int(round(lon * 1e7)) + (1 << 31)) << 32 | (int(round(lat * 1e7)) + (1 << 31))
+
+
 def _cleaned_road(road: RoadFeature) -> tuple[list[tuple[float, float]], list[int]]:
     """Return the points without repeated neighbours, and one integer key (1e-7 degrees, ~1.1 cm) per point."""
     pts: list[tuple[float, float]] = []
     keys: list[int] = []
     for pt in road.coords:
-        key = (int(round(pt[0] * 1e7)) + (1 << 31)) << 32 | (int(round(pt[1] * 1e7)) + (1 << 31))
+        key = _point_key(*pt)
         if not keys or key != keys[-1]:
             pts.append(pt)
             keys.append(key)
     return pts, keys
 
 
+BARRIER_GAP_M = 3.0  # far enough that the ends stay apart after rounding to map units
+
+
+def _shortened(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Return a line without its first BARRIER_GAP_M metres, [] if nothing is left."""
+    todo = BARRIER_GAP_M
+    for i, (a, b) in enumerate(zip(pts, pts[1:]), 1):
+        length = math.hypot((b[0] - a[0]) * math.cos(math.radians(a[1])), b[1] - a[1]) * 111_320.0
+        if length > todo:
+            t = todo / length
+            return [(a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])), *pts[i:]]
+        todo -= length
+    return []
+
+
+def cut_at_barriers(roads: list[RoadFeature], barriers: list[tuple[float, float]]) -> list[RoadFeature]:
+    """Leave a small gap in the road where a barrier closes it, so that no route leads through.
+
+    A barrier on a junction of three or more roads is ignored: it does not say which of them it closes.
+    """
+    wanted = {_point_key(*pt) for pt in barriers}
+    ends: Counter[int] = Counter()  # barrier -> road ends that meet there
+    hits: dict[int, list[int]] = {}  # road -> positions of barriers
+    for n, road in enumerate(roads if wanted else ()):
+        if not road.routable:
+            continue
+        _pts, keys = _cleaned_road(road)
+        for i, key in enumerate(keys):
+            if key in wanted:
+                ends[key] += 2 if 0 < i < len(keys) - 1 else 1
+                hits.setdefault(n, []).append(i)
+    if not hits:
+        return roads
+    done: set[int] = set()
+    out: list[RoadFeature] = []
+    for n, road in enumerate(roads):
+        pts, keys = _cleaned_road(road) if n in hits else ([], [])
+        cuts = [i for i in hits.get(n, ()) if ends[keys[i]] == 2 and keys[i] not in done]
+        done.update(keys[i] for i in cuts)
+        if not cuts:
+            out.append(road)
+            continue
+        marks = sorted({0, *cuts, len(pts) - 1})
+        for a, b in zip(marks, marks[1:]):
+            part = pts[a : b + 1]
+            if a in cuts:
+                part = _shortened(part)
+            if b in cuts and b == len(pts) - 1:
+                part = _shortened(part[::-1])[::-1]
+            if len(part) >= 2:
+                out.append(replace(road, coords=part))
+    return out
+
+
 def shared_vertices(roads: list[RoadFeature]) -> set[int]:
-    """Return the keys of all points that occur at least twice in the road network."""
+    """Return the keys of all points that occur at least twice in the network of roads open to cars."""
     buckets: dict[int, array] = {}
     for road in roads:
+        if not road.routable:
+            continue
         _pts, keys = _cleaned_road(road)
         if len(keys) >= 2:
             for key in keys[:-1] if keys[0] == keys[-1] else keys:
@@ -1525,11 +1654,79 @@ def split_points(road: RoadFeature, shared: Container[int]) -> list[int]:
     return cuts
 
 
-def split_road(road: RoadFeature, cuts: list[int]) -> list[RoadFeature]:
-    """Cut a road at the given point indices, keeping all tags."""
+def split_road(road: RoadFeature, cuts: list[int], in_junction: Container[int] = ()) -> list[RoadFeature]:
+    """Cut a road at the given point indices, keeping all tags; ``in_junction`` holds numbers of parts."""
     pts, _keys = _cleaned_road(road)
     marks = [0, *cuts, len(pts) - 1]
-    return [replace(road, coords=pts[a : b + 1]) for a, b in zip(marks, marks[1:]) if b > a]
+    return [
+        replace(road, coords=pts[a : b + 1], in_junction=n in in_junction)
+        for n, (a, b) in enumerate(zip(marks, marks[1:]))
+        if b > a
+    ]
+
+
+JUNCTION_LINK_M = 70.0  # longest piece of road inside a junction; the reference has 97 % below 91 m
+JUNCTION_LOOP_M = 220.0  # longest way around a traffic island
+CROSSING_LINK_M = 40.0  # widest gap between the two carriageways of a road
+
+
+def _length_m(pts: Sequence[tuple[float, float]]) -> float:
+    squeeze = math.cos(math.radians(pts[0][1]))
+    return 111_320 * sum(math.hypot((bx - ax) * squeeze, by - ay) for (ax, ay), (bx, by) in zip(pts, pts[1:]))
+
+
+def junction_links(roads: Sequence[RoadFeature], cuts: Sequence[list[int]]) -> dict[int, set[int]]:
+    """Return {road: numbers of its parts that lie inside a junction}; ``cuts`` are the split points per road.
+
+    OSM draws a junction with traffic islands as several junctions. The parts between them are around an island,
+    or cross the gap between two carriageways. The firmware needs them marked to announce one manoeuvre only.
+    """
+    short: list[tuple[int, int, float, bool, tuple[int, int]]] = []  # end, end, metres, one-way, (road, part)
+    for n, road in enumerate(roads):
+        if not road.routable or road.roundabout:
+            continue
+        pts, keys = _cleaned_road(road)
+        marks = [0, *cuts[n], len(pts) - 1]
+        for i, (a, b) in enumerate(zip(marks, marks[1:])):
+            if b > a and keys[a] != keys[b]:
+                metres = _length_m(pts[a : b + 1])
+                if metres <= JUNCTION_LINK_M:
+                    short.append((keys[a], keys[b], metres, bool(road.oneway), (n, i)))
+    at: dict[int, list[int]] = {}
+    for s, (a, b, *_rest) in enumerate(short):
+        at.setdefault(a, []).append(s)
+        at.setdefault(b, []).append(s)
+
+    one_way_ends: Counter[int] = Counter()
+    for n, road in enumerate(roads):
+        if road.oneway and road.routable and not road.roundabout:
+            _pts, keys = _cleaned_road(road)
+            for i in (0, *cuts[n], len(keys) - 1):
+                if keys[i] in at:
+                    one_way_ends[keys[i]] += 2 if 0 < i < len(keys) - 1 else 1
+
+    inside: set[int] = set()
+    for s, (a, b, metres, one_way, _part) in enumerate(short):
+        if not one_way and metres <= CROSSING_LINK_M and one_way_ends[a] >= 2 and one_way_ends[b] >= 2:
+            inside.add(s)
+        paths = [(b, metres, (s,))]  # ways around an island of up to four parts, back to the start
+        while paths:
+            node, total, path = paths.pop()
+            for t in at[node]:
+                if t in path or total + short[t][2] > JUNCTION_LOOP_M:
+                    continue
+                loop = (*path, t)
+                onward = short[t][1] if short[t][0] == node else short[t][0]
+                if onward == a:
+                    if len(loop) < 4 or sum(short[x][3] for x in loop) >= 2:  # else a small block of houses
+                        inside.update(loop)
+                elif len(loop) < 4:
+                    paths.append((onward, total + short[t][2], loop))
+    out: dict[int, set[int]] = {}
+    for s in inside:
+        n, i = short[s][4]
+        out.setdefault(n, set()).add(i)
+    return out
 
 
 def split_roads_at_junctions(roads: list[RoadFeature]) -> list[RoadFeature]:
@@ -1554,5 +1751,6 @@ def read_osm(path: str | Path, bbox: BBox | None = None, pool: WorkerPool | None
         ds = read_gpkg(p, bbox=bbox)
     else:
         raise ValueError(f"Unsupported input format (expected .osm.pbf or .gpkg): {p.name}")
+    ds.roads = cut_at_barriers(ds.roads, ds.barriers)
     ds.pois = drop_customer_parking(dedupe_pois(ds.pois))
     return ds

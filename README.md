@@ -2,7 +2,7 @@
 
 [English](README.md) | [Deutsch](README.de.md)
 
-![Version 0.0.3b (Alpha)](https://img.shields.io/badge/version-0.0.3b%20(Alpha)-red)
+![Version 0.0.4a (Alpha)](https://img.shields.io/badge/version-0.0.4a%20(Alpha)-red)
 [![CI](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml)
 [![Release](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
@@ -20,13 +20,16 @@ no runtime dependencies, Linux and Windows, command line or local browser GUI.
 [jroark/rnse](https://github.com/jroark/rnse) with user-supplied firmware, which is not included.
 On-screen menus and controls belong to that firmware and its rights holders.*
 
-## First real-hardware test done: more testers wanted
+## Real-hardware road-tested: more testers wanted
 
 > [!NOTE]
-> `v0.0.2b` booted and navigated on a **real Audi RNS-E 193** (`pcbbc 0310` firmware, SD Slot 2 `0x96`).
-> **`v0.0.3b` (Alpha)** fixes every issue found on that first road test (live turn-by-turn guidance, maneuver
-> symbols, residential street snapping, multi-region overview lines, zoomed-out label clutter, saved-destination
-> country codes, FAT32 4–32 GB SD card images, and optional auto-sized `0x96` Partition 2) — verified in the emulator and ready for the next road test.
+> `v0.0.3b` passed a **live real-car road test on an Audi RNS-E 193** (`pcbbc 0310` firmware, SD Slot 2 `0x96`):
+> 2D/3D maps, search, routing, roundabout exit announcements, one-way icons, 3–4 s rerouting, clean zoomed-out
+> overview labels, and **spoken `VOICEDAT.KWI` voice guidance over car speakers** all worked.
+> **`v0.0.4a` (Alpha)** fixes the remaining road-test and audit findings: eliminates repeated straight-on prompts &
+> stacked maneuver boxes (MultiLink continuation trailer + junction connector link type), fixes long regional detours
+> (tertiary roads in L4 + one-way-aware per-region hierarchy), filters driveways/parking aisles/pedestrian ways/closed
+> gates from routing, and tightens snapping, dense-parcel thinning, and 1 km village labels.
 > Use at your own risk and do **not** modify the unit's firmware.
 
 If you own an RNS-E 193 and want to try a disc, please
@@ -53,22 +56,22 @@ Failures are as useful as successes. Read [hardware testing](docs/HARDWARE_TESTI
 
 | Verified | |
 |---|---|
-| First real-car boot on Audi RNS-E 193 (`pcbbc 0310`, SD Slot 2 `0x96`): 2D/3D, search, POIs, routing | ✅ |
+| Real-car road test on Audi RNS-E 193 (`pcbbc 0310`, SD Slot 2 `0x96`): 2D/3D, search, POIs, live turn-by-turn guidance, roundabouts, rerouting, and spoken voice guidance | ✅ |
 | 2D and 3D birdview with calibrated, collision-filtered place and street names | ✅ |
 | Yellow and blue road shields (`VERPARA`) + turn & roundabout maneuver boxes (`EXPCTVGA` / `PCTVGA`) | ✅ |
-| Live driving map-matching, junction zoom, and Level 0/2/4/6/8 multi-region routing (`maxspeed`, one-way, roundabouts) | ✅ |
+| Live driving map-matching, junction zoom, continuation-aware maneuvers, and Level 0/2/4/6/8 multi-region routing (`maxspeed`, one-way, roundabouts, car access filtering) | ✅ |
 | Search: city, street, house number, intersection (OEM-compatible `ZONESEL` country zone IDs) | ✅ |
 | Quality-filtered POIs: nearby, in a city, by name | ✅ |
 | 8 European countries: DE/AT/CH/LI verified; FR/NL/BE/LU codes derived | ✅ |
 | `05.CMP` `EXPBPE` compression (about 50% smaller) | ✅ |
-| Pure-Python ISO 9660 and `0x96` SD card images (FAT16 + FAT32 with 4/8/16/32 GB card presets) | ✅ |
+| Pure-Python ISO 9660 and `0x96` SD card images (FAT16 + FAT32, 4/8/16/32 GB presets, optional `--sd-fit-data`) | ✅ |
 | Browser GUI (Linux, Windows `.bat` / `.exe`) with map bounding box selection & Voice Studio | ✅ |
-| Spoken voice guidance: `VOICEDAT.KWI` (WAV folder, Piper, Qwen3-TTS); real-car audio untested | ✅ |
+| Spoken voice guidance (`VOICEDAT.KWI`: WAV folder, Piper CPU, Qwen3-TTS GPU) — verified in real car | ✅ |
 
 | Not yet / untested | |
 |---|---|
 | Physical DVD-R / DVD+R burn test & stock firmware test | 🚧 |
-| Real-car verification of `v0.0.3a` live turn-by-turn guidance & voice audio | 🚧 |
+| On-screen speed-limit sign display (under investigation) | 🚧 |
 | TMC / dynamic traffic | 🚧 |
 | Cross-border multi-country PBF builds | 🚧 |
 | RNS-E 192 (non-193PU) | 🚧 |

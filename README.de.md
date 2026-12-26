@@ -2,7 +2,7 @@
 
 [English](README.md) | [Deutsch](README.de.md)
 
-![Version 0.0.3b (Alpha)](https://img.shields.io/badge/version-0.0.3b%20(Alpha)-red)
+![Version 0.0.4a (Alpha)](https://img.shields.io/badge/version-0.0.4a%20(Alpha)-red)
 [![CI](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml)
 [![Release](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
@@ -20,13 +20,16 @@ reines Python ohne Laufzeitabhängigkeiten, Linux und Windows, Kommandozeile ode
 [jroark/rnse](https://github.com/jroark/rnse) mit selbst bereitgestellter Firmware, die nicht enthalten ist.
 Menüs und Bedienelemente gehören zu dieser Firmware und ihren Rechteinhabern.*
 
-## Erster Echtgeräte-Test bestanden: weitere Tester gesucht
+## Im echten Auto straßenerprobt: weitere Tester gesucht
 
 > [!NOTE]
-> `v0.0.2b` lief auf einem **echten Audi RNS-E 193** (`pcbbc 0310`, SD-Slot 2 `0x96`) mit Karte, Suche, POIs und Routing.
-> **`v0.0.3b` (Alpha)** behebt alle Befunde der ersten Testfahrt (Live-Zielführung, Abbiegeboxen & Kreuzungszoom,
-> Wohnstraßen-Snap, Mehrregionen-Übersichtslinie, saubere Orts-/Straßennamen beim Rauszoomen, OEM-kompatible
-> Länder-Zonen-IDs, FAT32-SD-Images für 4–32 GB und optional exakt an die Kartendaten angepasste Partition 2) — im Emulator verifiziert und bereit für die nächste Probefahrt.
+> `v0.0.3b` hat die **Live-Testfahrt auf einem echten Audi RNS-E 193** (`pcbbc 0310`, SD-Slot 2 `0x96`) bestanden:
+> 2D/3D-Karte, Zielsuche, Routing, Kreisverkehr-Ausfahrtsansagen, Einbahn-Symbole, 3–4-s-Rerouting, saubere
+> Übersichtskarte und **gesprochene `VOICEDAT.KWI`-Sprachausgabe über die Autolautsprecher** liefen stabil.
+> **`v0.0.4a` (Alpha)** behebt die übrigen Fahrtest- und Audit-Befunde: beendet wiederholte „Geradeaus“-Ansagen
+> und gestapelte Manöverboxen (MultiLink-Fortsetzungsfeld + Kreuzungs-Linktyp), behebt regionale Umwege
+> (Kreisstraßen in L4 + einbahnbewusste Regions-Hierarchie), filtert Zufahrten/Parkplatzgassen/Fußgängerzonen/Poller
+> aus dem Routing und verbessert Snap, dichte Parcels sowie 1-km-Ortsnamen.
 > Nutzung auf eigenes Risiko, die Gerätefirmware **nicht** verändern.
 
 Du hast ein RNS-E 193 und willst eine Disc ausprobieren? Dann
@@ -54,22 +57,22 @@ oder kopiere diese Tabelle:
 
 | Geprüft | |
 |---|---|
-| Erster Echtgeräte-Boot auf Audi RNS-E 193 (`pcbbc 0310`, SD-Slot 2 `0x96`): 2D/3D, Suche, POIs, Routing | ✅ |
+| Live-Testfahrt auf Audi RNS-E 193 (`pcbbc 0310`, SD-Slot 2 `0x96`): 2D/3D, Suche, POIs, Live-Zielführung, Kreisverkehre, Rerouting und Sprachausgabe | ✅ |
 | 2D und 3D (Vogelperspektive) mit kalibrierten, kollisionsgefilterten Orts- und Straßennamen | ✅ |
 | Gelbe/blaue Straßenschilder (`VERPARA`) + Abbiege-/Kreisverkehr-Symbole (`EXPCTVGA` / `PCTVGA`) | ✅ |
-| Live-Map-Matching, Kreuzungszoom und Level-0/2/4/6/8-Mehrregionen-Routing (`maxspeed`, Einbahn, Kreisverkehre) | ✅ |
+| Live-Map-Matching, Kreuzungszoom, saubere Fortsetzungs-Manöver und Level-0/2/4/6/8-Routing (`maxspeed`, Einbahn, Kreisverkehre, Pkw-Zugangsfilter) | ✅ |
 | Suche: Ort, Straße, Hausnummer, Kreuzung (OEM-kompatible `ZONESEL`-Zonen-IDs) | ✅ |
 | Qualitätsgefilterte Sonderziele: Nähe, im Ort, per Name | ✅ |
 | 8 europäische Länder: DE/AT/CH/LI geprüft; Codes für FR/NL/BE/LU abgeleitet | ✅ |
 | `05.CMP`-`EXPBPE`-Kompression (etwa 50 % kleiner) | ✅ |
-| ISO 9660 in reinem Python und `0x96`-SD-Images (FAT16 + FAT32 mit 4/8/16/32-GB-Kartenpresets) | ✅ |
+| ISO 9660 in reinem Python und `0x96`-SD-Images (FAT16 + FAT32, 4/8/16/32-GB-Presets, optional `--sd-fit-data`) | ✅ |
 | Browser-GUI (Linux, Windows `.bat` / `.exe`) mit Ausschnittwahl & Voice Studio | ✅ |
-| Sprachausgabe: `VOICEDAT.KWI` (WAV-Ordner, Piper, Qwen3-TTS); Ton im echten Auto noch ungetestet | ✅ |
+| Sprachausgabe (`VOICEDAT.KWI`: WAV-Ordner, Piper CPU, Qwen3-TTS GPU) — im echten Auto geprüft | ✅ |
 
 | Noch nicht / ungetestet | |
 |---|---|
 | Physischer DVD-R/DVD+R-Brenntest & Stock-Firmware | 🚧 |
-| Echtgeräte-Testfahrt der neuen `v0.0.3a`-Live-Zielführung & Sprachausgabe | 🚧 |
+| Tempolimit-Schilder auf der Karte (in Untersuchung) | 🚧 |
 | TMC / dynamische Verkehrsdaten | 🚧 |
 | Grenzüberschreitende Builds aus Mehrländer-PBF | 🚧 |
 | RNS-E 192 (nicht 193PU) | 🚧 |

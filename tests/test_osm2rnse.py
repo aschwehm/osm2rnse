@@ -1030,7 +1030,7 @@ def test_5c_pbf_bbox_streaming_filter(tmp_path: Path) -> None:
     li = FIXTURES_OSM / "liechtenstein.osm.pbf"
     if li.exists():
         ds_li = read_osm(li, bbox=(9.51, 47.13, 9.53, 47.15))
-        assert 500 < len(ds_li.roads) < 1000
+        assert 400 < len(ds_li.roads) < 1000
         assert any(p.name == "Vaduz" for p in ds_li.places)
 
 

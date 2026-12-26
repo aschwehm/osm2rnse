@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>osm2rnse: OpenStreetMap navigation discs for RNS-E 193</title>
-<meta name="description" content="Build navigation maps for the RNS-E 193 from OpenStreetMap. Alpha, first real-car hardware test passed.">
+<meta name="description" content="Build navigation maps for the RNS-E 193 from OpenStreetMap. Alpha, real-car road-tested with live voice guidance.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%2307080a'/%3E%3Cpath d='M3 4h6l4 4-4 4H3l3-4z' fill='%23dcdfe4'/%3E%3C/svg%3E">
 <link rel="preload" href="./assets/fonts/oxanium-latin.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="./styles.css">
@@ -38,7 +38,7 @@
   <div class="intro">
     <div>
       <h1 id="hero-title"><span lang="en">Your own maps for the RNS-E 193, built from OpenStreetMap.</span><span lang="de">Eigene Karten für das RNS-E 193, gebaut aus OpenStreetMap.</span></h1>
-      <p class="pill"><span lang="en">Alpha · first real-car boot verified (RNS-E 193)</span><span lang="de">Alpha · erster Echtgeräte-Boot geprüft (RNS-E 193)</span></p>
+      <p class="pill"><span lang="en">Alpha · real-car road-tested with live voice guidance (RNS-E 193)</span><span lang="de">Alpha · straßenerprobt mit Live-Sprachausgabe (RNS-E 193)</span></p>
     </div>
     <div>
       <p class="lead"><span lang="en">osm2rnse turns an .osm.pbf or .gpkg extract into a routable DVD-ISO or SD card image with map, road shields, routing and search. Pure Python, Linux and Windows.</span><span lang="de">osm2rnse macht aus einem .osm.pbf- oder .gpkg-Auszug ein routingfähiges DVD-ISO oder SD-Image mit Karte, Straßenschildern, Routing und Zielsuche. Reines Python, Linux und Windows.</span></p>
@@ -56,7 +56,7 @@
   <aside class="plate" aria-labelledby="rel-title">
     <div class="plate-head"><h2 id="rel-title"><span class="dot" aria-hidden="true"></span><span lang="en">Latest Release</span><span lang="de">Neueste Version</span><span id="rel-live" hidden> · Live</span></h2><span class="micro">Alpha</span></div>
     <dl>
-      <div><dt>Tag</dt><dd id="rel-tag">v0.0.3b</dd></div>
+      <div><dt>Tag</dt><dd id="rel-tag">v0.0.4a</dd></div>
       <div><dt><span lang="en">Published</span><span lang="de">Veröffentlicht</span></dt><dd id="rel-date"><span lang="en">see releases</span><span lang="de">siehe Releases</span></dd></div>
     </dl>
     <ul class="downloads">
@@ -72,22 +72,22 @@
 <section id="status" aria-labelledby="status-title">
   <header class="sec-head"><span class="num">01</span><h2 id="status-title"><span lang="en">What works, and what does not yet</span><span lang="de">Was geht, und was noch nicht</span></h2></header>
   <div class="matrix">
-    <div><h3><span lang="en">Verified (emulator &amp; first car test)</span><span lang="de">Geprüft (Emulator &amp; erster Auto-Test)</span></h3><ul>
-<li class="ok"><b aria-hidden="true"></b><span><span lang="en">First real-car boot on Audi RNS-E 193 (pcbbc 0310, SD Slot 2 0x96): 2D/3D, search, POIs, routing</span><span lang="de">Erster Echtgeräte-Boot auf Audi RNS-E 193 (pcbbc 0310, SD-Slot 2 0x96): 2D/3D, Suche, POIs, Routing</span></span></li>
+    <div><h3><span lang="en">Verified (emulator &amp; real-car road tests)</span><span lang="de">Geprüft (Emulator &amp; echte Testfahrten)</span></h3><ul>
+<li class="ok"><b aria-hidden="true"></b><span><span lang="en">Real-car road test on Audi RNS-E 193 (pcbbc 0310, SD Slot 2 0x96): live turn-by-turn guidance, roundabouts, rerouting, and car voice audio</span><span lang="de">Echte Testfahrt auf Audi RNS-E 193 (pcbbc 0310, SD-Slot 2 0x96): Live-Zielführung, Kreisverkehre, Rerouting und Sprachausgabe im Auto</span></span></li>
 <li class="ok"><b aria-hidden="true"></b><span><span lang="en">2D and 3D birdview with calibrated, collision-filtered place and street names</span><span lang="de">2D- und 3D-Ansicht mit kalibrierten, kollisionsgefilterten Orts- und Straßennamen</span></span></li>
-<li class="ok"><b aria-hidden="true"></b><span><span lang="en">Yellow &amp; blue road shields (VERPARA) + live turn &amp; roundabout maneuver boxes (EXPCTVGA / PCTVGA)</span><span lang="de">Gelbe/blaue Straßenschilder (VERPARA) + Live-Abbiege- &amp; Kreisverkehr-Boxen (EXPCTVGA / PCTVGA)</span></span></li>
-<li class="ok"><b aria-hidden="true"></b><span><span lang="en">Live map-matching, junction zoom, and Level 0/2/4/6/8 multi-region routing (maxspeed, one-way, roundabouts)</span><span lang="de">Live-Map-Matching, Kreuzungszoom und Level-0/2/4/6/8-Mehrregionen-Routing (maxspeed, Einbahn, Kreisverkehre)</span></span></li>
+<li class="ok"><b aria-hidden="true"></b><span><span lang="en">Yellow &amp; blue road shields (VERPARA) + continuation-aware turn &amp; roundabout boxes (EXPCTVGA / PCTVGA)</span><span lang="de">Gelbe/blaue Straßenschilder (VERPARA) + saubere Abbiege- &amp; Kreisverkehr-Boxen (EXPCTVGA / PCTVGA)</span></span></li>
+<li class="ok"><b aria-hidden="true"></b><span><span lang="en">Live map-matching, junction zoom, and Level 0/2/4/6/8 routing (maxspeed, one-way, roundabouts, car access filter)</span><span lang="de">Live-Map-Matching, Kreuzungszoom und Level-0/2/4/6/8-Routing (maxspeed, Einbahn, Kreisverkehre, Pkw-Zugangsfilter)</span></span></li>
 <li class="ok"><b aria-hidden="true"></b><span><span lang="en">City, street, house number and intersection search (OEM-compatible ZONESEL country IDs)</span><span lang="de">Suche nach Ort, Straße, Hausnummer und Kreuzung (OEM-kompatible ZONESEL-Länder-IDs)</span></span></li>
 <li class="ok"><b aria-hidden="true"></b><span><span lang="en">Quality-filtered POIs: nearby, in a city, by name</span><span lang="de">Qualitätsgefilterte Sonderziele: Nähe, im Ort, per Name</span></span></li>
 <li class="ok"><b aria-hidden="true"></b><span><span lang="en">8 European countries: DE/AT/CH/LI verified; FR/NL/BE/LU derived</span><span lang="de">8 europäische Länder: DE/AT/CH/LI geprüft; FR/NL/BE/LU abgeleitet</span></span></li>
 <li class="ok"><b aria-hidden="true"></b><span><span lang="en">05.CMP EXPBPE compression, about 50% smaller</span><span lang="de">05.CMP-EXPBPE-Kompression, etwa 50 % kleiner</span></span></li>
-<li class="ok"><b aria-hidden="true"></b><span><span lang="en">Pure-Python ISO 9660 and 0x96 SD images (FAT16 + FAT32 with 4/8/16/32 GB card presets)</span><span lang="de">ISO 9660 in reinem Python und 0x96-SD-Images (FAT16 + FAT32 mit 4/8/16/32-GB-Presets)</span></span></li>
+<li class="ok"><b aria-hidden="true"></b><span><span lang="en">Pure-Python ISO 9660 and 0x96 SD images (FAT16 + FAT32, 4/8/16/32 GB presets, auto-fit Partition 2)</span><span lang="de">ISO 9660 in reinem Python und 0x96-SD-Images (FAT16 + FAT32, 4/8/16/32-GB-Presets, Auto-Fit Partition 2)</span></span></li>
 <li class="ok"><b aria-hidden="true"></b><span><span lang="en">Browser GUI (Linux, Windows .bat/.exe) with map area selector &amp; Voice Studio</span><span lang="de">Browser-GUI (Linux, Windows .bat/.exe) mit Ausschnittwahl &amp; Voice Studio</span></span></li>
-<li class="ok"><b aria-hidden="true"></b><span><span lang="en">Spoken voice guidance (VOICEDAT.KWI): Piper CPU, Qwen3-TTS GPU &amp; custom WAV</span><span lang="de">Sprachausgabe (VOICEDAT.KWI): Piper CPU, Qwen3-TTS GPU &amp; eigene WAVs</span></span></li>
+<li class="ok"><b aria-hidden="true"></b><span><span lang="en">Spoken voice guidance (VOICEDAT.KWI): Piper CPU, Qwen3-TTS GPU &amp; custom WAV — verified in real car</span><span lang="de">Sprachausgabe (VOICEDAT.KWI): Piper CPU, Qwen3-TTS GPU &amp; eigene WAVs — im echten Auto geprüft</span></span></li>
     </ul></div>
     <div><h3><span lang="en">Not yet / untested</span><span lang="de">Noch nicht / ungetestet</span></h3><ul>
-<li class="todo"><b aria-hidden="true"></b><span><span lang="en">Real-car road test of v0.0.3a live turn-by-turn guidance &amp; car voice audio</span><span lang="de">Echtgeräte-Testfahrt der neuen v0.0.3a-Live-Zielführung &amp; Sprachausgabe</span></span></li>
 <li class="todo"><b aria-hidden="true"></b><span><span lang="en">Physical DVD-R / DVD+R burn test &amp; stock firmware</span><span lang="de">Physischer DVD-R/DVD+R-Brenntest &amp; Stock-Firmware</span></span></li>
+<li class="todo"><b aria-hidden="true"></b><span><span lang="en">On-screen speed-limit sign display (under investigation)</span><span lang="de">Tempolimit-Schilder auf der Karte (in Untersuchung)</span></span></li>
 <li class="todo"><b aria-hidden="true"></b><span><span lang="en">TMC / dynamic traffic</span><span lang="de">TMC / dynamische Verkehrsdaten</span></span></li>
 <li class="todo"><b aria-hidden="true"></b><span><span lang="en">Cross-border multi-country PBF builds</span><span lang="de">Grenzüberschreitende Mehrländer-Builds</span></span></li>
 <li class="todo"><b aria-hidden="true"></b><span><span lang="en">RNS-E 192 (non-193PU)</span><span lang="de">RNS-E 192 (nicht 193PU)</span></span></li>
@@ -128,7 +128,7 @@
   <header class="sec-head"><span class="num">03</span><h2 id="testing-title"><span lang="en">Real-hardware testers wanted</span><span lang="de">Tester mit echter Hardware gesucht</span></h2></header>
   <div class="deck">
     <div>
-      <p><span lang="en">The first RNS-E 193 road test (SD Slot 2, pcbbc 0310) succeeded and drove the v0.0.3a fixes. More real-car reports (SD &amp; DVD) decide what gets refined next. Failures count.</span><span lang="de">Der erste RNS-E-193-Praxistest (SD-Slot 2, pcbbc 0310) lief durch und hat die Fixes in v0.0.3a geliefert. Weitere Echtgeräte-Berichte (SD &amp; DVD) entscheiden über die nächsten Verbesserungen. Auch Fehlschläge zählen.</span></p>
+      <p><span lang="en">Real-car road tests on an RNS-E 193 (SD Slot 2, pcbbc 0310) already verified live turn-by-turn guidance, roundabouts, rerouting, and voice audio, and shaped v0.0.4a. More SD and DVD reports decide what gets refined next. Failures count.</span><span lang="de">Echte Testfahrten auf einem RNS-E 193 (SD-Slot 2, pcbbc 0310) haben Live-Zielführung, Kreisverkehre, Rerouting und Sprachausgabe bereits bestätigt und v0.0.4a geprägt. Weitere SD- und DVD-Berichte entscheiden über die nächsten Schritte. Auch Fehlschläge zählen.</span></p>
       <ul class="safety">
         <li><span lang="en">At your own risk; never modify the firmware.</span><span lang="de">Auf eigenes Risiko; die Firmware nie verändern.</span></li>
         <li><span lang="en">Test while parked and keep your original media.</span><span lang="de">Im Stand testen und das Originalmedium aufheben.</span></li>

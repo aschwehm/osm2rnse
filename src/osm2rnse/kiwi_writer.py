@@ -15,6 +15,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from osm2rnse.kiwi_geo import (
+    LINK_ROUNDABOUT,
     ALL_LEVEL_SPECS,
     LEVEL_BY_ID,
     ClippedBgLine,
@@ -41,7 +42,9 @@ from osm2rnse.region_writer import (
     assign_upper_classes,
     build_hierarchy,
     build_region_kwi,
+    find_islands,
     l0_metric_scales,
+    main_network,
     order_links,
     partition_l0_parcels,
 )
@@ -59,6 +62,7 @@ from osm2rnse.verpara_writer import MID_BYTES, build_pct2mng_kwi, build_verpara_
 SECTOR_SIZE = 2048
 LOG_SIZE = 32
 MAX_PARCEL_BYTES = 115_000  # Safe margin below 124 KB ref parcels & 16-bit frame word limit (131,070 B)
+LINK_RECORD_BYTES = 16  # trailer of a routable MultiLink
 MAX_MULTILINK_DELTAS = 900  # Safe margin below 10-bit nip limit (1023)
 MAX_MINGR_COORDS = 1800  # Safe margin below 11-bit ncoord limit (2047)
 
@@ -384,7 +388,8 @@ def build_routable_multilink(
     # One municipality (none here) and one road name for both sides of the road
     name_record = struct.pack(">HHHH", 4, 0xE000, 0xFFFF, name_ref) if name_ref is not None else b""
     name_words = struct.pack(">H", len(name_record) // 2) if named else b""
-    trailer = bytes.fromhex("0c408000000500010001000001000000")
+    # The first word names the roads that continue this one, filled in by build_road_frame_with_links
+    trailer = bytes.fromhex("00008000000500010001000001000000")
 
     out: list[tuple[int, list[tuple[int, int]], bytearray]] = []
     next_lid = start_link_id
@@ -394,7 +399,8 @@ def build_routable_multilink(
         next_lid += 1
         hlen_bytes = 28 + len(name_words)
         total_bytes = hlen_bytes + len(shape) + len(conn_info) + len(addl) + len(name_record) + len(trailer)
-        hdr = (((total_bytes // 2) & 0x0FFF) << 16) | (0x8900 if named else 0x0900) | (hlen_bytes // 2)
+        # 0x3000: without these two bits the firmware ignores the trailer
+        hdr = ((0x3000 | total_bytes // 2) << 16) | (0x8900 if named else 0x0900) | (hlen_bytes // 2)
         ml_hdr = struct.pack(">IHHHHHHIH", hdr, 2, len(shape) // 2, len(addl) // 2, 0, 0, lattr, lid, 0)
         ml_hdr += name_words + struct.pack(">HHH", 1, 2, 5)
         out.append((lid, chunk_pts, bytearray(ml_hdr + shape + conn_info + addl + name_record + trailer)))
@@ -424,8 +430,78 @@ def _junction_refs(ends_at: Mapping[tuple[int, int], list[RoadEnd]], cross: Mapp
         if len(ends) > 1:
             refs.update((end, _conn_ref(nxt)) for end, nxt in zip(ends, ends[1:] + ends[:1]))
         if ends[-1] in cross:
-            refs[ends[-1]] = cross[ends[-1]]
+            refs[ends[-1]] = cross[ends[-1]] & ~BORDER_JUNCTION
     return refs
+
+
+def _same_street(a: ClippedRoad, b: ClippedRoad) -> bool:
+    if LINK_ROUNDABOUT in (a.link_type, b.link_type):
+        return a.link_type == b.link_type
+    if a.name or a.ref or b.name or b.ref:
+        return bool(a.name and a.name == b.name or a.ref and a.ref == b.ref)
+    return a.rtype == b.rtype
+
+
+def _heading(pts: Sequence[tuple[int, int]]) -> float:
+    """Return the direction in degrees in which a road leaves its first point, without looking at tiny steps."""
+    x0, y0 = pts[0]
+    x, y = next((p for p in pts[1:] if math.hypot(p[0] - x0, p[1] - y0) >= 24), pts[-1])
+    return math.degrees(math.atan2(y - y0, x - x0))
+
+
+BORDER_JUNCTION = 0x10000000  # mark in the result of _border_refs(), not written: more than two roads meet there
+# Largest bend at which a road still counts as going straight on
+MAX_BEND_SAME_STREET = 60.0
+MAX_BEND_OTHER_STREET = 30.0
+
+
+def _continuations(
+    ends_at: Mapping[tuple[int, int], list[RoadEnd]],
+    heads: Mapping[RoadEnd, tuple[float, ClippedRoad]],
+    cross: Mapping[RoadEnd, int],
+) -> dict[RoadEnd, int]:
+    """Return for a car that reaches a road end which road continues its own, as 6 bits; none if there is no such road.
+
+    A route along this road needs no announcement; without it the firmware says "straight on" at every junction.
+    Bits: 0x20 valid, 0x10 that road is entered at its last node, 0..3 steps along the ring of the junction.
+    """
+
+    def may_arrive(end: RoadEnd) -> bool:
+        return heads[end][1].oneway != (-1 if end[2] else 1)
+
+    def may_leave(end: RoadEnd) -> bool:
+        return heads[end][1].oneway != (1 if end[2] else -1)
+
+    out: dict[RoadEnd, int] = {}
+    for ends in ends_at.values():
+        ends = sorted(ends)
+        last_cross = cross.get(ends[-1])
+        if len(ends) == 1:
+            if last_cross is not None and not last_cross & BORDER_JUNCTION:
+                out[ends[0]] = 0x21 | (0x10 if last_cross & 0x1FF else 0)
+            continue
+        options: list[tuple[bool, float, RoadEnd, RoadEnd]] = []
+        for a in ends:
+            for b in ends:
+                if a == b or not may_arrive(a) or not may_leave(b):
+                    continue
+                bend = abs((heads[a][0] - heads[b][0]) % 360 - 180)
+                same = _same_street(heads[a][1], heads[b][1])
+                if len(ends) == 2 or bend <= (MAX_BEND_SAME_STREET if same else MAX_BEND_OTHER_STREET):
+                    options.append((not same, bend, a, b))
+        taken: set[RoadEnd] = set()
+        for other, _bend, a, b in sorted(options):
+            if a in out or (other and b in taken):  # the main road goes on there, so joining it is a turn
+                continue
+            taken.add(b)
+            steps = ends.index(b) - ends.index(a)
+            if steps < 0:
+                if last_cross is not None:  # the ring runs through the next parcel
+                    continue
+                steps += len(ends)
+            if steps < 16:
+                out[a] = 0x20 | (0x10 if b[2] else 0) | steps
+    return out
 
 
 def build_road_frame_with_links(
@@ -451,12 +527,13 @@ def build_road_frame_with_links(
     parcel_lids: list[int] = []
     routable_links: list[RoutableLink] = []
     ends_at: dict[tuple[int, int], list[RoadEnd]] = {}
+    heads: dict[RoadEnd, tuple[float, ClippedRoad]] = {}
     next_lid = start_link_id
     gx_off = gx * 4096
     gy_off = gy * 4096
 
     for r in roads:
-        if routable:
+        if routable and r.routable:
             rmls, free_lid = build_routable_multilink(
                 r.points,
                 rtype=r.rtype,
@@ -473,6 +550,8 @@ def build_road_frame_with_links(
                     if len(bucket) < 4095:
                         ends_at.setdefault(tuple(pts[0]), []).append((r.dc, len(bucket), 0))
                         ends_at.setdefault(tuple(pts[-1]), []).append((r.dc, len(bucket), 1))
+                        heads[r.dc, len(bucket), 0] = _heading(pts), r
+                        heads[r.dc, len(bucket), 1] = _heading(pts[::-1]), r
                         bucket.append(ml)
                         parcel_lids.append(lid)
                         gpts = [(gx_off + px, gy_off + py) for px, py in pts]
@@ -508,6 +587,7 @@ def build_road_frame_with_links(
                         bucket.append(bytearray(ml))
 
     refs = _junction_refs(ends_at, cross or {})
+    onward = _continuations(ends_at, heads, cross or {})
     dc_mgmt = bytearray()
     addl_mgmt = bytearray(b"\xff\xff\x00\x00" * nad)
     body = bytearray()
@@ -521,7 +601,7 @@ def build_road_frame_with_links(
             dc_mgmt.extend(struct.pack(">HH", _u16_words(dc_off), len(mls) & 0x0FFF))
             body.extend(struct.pack(">H", 0xF000))
             for pos, ml in enumerate(mls):
-                if routable:
+                if ml[2]:  # routable, see build_routable_multilink
                     ml_off = hlen + len(body)
                     ml_w = ml_off // 2
                     sh_sz = struct.unpack_from(">H", ml, 6)[0] * 2
@@ -541,6 +621,8 @@ def build_road_frame_with_links(
                     if ad_words == 4:
                         struct.pack_into(">H", ml, ad_off + 4, (addl0_w + ad_words) & 0xFFFF)
                     struct.pack_into(">H", ml, ad_off + 2 * ad_words - 2, sh1_w & 0xFFFF)
+                    first, last = (onward.get((dc, pos, node), 0) for node in (0, 1))
+                    struct.pack_into(">H", ml, len(ml) - LINK_RECORD_BYTES, first << 6 | last)
                 else:
                     n_nodes, shape_w, addl_w = struct.unpack_from(">HHH", ml, 4)
                     ml_w = (hlen + len(body)) // 2
@@ -1008,6 +1090,47 @@ def _extent(points: Sequence[tuple[int, int]]) -> int:
     return max(xs) - min(xs) + max(ys) - min(ys)
 
 
+def _by_importance(roads: list[ClippedRoad]) -> list[int]:
+    """Return the positions of the roads, the ones to give up last first.
+
+    What remains should still be connected: roads closed to cars go first, then by class the dead ends from
+    their tips inwards, then whole streets, the shortest first.
+    """
+    dead_end = [0] * len(roads)  # round in which a road became a dead end
+    for dc in sorted({r.dc for r in roads if r.routable}):
+        at: dict[tuple[int, int], set[int]] = {}
+        for i, r in enumerate(roads):
+            if r.routable and r.dc >= dc and not dead_end[i]:
+                for pt in (tuple(r.points[0]), tuple(r.points[-1])):
+                    at.setdefault(pt, set()).add(i)
+
+        def is_tip(pt: tuple[int, int]) -> bool:
+            return len(at[pt]) == 1 and not {0, 4096} & set(pt)  # roads go on beyond the parcel border
+
+        tips = {i for pt, here in at.items() if is_tip(pt) for i in here if roads[i].dc == dc}
+        turn = 0
+        while tips:
+            turn += 1
+            ends = {tuple(pt) for i in tips for pt in (roads[i].points[0], roads[i].points[-1])}
+            for i in tips:
+                dead_end[i] = turn
+            for pt in ends:
+                at[pt] -= tips
+            tips = {i for pt in ends if is_tip(pt) for i in at[pt] if roads[i].dc == dc}
+    street: Counter[str] = Counter()
+    for r in roads:
+        if r.name:
+            street[r.name] += _extent(r.points)
+
+    def rank(i: int) -> tuple:
+        r = roads[i]
+        if dead_end[i]:
+            return r.routable, r.dc, False, dead_end[i], bool(r.name), _extent(r.points)
+        return r.routable, r.dc, True, not r.name, street[r.name] if r.name else _extent(r.points)
+
+    return sorted(range(len(roads)), key=rank, reverse=True)
+
+
 def _largest_shapes(
     polygons: list[ClippedPolygon], bg_lines: list[ClippedBgLine], room: int
 ) -> tuple[list[ClippedPolygon], list[ClippedBgLine]]:
@@ -1038,7 +1161,8 @@ def _assemble_parcel(
 ) -> tuple[bytes, list[RoutableLink], int]:
     """Serialize a parcel as it is; raise ParcelTooLarge if it does not fit."""
     name_frame = build_name_frame(pdata.places, pdata.road_labels, pdata.shields)
-    name_frame, name_refs = _add_road_names(name_frame, map(_road_name, pdata.roads) if routable else ())
+    named = (_road_name(r) for r in pdata.roads if r.dc >= pdata.min_named_dc)
+    name_frame, name_refs = _add_road_names(name_frame, named if routable else ())
     road_frame, links, next_lid = build_road_frame_with_links(
         pdata.roads,
         lvl_planning=max(pdata.level, 2) << 10,
@@ -1063,7 +1187,7 @@ def _fit_parcel(
 ) -> tuple[ParcelData, bytes, list[RoutableLink], int]:
     """Serialize a parcel, thinned out as little as needed; also return what is left of it.
 
-    Small areas go first, then road shape, then the least important roads: low class, unnamed, short.
+    Small areas go first, then road shape, then names of small roads, then the least important roads.
     Link IDs of discarded attempts are never used.
     """
     build = (routable, start_link_id, country_codes, region_keys)
@@ -1085,8 +1209,11 @@ def _fit_parcel(
     roads = pdata.roads
     if room_with(roads) < MIN_BACKGROUND_BYTES:
         roads = [r for r in (_thinned(r, ROAD_TOLERANCE) for r in roads) if len(r.points) >= 2]
+    main_roads = [r for r in roads if r.dc >= 7 and r.routable]
+    if routable and room_with(main_roads) < MIN_BACKGROUND_BYTES:
+        bare = replace(bare, min_named_dc=8)
     if room_with(roads) < MIN_BACKGROUND_BYTES:
-        ranked = sorted(range(len(roads)), key=lambda i: (-roads[i].dc, not roads[i].name, -_extent(roads[i].points)))
+        ranked = _by_importance(roads)
 
         def fits(n: int) -> bool:
             return room_with([roads[i] for i in sorted(ranked[:n])]) >= MIN_BACKGROUND_BYTES
@@ -1269,21 +1396,26 @@ def _packed_parcel(pmap: Mapping[tuple[int, int], ParcelData], key: tuple[int, i
 def _prepare_l0_parcel(task: tuple[Any, tuple[str, ...]]) -> tuple[int, bool, ParcelData, list[tuple]]:
     """Find the links of a Level-0 parcel that survive the density guard.
 
-    Returns (country code, trimmed, the parcel with one road per link, link fields for _number_links).
+    Returns (country code, trimmed, the parcel with one road per link followed by the roads that are only
+    drawn, link fields for _number_links).
     The provisional IDs have gaps, so the ID table in the parcel (ADDL[6]) has its largest possible size and
     the final pass always fits.
     """
     packed, countries = task
     pdata = unpack_parcel(packed)
     code = _parcel_country_code(pdata, countries)
-    pieces = [(road, pts) for road in pdata.roads for pts, _deltas in _partition_multilink_chunks(road.points)]
-    roads = [replace(road, points=pts, link_id=2 * i + 1) for i, (road, pts) in enumerate(pieces)]
+    drawn = [road for road in pdata.roads if not road.routable]
+    pieces = [
+        (road, pts) for road in pdata.roads if road.routable for pts, _deltas in _partition_multilink_chunks(road.points)
+    ]
+    roads = [replace(road, points=pts, link_id=2 * i + 1) for i, (road, pts) in enumerate(pieces)] + drawn
     whole = replace(pdata, roads=roads)
     fitted, _raw, links, _next = _fit_parcel(whole, True, 1, (code,), (0,))
     trimmed = fitted is not whole
     road_of = {r.link_id: r for r in fitted.roads}
     kept = [road_of[lnk.link_id] for lnk in links]
-    fitted = replace(fitted, roads=[replace(r, points=PointArray.of(r.points)) for r in kept])
+    drawn = [r for r in fitted.roads if not r.routable]
+    fitted = replace(fitted, roads=[replace(r, points=PointArray.of(r.points)) for r in kept + drawn])
     rows = [
         (PointArray.of(x.points).raw, x.rtype, x.oneway, x.name, x.link_type, x.speed, x.route_class, r.dc, r.top_level)
         for x, r in zip(links, kept)
@@ -1319,9 +1451,10 @@ def _border_refs(ends: Mapping[tuple[int, int], Mapping[tuple[int, int], list[Ro
             hops = [hop for a, b in pairs for hop in ((a, b), (b, a))]
         else:
             hops = list(zip(ring, ring[1:] + ring[:1]))
+        mark = BORDER_JUNCTION if sum(map(len, by_parcel.values())) > 2 else 0
         for a, b in hops:
             side = _BORDER_SIDE[b[0] - a[0], b[1] - a[1]]
-            out.setdefault(a, {})[max(by_parcel[a])] = 0x20000000 | side << 26 | _conn_ref(min(by_parcel[b]))
+            out.setdefault(a, {})[max(by_parcel[a])] = mark | 0x20000000 | side << 26 | _conn_ref(min(by_parcel[b]))
     return out
 
 
@@ -1356,6 +1489,9 @@ def _number_links(
         found[key] = code, trimmed, blob, links
         out.links.setdefault(parcel_to_region[key], []).extend(links)
 
+    islands = find_islands([lnk for lnks in out.links.values() for lnk in lnks])
+    for lnks in out.links.values():
+        lnks[:] = [lnk for lnk in lnks if lnk.link_id not in islands]
     assign_upper_classes(out.links)
     order = order_links(out.links)
     border: dict[tuple[int, int], dict[tuple[int, int], list[RoadEnd]]] = {}
@@ -1364,6 +1500,12 @@ def _number_links(
         n_of_class: Counter[int] = Counter()
         for lnk in links:
             old = lnk.link_id
+            dc = style[old] >> 4
+            if old in islands:
+                ids.append(0)
+                backs.append(False)
+                n_of_class[dc] += 1
+                continue
             lnk.link_id, back = order[old]
             out.style[lnk.link_id] = style[old]
             if back:
@@ -1371,7 +1513,6 @@ def _number_links(
                 lnk.oneway = -lnk.oneway
             ids.append(lnk.link_id)
             backs.append(back)
-            dc = style[old] >> 4
             for node, pt in enumerate((lnk.points[0], lnk.points[-1])):
                 if pt[0] % 4096 == 0 or pt[1] % 4096 == 0:
                     border.setdefault(pt, {}).setdefault(key, []).append((dc, n_of_class[dc], node))
@@ -1392,7 +1533,7 @@ def _encode_l0_parcel(task: tuple[bytes, int, int, bytes, bytes, dict[RoadEnd, i
     blob, code, region_key, ids, backs, cross = task
     pdata: ParcelData = pickle.loads(blob)
     for road, link_id, back in zip(pdata.roads, array("I", ids), backs):
-        road.link_id = link_id
+        road.link_id, road.routable = link_id, link_id != 0  # 0: cut off from the network, only drawn
         if back:
             road.points = road.points[::-1]
             road.oneway = -road.oneway
@@ -1493,7 +1634,17 @@ def _linked_map_roads(
             roads.append((linked, blob))
             if linked:
                 regions.add(region)
-    return {key: (tuple(sorted(regions)) or (0,), roads) for key, (regions, roads) in found.items()}
+    return {key: (tuple(sorted(regions)), roads) for key, (regions, roads) in found.items()}
+
+
+def _region_above(region: int, level: int, hierarchy: list[Level]) -> int:
+    """Return the region of a map level's routing level that contains a Level-2 region."""
+    depth = max(level, 2) // 2 - 1
+    if depth >= len(hierarchy):
+        return 0  # the level has a single entry without data
+    for below in hierarchy[:depth]:
+        region = below.parent[region]
+    return region
 
 
 def _assemble_alldata_internal(
@@ -1544,7 +1695,10 @@ def _assemble_alldata_internal(
             encoded = zip(pool.map(_encode_l0_parcel, l0_tasks()), trims)
         else:
             linked = _linked_map_roads(level, hierarchy, numbered.style, pool) if hierarchy else {}
-            of_parcel = {key: linked.get(key, ((regions[key],), None)) for key in keys}
+            of_parcel = {}
+            for key in keys:
+                found, roads = linked.get(key, ((), None))
+                of_parcel[key] = found or (_region_above(regions[key], level, hierarchy),), roads
             encoded = pool.map(
                 _encode_map_parcel,
                 (
@@ -1677,7 +1831,7 @@ def build_kiwi_disc_files(
         extra_files["IDX/ZONESEL.IDX"] = build_zonesel_idx([COUNTRIES[iso] for iso in countries])
         include_poi_idx = bool(pois and dataset is not None)
         if dataset is not None:
-            region_links = [lnk for lst in links_by_region.values() for lnk in lst]
+            region_links = main_network([lnk for lst in links_by_region.values() for lnk in lst])
             addr_files, addr_stats = build_address_index_files(dataset, countries, links=region_links)
             extra_files.update(addr_files)
             stats.address_stats = addr_stats

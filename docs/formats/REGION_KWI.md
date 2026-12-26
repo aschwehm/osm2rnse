@@ -9,7 +9,7 @@ The base graph is **L2** (regions of the finest links). Above it, **L4, L6, L8**
 into longer links. A search starts in L2, climbs to the upper levels near the start and only descends at the
 destination, so (**verified**):
 
-- every part of a region needs a road that continues into L4,
+- every node in a region needs a directed path up to L4 and back inside the same region (accounting for one-way roads); tertiary roads therefore belong in L4 as well,
 - each upper level must be strongly connected,
 - map parcels must exist on every routing level used.
 

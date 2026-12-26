@@ -4,11 +4,12 @@
 
 ## Safety & brick-risk evaluation
 
-osm2rnse has passed its **first real-car test** on a physical Audi RNS-E 193 (`pcbbc 0310` firmware,
-SD Slot 2 `0x96` image): boot, 2D/3D maps, city/street/house-number search, POIs, and routing worked.
-`v0.0.3a` ships fixes for every issue reported on that test (live guidance, maneuver symbols, residential
-street snapping, multi-region overview lines, zoomed-out label clutter, OEM-compatible country zones, and
-FAT32 4–32 GB SD card images); physical DVD burns and real-car voice audio remain untested so far.
+osm2rnse has passed **live real-car road tests** on a physical Audi RNS-E 193 (`pcbbc 0310` firmware,
+SD Slot 2 `0x96` image): boot, 2D/3D maps, city/street/house-number search, POIs, routing, roundabout
+exit announcements, one-way icons, 3–4 s rerouting, and **spoken `VOICEDAT.KWI` voice guidance** over the
+car speakers all worked. `v0.0.4a` fixes the remaining road-test findings (straight-on maneuver spam,
+long regional detours, non-car access/driveway filtering, snapping, and 1 km village labels); physical
+DVD-R/DVD+R burns and stock firmware remain untested so far.
 
 ### Why a pure map disc or SD card cannot brick an RNS-E 193
 
@@ -46,11 +47,13 @@ FAT32 4–32 GB SD card images); physical DVD burns and real-car voice audio rem
 - **If testing via SD Slot 2 (`0x96`, custom firmware with SD Maps enabled):**
   - Build a FAT32 card image matched to your card size (`--sd-card-gb 8|16|32` or the GUI preset) so the full
     remaining card capacity is usable for MP3s in Partition 1 (`FAT32`) right alongside Partition 2 (`0x96`).
+    Add `--sd-fit-data` (or enable the auto-size toggle in the GUI) to shrink Partition 2 to the exact size of
+    the generated navigation data (no 883 MiB DVD padding) and give the freed space back to Partition 1.
   - Write the `.img` with Rufus or `dd` to a **separate 4–32 GB SDHC card** and insert it into **Slot 2 (right slot)**.
   - Note: Third-party tools like NavPOInt expect proprietary OEM update files (`LOADING.KWI`/`00.VNS`) on an ISO;
     flash the `.img` produced by osm2rnse directly instead.
   - Slot 2 overrides any DVD in the optical drive; pulling the card restores the DVD immediately.
-- **Voice guidance note:** Optional spoken guidance (`VOICEDAT.KWI`) can be generated via Voice Studio (Piper CPU, Qwen3-TTS GPU, or custom WAVs). Without it, visual guidance works silently; real-car audio playback is untested so far.
+- **Voice guidance note:** Optional spoken guidance (`VOICEDAT.KWI`) can be generated via Voice Studio (Piper CPU, Qwen3-TTS GPU, or custom WAVs) and has been verified live on an RNS-E 193. Without it, visual guidance works silently.
 - **Privacy in reports:** Never attach firmware, OEM map data, or OEM disc images. Hide VIN, licence plate, and
   home address in photos.
 
