@@ -698,7 +698,8 @@ def test_4a_index_writer_and_full_disc_files() -> None:
     tiled = tile_dataset(ds, levels=(0, 2, 4), split_junctions=True)
     alldata, extra, stats = build_kiwi_disc_files(tiled, bbox=ds.bbox, routing=True, country="auto")
     assert set(extra.keys()) == {
-        "REGION.KWI", "INDEXDAT.KWI", "IDX/ZONESEL.IDX", "VERPARA.KWI", "PCT2MNG.KWI", "EXPCTVGA.KWI", "PCTVGA.KWI"
+        "REGION.KWI", "INDEXDAT.KWI", "IDX/ZONESEL.IDX", "VERPARA.KWI", "PCT2MNG.KWI", "EXPCTVGA.KWI", "PCTVGA.KWI",
+        "SPW.CFG",
     }
     assert stats.routable_links >= 4
     assert stats.region_stats is not None and stats.region_stats.num_regions == 1
@@ -707,7 +708,7 @@ def test_4a_index_writer_and_full_disc_files() -> None:
     assert struct.unpack_from(">IH12s", alldata, 0x800 + 36) == (0, 4, b"INDEXDAT.KWI")
     assert struct.unpack_from(">IH12s", alldata, 0x800 + 30 * 18) == (0, 1, b"PCT2MNG.KWI\x00")
     alldata_nopoi, extra_nopoi, _ = build_kiwi_disc_files(tiled, bbox=ds.bbox, routing=True, country="auto", pois=False)
-    assert set(extra_nopoi.keys()) == {"REGION.KWI", "INDEXDAT.KWI", "IDX/ZONESEL.IDX"}
+    assert set(extra_nopoi.keys()) == {"REGION.KWI", "INDEXDAT.KWI", "IDX/ZONESEL.IDX", "SPW.CFG"}
     assert struct.unpack_from(">I", alldata_nopoi, 0x800 + 30 * 18)[0] == 0xFFFFFFFF
 
 

@@ -2,7 +2,7 @@
 
 [English](README.md) | [Deutsch](README.de.md)
 
-![Version 0.0.4a (Alpha)](https://img.shields.io/badge/version-0.0.4a%20(Alpha)-red)
+![Version 0.0.5a (Alpha)](https://img.shields.io/badge/version-0.0.5a%20(Alpha)-red)
 [![CI](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml)
 [![Release](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
@@ -26,10 +26,10 @@ On-screen menus and controls belong to that firmware and its rights holders.*
 > `v0.0.3b` passed a **live real-car road test on an Audi RNS-E 193** (`pcbbc 0310` firmware, SD Slot 2 `0x96`):
 > 2D/3D maps, search, routing, roundabout exit announcements, one-way icons, 3–4 s rerouting, clean zoomed-out
 > overview labels, and **spoken `VOICEDAT.KWI` voice guidance over car speakers** all worked.
-> **`v0.0.4a` (Alpha)** fixes the remaining road-test and audit findings: eliminates repeated straight-on prompts &
-> stacked maneuver boxes (MultiLink continuation trailer + junction connector link type), fixes long regional detours
-> (tertiary roads in L4 + one-way-aware per-region hierarchy), filters driveways/parking aisles/pedestrian ways/closed
-> gates from routing, and tightens snapping, dense-parcel thinning, and 1 km village labels.
+> **`v0.0.5a` (Alpha)** adds **on-screen speed-limit signs** directly from OpenStreetMap (`maxspeed`,
+> `maxspeed:forward` / `:backward`, `none` / `DE:motorway` → red-bordered numeric signs + blue German `130`
+> advisory sign via the MultiLink trailer and generated `SPW.CFG`), on top of the `v0.0.4a` routing & guidance
+> fixes (no more straight-on maneuver spam, no regional detours, car access filtering, improved snapping & labels).
 > Use at your own risk and do **not** modify the unit's firmware.
 
 If you own an RNS-E 193 and want to try a disc, please
@@ -58,7 +58,7 @@ Failures are as useful as successes. Read [hardware testing](docs/HARDWARE_TESTI
 |---|---|
 | Real-car road test on Audi RNS-E 193 (`pcbbc 0310`, SD Slot 2 `0x96`): 2D/3D, search, POIs, live turn-by-turn guidance, roundabouts, rerouting, and spoken voice guidance | ✅ |
 | 2D and 3D birdview with calibrated, collision-filtered place and street names | ✅ |
-| Yellow and blue road shields (`VERPARA`) + turn & roundabout maneuver boxes (`EXPCTVGA` / `PCTVGA`) | ✅ |
+| Yellow and blue road shields (`VERPARA`), turn & roundabout boxes (`EXPCTVGA` / `PCTVGA`), and on-screen speed-limit signs (`SPW.CFG` + MultiLink limits) | ✅ |
 | Live driving map-matching, junction zoom, continuation-aware maneuvers, and Level 0/2/4/6/8 multi-region routing (`maxspeed`, one-way, roundabouts, car access filtering) | ✅ |
 | Search: city, street, house number, intersection (OEM-compatible `ZONESEL` country zone IDs) | ✅ |
 | Quality-filtered POIs: nearby, in a city, by name | ✅ |
@@ -71,7 +71,6 @@ Failures are as useful as successes. Read [hardware testing](docs/HARDWARE_TESTI
 | Not yet / untested | |
 |---|---|
 | Physical DVD-R / DVD+R burn test & stock firmware test | 🚧 |
-| On-screen speed-limit sign display (under investigation) | 🚧 |
 | TMC / dynamic traffic | 🚧 |
 | Cross-border multi-country PBF builds | 🚧 |
 | RNS-E 192 (non-193PU) | 🚧 |
@@ -81,7 +80,7 @@ Failures are as useful as successes. Read [hardware testing](docs/HARDWARE_TESTI
 | Page | Content |
 |---|---|
 | [Quickstart](docs/QUICKSTART.md) | Install on Linux / Windows, browser GUI, Windows `.exe`, command line |
-| [Gallery](docs/GALLERY.md) | Nine screenshots of OpenStreetMap-built maps and the GUI |
+| [Gallery](docs/GALLERY.md) | Twelve screenshots of OpenStreetMap-built maps, speed signs, and the GUI |
 | [Architecture](docs/ARCHITECTURE.md) | Pipeline, disc files, emulator verification and upstream patches |
 | [Hardware testing](docs/HARDWARE_TESTING.md) | Safety notes and the test report checklist |
 

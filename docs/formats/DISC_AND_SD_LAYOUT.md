@@ -20,12 +20,19 @@ The volume ID defaults to `86271_V574D1` (upper case, `A-Z 0-9 _`, at most 32 ch
 /EXPCTVGA.KWI         maneuver symbol directory (turns & roundabouts)
 /PCTVGA.KWI           maneuver symbol bitmaps & masks
 /PCT2MNG.KWI          management table pointing to EXPCTVGA, PCTVGA & VERPARA
+/SPW.CFG              speed-limit sign enable table per country (uncompressed)
 /05.CMP               only for compressed builds
 /PAD.BIN              zero filler
 ```
 
 Only `ALLDATA.KWI` and `PAD.BIN` are needed to load and draw a map (**verified**); everything else adds routing,
 search, POIs or compression. Which optional files are written depends on the build options.
+
+### `SPW.CFG` (speed-limit signs)
+
+Header `u8 country_count, u16 2, u8 4`, followed by `country_count × (u16 country_code, u16 road_type_mask)`.
+Bit `n` of the mask enables on-screen speed-limit signs for road type `n` (`0x3FFF` enables all road classes).
+Without a country entry, the unit ignores speed limits in the MultiLink trailer.
 
 ### `VERSION.TXT`
 

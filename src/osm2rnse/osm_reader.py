@@ -64,6 +64,7 @@ class RoadFeature:
     maxspeed: int | None = None  # km/h
     roundabout: bool = False
     routable: bool = True  # False: drawn, but closed to cars
+    limits: tuple[int, int] = (0, 0)  # signposted km/h along and against coords, see road_limits()
     in_junction: bool = False  # short piece inside a junction, see junction_links()
 
 
@@ -429,6 +430,24 @@ def road_maxspeed(tags: dict[str, str]) -> int | None:
     return next((s for k in _SPEED_KEYS if (s := parse_maxspeed(tags.get(k)))), None)
 
 
+NO_LIMIT = 255  # road without a speed limit
+MAX_SIGN = 160  # highest sign the RNS-E knows
+
+
+def road_limits(tags: dict[str, str], oneway: int) -> tuple[int, int]:
+    """Return the limits to show along and against a way: km/h, NO_LIMIT, or 0 if unknown or not a travel direction."""
+
+    def limit(side: str) -> int:
+        for key in (side, *(k for k in _SPEED_KEYS if k not in ("maxspeed:forward", "maxspeed:backward"))):
+            value = tags.get(key)
+            if speed := parse_maxspeed(value):
+                unlimited = (value or "").split(";")[0].strip().lower() in ("none", "de:motorway")
+                return NO_LIMIT if unlimited else min(speed, MAX_SIGN)
+        return 0
+
+    return limit("maxspeed:forward") if oneway >= 0 else 0, limit("maxspeed:backward") if oneway <= 0 else 0
+
+
 def road_oneway(tags: dict[str, str], highway: str) -> int:
     """Return 1 (along the way), -1 (against it) or 0 (both), with OSM's implied one-ways."""
     v = tags.get("oneway")
@@ -720,6 +739,7 @@ def read_gpkg(path: Path, bbox: BBox | None = None) -> OsmDataset:
                                 maxspeed=road_maxspeed(tags),
                                 roundabout=tags.get("junction") in _ROUNDABOUT,
                                 routable=use,
+                                limits=road_limits(tags, oneway),
                             )
                         )
                 bg_kind = None
@@ -1315,18 +1335,20 @@ def _scan_ways(task: tuple[str, int, int, Any, Any]) -> tuple[bytes, bytes, list
             before = len(roads) + len(bg_lines) + len(polygons) + len(addresses) + len(pois)
             hw = tags.get("highway")
             if hw in SUPPORTED_HIGHWAYS and len(refs) >= 2 and (use := road_use(tags, hw)) is not None:
+                oneway = road_oneway(tags, hw)
                 roads.append(
                     (
                         raw,
                         hw,
                         name,
                         tags.get("ref"),
-                        road_oneway(tags, hw),
+                        oneway,
                         _parse_bool_tag(tags.get("tunnel")),
                         _parse_bool_tag(tags.get("bridge")),
                         road_maxspeed(tags),
                         tags.get("junction") in _ROUNDABOUT,
                         use,
+                        road_limits(tags, oneway),
                     )
                 )
             if (bg_kind := _classify_bg_line(tags)) and len(refs) >= 2:

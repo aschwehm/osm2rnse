@@ -14,6 +14,10 @@ on-screen menus and controls belong to that firmware and its rights holders. The
 
 ![Live turn-by-turn maneuver boxes and map-matching](images/guidance-turn-boxes.png)
 
+## On-screen speed-limit signs (advisory 130 and 100 km/h)
+
+![On-screen speed-limit signs](images/guidance-speed-limits.png)
+
 ## Automatic 50 m junction zoom
 
 ![Automatic 50 m junction zoom](images/guidance-junction-zoom.png)

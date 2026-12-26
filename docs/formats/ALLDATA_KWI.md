@@ -106,14 +106,18 @@ Tunnel and bridge bits are not written.
 ### MultiLink, routable L0 (28- or 30-byte header)
 
 `u32 ((total_words & 0xFFF) << 16) | 0x3900 | 14`, `u16 nn`, `u16` shape words, `u16` table words, `u16 0`, `u16 0`,
-`u16 lattr`, `u32 link_id`, `u16 nn - 2`, `[u16 name_words]`, `u16 1, 2, 5`; then shape, `conn_info` (`nn × 8`),
-table, continuation trailer (`(nn - 1) × u16`, `0x8000`, `0x0001`, `0x0000`, `0x0100`, `0x0000`).
+`u16 lattr`, `u32 link_id`, `u16 nn - 2`, `[u16 name_words]`, `u16 1, 2, speed_words`; then shape, `conn_info` (`nn × 8`),
+table, continuation trailer (`(nn - 1) × u16`, `0x8000`, `u16 speed_words`, speed entries, `0x0100`, `0x0000`).
 
 `lattr = rtype << 12 | 0x08D0` for rtype ≤ 4, else `| 0x08C0`. Bit `0x0010` lets destination search snap to the road.
-Header bits `0x3000` enable parsing of the continuation trailer, whose per-segment `u16` records the natural
-straight-ahead continuation at each junction (bits `6..11` arriving at the first node, bits `0..5` arriving at
-the last) so the unit suppresses redundant straight-on prompts when passing minor side streets. Short internal
-junction connectors use link type `4`.
+Header bits `0x3000` enable parsing of the trailer:
+- Per-segment continuation word: bits `6..11` arriving at the first node, bits `0..5` arriving at the last, suppressing
+  redundant straight-on prompts when passing minor side streets. Short internal junction connectors use link type `4`.
+- Speed-limit table (`speed_words` words after `0x8000`, also stored in the last header word): `u16 count`, per entry
+  `u16 link_count, u8 n_along, u8 n_against` (low 6 bits each), followed by `(n_along + n_against) × (u8 condition, u8 kmh)`
+  and trailing `u8 1, u8 n_conditions, u16 condition_words`. Condition `0` is unconditional; `kmh = 0xFF` means unlimited
+  (renders the blue advisory `130` sign on motorways/trunks), numeric values up to `160` render red-bordered signs when
+  the country is enabled in `/SPW.CFG`.
 
 ### conn_info (8 bytes per node)
 

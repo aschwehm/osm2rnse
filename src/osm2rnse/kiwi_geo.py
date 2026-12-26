@@ -212,6 +212,7 @@ class ClippedRoad:
     route_class: int = 0
     top_level: int = 0  # coarsest map level that shows the road
     routable: bool = True  # False: drawn without a routing link
+    limits: tuple[int, int] = (0, 0)  # speed signs along and against points, see road_limits()
     span: int = 0  # number of further link IDs the road covers
     nodes: tuple[tuple[int, int], ...] = ()  # (point index, link number within the span) where a further link begins
     link_id: int | None = None  # fixed routing link ID (points then are exactly one link)
@@ -878,7 +879,7 @@ def _tile_road(road: RoadFeature, level: int, levels: tuple[int, ...], out: _Til
                 preserve_endpoints=(level == 0),
             )
             if len(q) >= 2:
-                # Fields of ClippedRoad up to routable
+                # Fields of ClippedRoad up to limits
                 out.part(gx, gy)[0].append(
                     (
                         _raw(q),
@@ -894,6 +895,7 @@ def _tile_road(road: RoadFeature, level: int, levels: tuple[int, ...], out: _Til
                         route_class,
                         top_level,
                         road.routable,
+                        road.limits,
                     )
                 )
 

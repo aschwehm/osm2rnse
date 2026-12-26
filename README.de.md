@@ -2,7 +2,7 @@
 
 [English](README.md) | [Deutsch](README.de.md)
 
-![Version 0.0.4a (Alpha)](https://img.shields.io/badge/version-0.0.4a%20(Alpha)-red)
+![Version 0.0.5a (Alpha)](https://img.shields.io/badge/version-0.0.5a%20(Alpha)-red)
 [![CI](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml)
 [![Release](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
@@ -26,10 +26,10 @@ Menüs und Bedienelemente gehören zu dieser Firmware und ihren Rechteinhabern.*
 > `v0.0.3b` hat die **Live-Testfahrt auf einem echten Audi RNS-E 193** (`pcbbc 0310`, SD-Slot 2 `0x96`) bestanden:
 > 2D/3D-Karte, Zielsuche, Routing, Kreisverkehr-Ausfahrtsansagen, Einbahn-Symbole, 3–4-s-Rerouting, saubere
 > Übersichtskarte und **gesprochene `VOICEDAT.KWI`-Sprachausgabe über die Autolautsprecher** liefen stabil.
-> **`v0.0.4a` (Alpha)** behebt die übrigen Fahrtest- und Audit-Befunde: beendet wiederholte „Geradeaus“-Ansagen
-> und gestapelte Manöverboxen (MultiLink-Fortsetzungsfeld + Kreuzungs-Linktyp), behebt regionale Umwege
-> (Kreisstraßen in L4 + einbahnbewusste Regions-Hierarchie), filtert Zufahrten/Parkplatzgassen/Fußgängerzonen/Poller
-> aus dem Routing und verbessert Snap, dichte Parcels sowie 1-km-Ortsnamen.
+> **`v0.0.5a` (Alpha)** ergänzt **Tempolimit-Schilder direkt auf der Karte** aus OpenStreetMap (`maxspeed`,
+> `maxspeed:forward` / `:backward`, `none` / `DE:motorway` → rot umrandete Zahlenschilder + blaues `130`-Schild
+> Richtgeschwindigkeit über den MultiLink-Trailer und generierte `SPW.CFG`), zusätzlich zu den `v0.0.4a`-Fixes
+> (kein Geradeaus-Manöver-Spam, keine regionalen Umwege, Pkw-Zugangsfilter, besserer Snap & 1-km-Ortsnamen).
 > Nutzung auf eigenes Risiko, die Gerätefirmware **nicht** verändern.
 
 Du hast ein RNS-E 193 und willst eine Disc ausprobieren? Dann
@@ -59,7 +59,7 @@ oder kopiere diese Tabelle:
 |---|---|
 | Live-Testfahrt auf Audi RNS-E 193 (`pcbbc 0310`, SD-Slot 2 `0x96`): 2D/3D, Suche, POIs, Live-Zielführung, Kreisverkehre, Rerouting und Sprachausgabe | ✅ |
 | 2D und 3D (Vogelperspektive) mit kalibrierten, kollisionsgefilterten Orts- und Straßennamen | ✅ |
-| Gelbe/blaue Straßenschilder (`VERPARA`) + Abbiege-/Kreisverkehr-Symbole (`EXPCTVGA` / `PCTVGA`) | ✅ |
+| Gelbe/blaue Straßenschilder (`VERPARA`), Abbiege-/Kreisverkehr-Symbole (`EXPCTVGA` / `PCTVGA`) und Tempolimit-Schilder (`SPW.CFG` + MultiLink-Limits) | ✅ |
 | Live-Map-Matching, Kreuzungszoom, saubere Fortsetzungs-Manöver und Level-0/2/4/6/8-Routing (`maxspeed`, Einbahn, Kreisverkehre, Pkw-Zugangsfilter) | ✅ |
 | Suche: Ort, Straße, Hausnummer, Kreuzung (OEM-kompatible `ZONESEL`-Zonen-IDs) | ✅ |
 | Qualitätsgefilterte Sonderziele: Nähe, im Ort, per Name | ✅ |
@@ -72,7 +72,6 @@ oder kopiere diese Tabelle:
 | Noch nicht / ungetestet | |
 |---|---|
 | Physischer DVD-R/DVD+R-Brenntest & Stock-Firmware | 🚧 |
-| Tempolimit-Schilder auf der Karte (in Untersuchung) | 🚧 |
 | TMC / dynamische Verkehrsdaten | 🚧 |
 | Grenzüberschreitende Builds aus Mehrländer-PBF | 🚧 |
 | RNS-E 192 (nicht 193PU) | 🚧 |
@@ -82,7 +81,7 @@ oder kopiere diese Tabelle:
 | Seite | Inhalt |
 |---|---|
 | [Schnellstart](docs/QUICKSTART.md) | Installation unter Linux / Windows, Browser-GUI, Windows-`.exe`, Kommandozeile |
-| [Galerie](docs/GALLERY.md) | Neun Screenshots der OpenStreetMap-Karten und der GUI |
+| [Galerie](docs/GALLERY.md) | Zwölf Screenshots der OpenStreetMap-Karten, Tempolimits und der GUI |
 | [Architektur](docs/ARCHITECTURE.md) | Pipeline, Dateien der Disc, Emulator-Prüfung und Upstream-Patches |
 | [Hardwaretest](docs/HARDWARE_TESTING.md) | Sicherheitshinweise und Checkliste für den Testbericht |
 

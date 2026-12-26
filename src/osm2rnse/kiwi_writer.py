@@ -62,7 +62,6 @@ from osm2rnse.verpara_writer import MID_BYTES, build_pct2mng_kwi, build_verpara_
 SECTOR_SIZE = 2048
 LOG_SIZE = 32
 MAX_PARCEL_BYTES = 115_000  # Safe margin below 124 KB ref parcels & 16-bit frame word limit (131,070 B)
-LINK_RECORD_BYTES = 16  # trailer of a routable MultiLink
 MAX_MULTILINK_DELTAS = 900  # Safe margin below 10-bit nip limit (1023)
 MAX_MINGR_COORDS = 1800  # Safe margin below 11-bit ncoord limit (2047)
 
@@ -371,10 +370,12 @@ def build_routable_multilink(
     start_link_id: int = 0x00010001,
     link_type: int = 1,
     name_ref: int | None = None,
+    limits: tuple[int, int] = (0, 0),
 ) -> tuple[list[tuple[int, list[tuple[int, int]], bytearray]], int]:
     """Encode a polyline as one or more routable KIWI MultiLink records with a 28-byte header, or 30 with a name.
 
     ``name_ref`` is the word offset of the road name in the name frame, see _add_road_names().
+    ``limits`` are the speed signs along and against the vertices, 0 = none.
     """
     if len(vertices) < 2:
         return [], start_link_id
@@ -389,7 +390,10 @@ def build_routable_multilink(
     name_record = struct.pack(">HHHH", 4, 0xE000, 0xFFFF, name_ref) if name_ref is not None else b""
     name_words = struct.pack(">H", len(name_record) // 2) if named else b""
     # The first word names the roads that continue this one, filled in by build_road_frame_with_links
-    trailer = bytes.fromhex("00008000000500010001000001000000")
+    # Then one speed entry for one link: number of values per direction, values, and an empty list of conditions
+    values = [v for v in limits if v]
+    speeds = struct.pack(f">HHBB{len(values)}HHH", 1, 1, *map(bool, limits), *values, 0x0100, 0)
+    trailer = struct.pack(">HHH", 0, 0x8000, len(speeds) // 2) + speeds
 
     out: list[tuple[int, list[tuple[int, int]], bytearray]] = []
     next_lid = start_link_id
@@ -402,7 +406,7 @@ def build_routable_multilink(
         # 0x3000: without these two bits the firmware ignores the trailer
         hdr = ((0x3000 | total_bytes // 2) << 16) | (0x8900 if named else 0x0900) | (hlen_bytes // 2)
         ml_hdr = struct.pack(">IHHHHHHIH", hdr, 2, len(shape) // 2, len(addl) // 2, 0, 0, lattr, lid, 0)
-        ml_hdr += name_words + struct.pack(">HHH", 1, 2, 5)
+        ml_hdr += name_words + struct.pack(">HHH", 1, 2, len(speeds) // 2)
         out.append((lid, chunk_pts, bytearray(ml_hdr + shape + conn_info + addl + name_record + trailer)))
     return out, next_lid
 
@@ -541,6 +545,7 @@ def build_road_frame_with_links(
                 start_link_id=next_lid if r.link_id is None else r.link_id,
                 link_type=r.link_type,
                 name_ref=(name_refs or {}).get(_road_name(r)),
+                limits=r.limits,
             )
             if r.link_id is None:
                 next_lid = free_lid
@@ -622,7 +627,8 @@ def build_road_frame_with_links(
                         struct.pack_into(">H", ml, ad_off + 4, (addl0_w + ad_words) & 0xFFFF)
                     struct.pack_into(">H", ml, ad_off + 2 * ad_words - 2, sh1_w & 0xFFFF)
                     first, last = (onward.get((dc, pos, node), 0) for node in (0, 1))
-                    struct.pack_into(">H", ml, len(ml) - LINK_RECORD_BYTES, first << 6 | last)
+                    speed_words = struct.unpack_from(">H", ml, 2 * hdr_w - 2)[0]
+                    struct.pack_into(">H", ml, len(ml) - 2 * speed_words - 6, first << 6 | last)
                 else:
                     n_nodes, shape_w, addl_w = struct.unpack_from(">HHH", ml, 4)
                     ml_w = (hlen + len(body)) // 2
@@ -1537,6 +1543,7 @@ def _encode_l0_parcel(task: tuple[bytes, int, int, bytes, bytes, dict[RoadEnd, i
         if back:
             road.points = road.points[::-1]
             road.oneway = -road.oneway
+            road.limits = road.limits[::-1]
     return _assemble_parcel(pdata, True, 0, (code,), (region_key,), cross)[0]
 
 
@@ -1793,6 +1800,16 @@ def write_alldata(
     return alldata, stats
 
 
+def build_spw_cfg(codes: Iterable[int]) -> bytes:
+    """Build SPW.CFG: the countries (firmware codes) and road types whose speed limits the RNS-E shows.
+
+    Without an entry for the country it never reads the limits of a road.
+    """
+    codes = sorted(set(codes))
+    all_road_types = 0x3FFF
+    return struct.pack(">BHB", len(codes), 2, 4) + b"".join(struct.pack(">HH", c, all_road_types) for c in codes)
+
+
 def build_kiwi_disc_files(
     tiled_parcels: Mapping[int, Mapping[tuple[int, int], ParcelData]],
     title: str = "OSM2RNSE",
@@ -1816,6 +1833,8 @@ def build_kiwi_disc_files(
         pool=pool,
     )
     extra_files: dict[str, bytes] = {}
+    if routing:
+        extra_files["SPW.CFG"] = build_spw_cfg([COUNTRIES[iso].code for iso in countries])
     if pois:
         extra_files["VERPARA.KWI"] = build_verpara_kwi()
         extra_files["PCT2MNG.KWI"] = _add_maneuver_files(build_pct2mng_kwi())
