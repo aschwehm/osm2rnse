@@ -17,7 +17,9 @@ The volume ID defaults to `86271_V574D1` (upper case, `A-Z 0-9 _`, at most 32 ch
 /INDEXDAT.KWI         search directory
 /IDX/*.IDX            search indexes
 /VERPARA.KWI          road shields and POI icons
-/PCT2MNG.KWI          management table pointing to VERPARA.KWI
+/EXPCTVGA.KWI         maneuver symbol directory (turns & roundabouts)
+/PCTVGA.KWI           maneuver symbol bitmaps & masks
+/PCT2MNG.KWI          management table pointing to EXPCTVGA, PCTVGA & VERPARA
 /05.CMP               only for compressed builds
 /PAD.BIN              zero filler
 ```
@@ -65,18 +67,21 @@ A card with an MBR and two partitions. Partition 2 holds the ISO image **raw**, 
 
 ```text
 LBA 0          MBR
-LBA 2048       partition 1: FAT16 (music etc.)
+LBA 2048       partition 1: FAT16 (0x06) or FAT32 (0x0C) for music/media
 LBA 2048+F     partition 2: type 0x96, ISO 9660 image
 ```
 
-`F = fat_mb * 2048` (512-byte sectors, default 16 MiB, allowed 16..2000 MiB).
+`F = fat_mb * 2048` (512-byte sectors, default 16 MiB, allowed 16..30000 MiB). With `--sd-fs auto` (default),
+volumes `16..511 MiB` use FAT16 (`0x06`) and `512..30000 MiB` use FAT32 (`0x0C`, with FSInfo at sector 1 and
+backup boot sector at sector 6). `--sd-card-gb {4,8,16,32}` automatically sizes Partition 1 to fill an SDHC card
+with a ~2% flash-variance margin so the `.img` flashes cleanly with Rufus or `dd`.
 
 ### MBR (512 bytes)
 
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 446 | Zero (no boot code) |
-| 446 | 16 | Entry 1: type `0x06`, start 2048, `F` sectors |
+| 446 | 16 | Entry 1: type `0x06` (FAT16) or `0x0C` (FAT32 LBA), start 2048, `F` sectors |
 | 462 | 16 | Entry 2: type `0x96`, start `2048+F`, `ceil(iso_bytes / 512)` sectors |
 | 478 | 32 | Zero |
 | 510 | 2 | `55 AA` |
@@ -87,8 +92,7 @@ Both CHS fields are the LBA sentinel `FE FF FF`.
 - Partition 2 starts on a 1 MiB boundary, so ISO sectors stay 2048-byte aligned. The ISO's `CD001` sits at
   `partition_start_byte + 16 * 2048 + 1`.
 - The image is padded to a multiple of 1024 sectors (512 KiB).
-- Partition 1 is a normal FAT16 volume (volume label `RNSE_MEDIA`, 2 FATs, 512 root entries).
+- Partition 1 is a normal FAT16 or FAT32 volume (volume label `RNSE_MEDIA`, 2 FATs).
 
-**Verified:** the emulator boots the map from this image through its own `0x96` loader.
-**Partial:** booting from a `0x96` card on real hardware needs modified firmware and is untested; minimum and
-maximum card sizes are unknown.
+**Verified:** the emulator boots the map from this image through its own `0x96` loader, and the `0x96` SD card
+image has been hardware-tested on a physical Audi RNS-E 193 running `pcbbc 0310` firmware in SD Slot 2.

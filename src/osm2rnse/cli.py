@@ -14,7 +14,7 @@ from osm2rnse.kiwi_geo import tile_dataset
 from osm2rnse.kiwi_writer import build_kiwi_disc_files
 from osm2rnse.osm_reader import BBox, read_osm
 from osm2rnse.parallel import WorkerPool
-from osm2rnse.sd_builder import build_sd_image
+from osm2rnse.sd_builder import CARD_GB_CHOICES, build_sd_image, check_sd_options
 from osm2rnse.workdir import work_dir
 
 
@@ -40,19 +40,32 @@ def main(argv: list[str] | None = None) -> int:
         "--format",
         choices=("auto", "iso", "sd"),
         default="auto",
-        help="Output container format: iso, sd (MBR + FAT16 + 0x96), or auto from extension (default: auto)",
+        help="Output container format: iso, sd (MBR + FAT16/FAT32 + 0x96), or auto from extension (default: auto)",
     )
     parser.add_argument(
         "--sd-image",
         type=Path,
         default=None,
-        help="Optional additional SD card .img path (MBR + FAT16 + 0x96) when -o writes an .iso",
+        help="Optional additional SD card .img path (MBR + FAT16/FAT32 + 0x96) when -o writes an .iso",
     )
     parser.add_argument(
         "--sd-fat-mb",
         type=int,
         default=16,
-        help="FAT16 Partition 1 size in MiB for SD card images (16..2000, default: 16)",
+        help="FAT Partition 1 size in MiB for SD card images (16..30000, default: 16; FAT32 from 512 with --sd-fs auto)",
+    )
+    parser.add_argument(
+        "--sd-fs",
+        choices=("auto", "fat16", "fat32"),
+        default="auto",
+        help="Filesystem of SD Partition 1: auto (FAT16 below 512 MiB, else FAT32), fat16 (max 2000 MiB) or fat32",
+    )
+    parser.add_argument(
+        "--sd-card-gb",
+        type=int,
+        choices=CARD_GB_CHOICES,
+        default=None,
+        help="Size Partition 1 so the image fills an SD card of this size (overrides --sd-fat-mb)",
     )
     parser.add_argument(
         "--bbox",
@@ -125,6 +138,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("the following arguments are required: input, -o/--output")
     if args.workers is not None and args.workers < 1:
         parser.error("--workers must be at least 1")
+    try:
+        check_sd_options(args.sd_fat_mb, args.sd_fs, args.sd_card_gb)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     voicedat: bytes | None = None
     engine = args.voice_tts or ("wav-dir" if args.voice_dir else "prebuilt" if args.voice_pack else None)
@@ -244,11 +261,13 @@ def _build(args: argparse.Namespace, pool: WorkerPool, voicedat: bytes | None) -
             )
             t4 = time.perf_counter()
             print(f"[4/5] Built staging ISO {iso_path} in {t4 - t3:.2f}s")
-            sd_stats = build_sd_image(iso_path, args.output, fat_mb=args.sd_fat_mb)
+            sd_stats = build_sd_image(
+                iso_path, args.output, fat_mb=args.sd_fat_mb, fs=args.sd_fs, card_gb=args.sd_card_gb
+            )
             t5 = time.perf_counter()
             print(
                 f"[5/5] Built SD image {sd_stats.image_path} ({sd_stats.image_bytes:,} B; "
-                f"P1 FAT16@{sd_stats.fat_start_lba} {sd_stats.fat_sectors}s, "
+                f"P1 FAT{32 if sd_stats.fat_type == 0x0C else 16}@{sd_stats.fat_start_lba} {sd_stats.fat_sectors}s, "
                 f"P2 0x{sd_stats.part2_type:02x}@{sd_stats.part2_start_lba} {sd_stats.part2_sectors}s) "
                 f"in {t5 - t4:.2f}s (total {t5 - t0:.2f}s)"
             )
@@ -264,11 +283,13 @@ def _build(args: argparse.Namespace, pool: WorkerPool, voicedat: bytes | None) -
         t4 = time.perf_counter()
         if args.sd_image is not None:
             print(f"[4/5] Built ISO {iso_path} in {t4 - t3:.2f}s")
-            sd_stats = build_sd_image(iso_path, args.sd_image, fat_mb=args.sd_fat_mb)
+            sd_stats = build_sd_image(
+                iso_path, args.sd_image, fat_mb=args.sd_fat_mb, fs=args.sd_fs, card_gb=args.sd_card_gb
+            )
             t5 = time.perf_counter()
             print(
                 f"[5/5] Built SD image {sd_stats.image_path} ({sd_stats.image_bytes:,} B; "
-                f"P1 FAT16@{sd_stats.fat_start_lba} {sd_stats.fat_sectors}s, "
+                f"P1 FAT{32 if sd_stats.fat_type == 0x0C else 16}@{sd_stats.fat_start_lba} {sd_stats.fat_sectors}s, "
                 f"P2 0x{sd_stats.part2_type:02x}@{sd_stats.part2_start_lba} {sd_stats.part2_sectors}s) "
                 f"in {t5 - t4:.2f}s (total {t5 - t0:.2f}s)"
             )

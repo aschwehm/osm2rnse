@@ -1,0 +1,163 @@
+"""Live guidance on the real unit: junction rings, street names, regions, countries and maneuver symbols."""
+
+from __future__ import annotations
+
+import pickle
+import struct
+
+from osm2rnse import kiwi_writer as kw
+from osm2rnse.countries import COUNTRIES
+from osm2rnse.kiwi_geo import ClippedRoad, ParcelData
+from osm2rnse.region_writer import RoutableLink
+
+NONE = 0x1FFFFFF
+
+
+def _road(points, dc=7, rtype=6, **kw_args) -> ClippedRoad:
+    return ClippedRoad(points, dc, rtype, 0, False, False, **kw_args)
+
+
+def _multilinks(frame: bytes) -> dict[tuple[int, int], bytes]:
+    """Return {(display class, position): MultiLink} of a road frame."""
+    out = {}
+    for dc in range(frame[4]):
+        start, count = struct.unpack_from(">HH", frame, 8 + 4 * dc)
+        at = 2 * start + 2
+        for pos in range(count if start != 0xFFFF else 0):
+            size = 2 * (struct.unpack_from(">H", frame, at)[0] & 0xFFF)
+            out[dc, pos] = frame[at : at + size]
+            at += size
+    return out
+
+
+def _conn(ml: bytes) -> list[tuple[int, int, int]]:
+    at = 2 * ml[3] + 2 * struct.unpack_from(">H", ml, 6)[0]
+    return [struct.unpack_from(">IHH", ml, at + 8 * node) for node in (0, 1)]
+
+
+def test_junction_ring_visits_every_road_once_and_closes() -> None:
+    at = (2000, 2000)
+    roads = [
+        _road([(1000, 2000), at]),  # residential street
+        _road([at, (3000, 2000)], dc=9, rtype=3),
+        _road([at, (2000, 3000)], dc=9, rtype=3),
+    ]
+    frame, _links, _next = kw.build_road_frame_with_links(roads, routable=True)
+    mls = _multilinks(frame)
+    end, seen = (7, 0, 1), []
+    while end not in seen:
+        seen.append(end)
+        dc, pos, node = end
+        ref = _conn(mls[dc, pos])[node][0] & NONE
+        end = (ref >> 21, ref >> 9 & 0xFFF, ref & 0x1FF)
+    assert end == seen[0]
+    assert sorted(seen) == [(7, 0, 1), (9, 0, 0), (9, 1, 0)]
+    assert _conn(mls[7, 0])[0][0] == 0x40000000 | NONE  # dead end
+
+
+def test_border_references_point_at_each_other() -> None:
+    west, east = (9, 3, 1), (7, 5, 0)
+    refs = kw._border_refs({(4096, 1000): {(0, 0): [west], (1, 0): [east]}})
+    assert refs[0, 0][west] == 0x20000000 | 1 << 26 | kw._conn_ref(east)  # leaves to the east
+    assert refs[1, 0][east] == 0x20000000 | 3 << 26 | kw._conn_ref(west)  # leaves to the west
+
+
+def test_neighbour_table_ends_the_header_for_any_number_of_regions() -> None:
+    pdata = ParcelData(0, 5, 5, 7.8, 49.8, bsmr_idx=0, blk_idx=0, par_idx=0, px=5, py=5)
+    for regions in ((0x8000063,), (0x8000063, 0x8000064, 0x8000070)):
+        parcel = kw._assemble_parcel_binary(pdata, b"RR" * 8, b"BB" * 8, b"NN" * 8, regions, 7)
+        header = 2 * struct.unpack_from(">H", parcel)[0]
+        assert header == 120 + 4 * len(regions)
+        count = struct.unpack_from(">H", parcel, 0x22)[0]
+        assert struct.unpack_from(f">{count}I", parcel, 0x24) == regions
+        road_at, road_words = struct.unpack_from(">IH", parcel, 0x24 + 4 * count)
+        assert (2 * road_at, 2 * road_words) == (header, 16)
+        assert parcel[0x0E] == 7  # country of the parcel
+
+        patched = kw._with_neighbors(parcel, (0, 5, 5), {(0, 5, 6): (0x1234, 9), (0, 4, 5): (0x5678, 8)})
+        table = [struct.unpack_from(">IH", patched, header - 48 + 6 * i) for i in range(8)]
+        assert table[0] == (0x1234, 9) and table[6] == (0x5678, 8)  # north, west
+        assert table[1] == (0xFFFFFFFF, 0) and patched[header:] == parcel[header:]
+
+
+def test_country_table_covers_every_parcel_country() -> None:
+    meta = kw.build_metadata()
+    records = [meta[43 + 22 * i :][:22] for i in range(meta[16])]
+    table = {r[0]: (r[1:4], r[19:22]) for r in records}
+    assert table[3] == (b"deu", b"ger") and table[2] == (b"fra", b"fre")
+    assert {c.code for c in COUNTRIES.values()} <= table.keys()
+
+
+def test_multilink_names_its_street() -> None:
+    roads = [
+        _road([(100, 100), (900, 100)], name="Paul-Klee-Straße"),
+        _road([(900, 100), (900, 900)], dc=9, rtype=3, ref="L 236;K 49"),
+        _road([(900, 900), (100, 900)]),
+    ]
+    empty = kw.build_name_frame([], [])
+    names, refs = kw._add_road_names(empty, filter(None, map(kw._road_name, roads)))
+    assert set(refs) == {"PAUL-KLEE-STRASSE", "L236"}
+    frame, _links, _next = kw.build_road_frame_with_links(roads, routable=True, name_refs=refs)
+    mls = _multilinks(frame)
+    for key, name in (((7, 0), "PAUL-KLEE-STRA"), ((9, 0), "L236")):
+        ml = mls[key]
+        assert ml[2] & 0x80 and _conn(ml)[0][1] & 0x0800
+        addl = 2 * _conn(ml)[0][2]
+        record = 2 * struct.unpack_from(">H", frame, addl + 4)[0]
+        words, flags, town, street = struct.unpack_from(">4H", frame, record)
+        assert (words, flags, town) == (4, 0xE000, 0xFFFF)
+        size = 2 * struct.unpack_from(">H", names, 2 * street)[0]
+        assert names[2 * street + 14 : 2 * street + size].startswith(b"1=" + name.encode())
+    assert not mls[7, 1][2] & 0x80  # nameless road: short header
+
+
+def test_map_parcel_keeps_the_links_of_all_its_regions() -> None:
+    def link(lid: int, y: int) -> RoutableLink:
+        return RoutableLink(link_id=lid, points=[(100, y), (9000, y)], rtype=3, oneway=0, route_class=1)
+
+    links = {0x63: [link(0x10001, 500)], 0x64: [link(0x20001, 9000)]}
+    level = type("Level", (), {"links": links})()
+    found = kw._linked_map_roads(2, [level], {0x10001: 9 << 4 | 8, 0x20001: 9 << 4 | 8})
+    regions, blobs = found[0, 0]
+    assert regions == (0x63, 0x64)
+    assert {r.link_id for has_ids, b in blobs if has_ids for r in pickle.loads(b)} == {0x10001, 0x20001}
+
+
+def test_every_maneuver_has_a_picture() -> None:
+    mng = kw._add_maneuver_files(kw.build_pct2mng_kwi())
+    size, words, count = struct.unpack_from(">3H", mng)
+    records = [struct.unpack_from(">IHIH12s", mng, 2 * size + 2 * words * i) for i in range(count)]
+    assert [(r[0], r[1], r[4].rstrip(b"\0")) for r in records] == [
+        (11, 2, b"EXPCTVGA.KWI"), (11, 0, b"PCTVGA.KWI"), (10, 1, b"VERPARA.KWI")
+    ]
+
+    table = kw.build_expctvga_kwi()
+    at, length = struct.unpack_from(">IH", table, 18)
+    assert 2 * (at + length) == len(table)
+    table = table[2 * at :]
+    lists_at, list_words, more_at, more_words = struct.unpack_from(">IHIH", table, 2)
+    lists = {t: (n, first) for t, n, first in struct.iter_unpack(">3H", table[2 * lists_at : 2 * (lists_at + list_words)])}
+    assert {0x148, 0x150, 0x158, 0x14A, 0x152, 0x15A, 0x14B, 0x153, 0x15B} == lists.keys()
+    kind, n_pairs, pairs_at = struct.unpack_from(">3H", table, 2 * more_at)
+    assert (kind, more_words) == (0x10A8, 3)
+    masks = dict(struct.iter_unpack(">2H", table[2 * pairs_at : 2 * pairs_at + 4 * n_pairs]))
+
+    pics = kw.build_pctvga_kwi()
+    base, pics_at = struct.unpack_from(">H", pics, 8)[0], 2 * struct.unpack_from(">I", pics, 22)[0]
+
+    def pixels(number: int) -> list[int]:
+        off, n = struct.unpack_from(">IH", pics, pics_at + 2 + 6 * (number - base))
+        pic = pics[pics_at + 2 * off :][: 2 * n]
+        width, height = struct.unpack_from(">HH", pic, 6)
+        out = [v for value, run in zip(pic[14::2], pic[15::2]) for v in [value] * (run + 1)]
+        assert len(out) == width * height
+        return out
+
+    for kind in (0x150, 0x152, 0x153):
+        n, first = lists[kind]
+        for symbol in range(first, first + n):
+            assert set(pixels(symbol)) == {0}  # white
+            assert max(pixels(masks[symbol])) == 31
+    right, left = pixels(masks[4]), pixels(masks[10])  # 90 degrees to either side: where the tips are
+    assert (right[62 * 28 + 50], right[62 * 28 + 11]) == (31, 0)
+    assert (left[62 * 28 + 50], left[62 * 28 + 11]) == (0, 31)

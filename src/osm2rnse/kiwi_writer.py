@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import bisect
+import itertools
 import math
 import pickle
 import struct
 import sys
 from array import array
 from collections import Counter
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -53,7 +54,7 @@ from osm2rnse.index_writer import (
 )
 from osm2rnse.osm_reader import OsmDataset
 from osm2rnse.poi_writer import PoiIndexStats, build_poi_index_files, build_poi_indexdat_kwi
-from osm2rnse.verpara_writer import build_pct2mng_kwi, build_verpara_kwi, shield_code
+from osm2rnse.verpara_writer import MID_BYTES, build_pct2mng_kwi, build_verpara_kwi, shield_code
 
 SECTOR_SIZE = 2048
 LOG_SIZE = 32
@@ -225,13 +226,33 @@ def build_datavol(
     return bytes(buf)
 
 
+# By firmware country code, as on the reference disc: ISO 3166 country, ISO 639-2 language.
+_COUNTRY_LANGUAGES = {
+    1: (b"ita", b"ita"),
+    2: (b"fra", b"fre"),
+    3: (b"deu", b"ger"),
+    4: (b"bel", b"fre"),
+    5: (b"nld", b"dut"),
+    6: (b"lux", b"fre"),
+    7: (b"che", b"ger"),
+    8: (b"aut", b"ger"),
+    11: (b"lie", b"ger"),
+}
+
+
 def build_metadata() -> bytes:
-    """Build mhr[29] metadata table (ISO-8859-1, DEU/GER) passing dvc_chkmetadata."""
+    """Build mhr[29] metadata table (ISO-8859-1, countries with their language) passing dvc_chkmetadata.
+
+    The firmware looks up the country code of a parcel here. Without a match it reads no street names and never
+    completes the maneuver list ("Berechne...").
+    """
     buf = bytearray()
     buf.extend(bytes.fromhex("021c0101168448008013000000000116"))
-    buf.extend(struct.pack(">BBB", 1, 1, 8))
+    buf.extend(struct.pack(">BBB", len(_COUNTRY_LANGUAGES), 1, 8))
     buf.extend(b"enggerfrespaitadutdanpor")
-    buf.extend(bytes.fromhex("0164657501000101ffffffffffffffff000001676572"))
+    for code, (country, language) in _COUNTRY_LANGUAGES.items():
+        buf.append(code)
+        buf.extend(country + bytes.fromhex("01000101ffffffffffffffff000001") + language)
     while len(buf) < SECTOR_SIZE:
         buf.append(0)
     return bytes(buf)
@@ -345,15 +366,24 @@ def build_routable_multilink(
     oneway: int = 0,
     start_link_id: int = 0x00010001,
     link_type: int = 1,
+    name_ref: int | None = None,
 ) -> tuple[list[tuple[int, list[tuple[int, int]], bytearray]], int]:
-    """Encode a polyline as one or more 28-byte routable KIWI MultiLink records."""
+    """Encode a polyline as one or more routable KIWI MultiLink records with a 28-byte header, or 30 with a name.
+
+    ``name_ref`` is the word offset of the road name in the name frame, see _add_road_names().
+    """
     if len(vertices) < 2:
         return [], start_link_id
 
     lattr = ((rtype & 0xF) << 12) | (0x08D0 if rtype <= 4 else 0x08C0)
-    # Low 25 bits: link ID of the next road section, all ones = none (any other value makes "Kreuzung" loop forever)
-    conn_info = struct.pack(">IHHIHH", 0x41FFFFFF, 0x4020 | link_type, 0, 0x81FFFFFF, 0x0020 | link_type, 0)
-    addl = struct.pack(">HHH", 0, 0x0240, 0)
+    # Low 25 bits: next road at this junction, all ones = none; filled in by build_road_frame_with_links
+    named = 0x0800 if name_ref is not None else 0
+    conn_info = struct.pack(">IHHIHH", 0x41FFFFFF, 0x4020 | named | link_type, 0, 0x81FFFFFF, 0x0020 | link_type, 0)
+    # Word offsets of both nodes' shape and of the name record are filled in by build_road_frame_with_links
+    addl = struct.pack(">HHHH", 0, 0x0240, 0, 0) if named else struct.pack(">HHH", 0, 0x0240, 0)
+    # One municipality (none here) and one road name for both sides of the road
+    name_record = struct.pack(">HHHH", 4, 0xE000, 0xFFFF, name_ref) if name_ref is not None else b""
+    name_words = struct.pack(">H", len(name_record) // 2) if named else b""
     trailer = bytes.fromhex("0c408000000500010001000001000000")
 
     out: list[tuple[int, list[tuple[int, int]], bytearray]] = []
@@ -362,29 +392,40 @@ def build_routable_multilink(
         shape = _encode_multilink_shape(chunk_pts[0], chunk_pts[-1], deltas, oneway)
         lid = next_lid
         next_lid += 1
-        hlen_bytes = 28
-        ad_bytes = 6
-        conn_bytes = 16
-        trailer_bytes = 16
-        total_bytes = hlen_bytes + len(shape) + conn_bytes + ad_bytes + trailer_bytes
-        hdr = (((total_bytes // 2) & 0x0FFF) << 16) | 0x0900 | (hlen_bytes // 2)
-        ml_hdr = struct.pack(
-            ">IHHHHHHIHHHH",
-            hdr,
-            2,
-            len(shape) // 2,
-            ad_bytes // 2,
-            0,
-            0,
-            lattr,
-            lid,
-            0,
-            1,
-            2,
-            5,
-        )
-        out.append((lid, chunk_pts, bytearray(ml_hdr + shape + conn_info + addl + trailer)))
+        hlen_bytes = 28 + len(name_words)
+        total_bytes = hlen_bytes + len(shape) + len(conn_info) + len(addl) + len(name_record) + len(trailer)
+        hdr = (((total_bytes // 2) & 0x0FFF) << 16) | (0x8900 if named else 0x0900) | (hlen_bytes // 2)
+        ml_hdr = struct.pack(">IHHHHHHIH", hdr, 2, len(shape) // 2, len(addl) // 2, 0, 0, lattr, lid, 0)
+        ml_hdr += name_words + struct.pack(">HHH", 1, 2, 5)
+        out.append((lid, chunk_pts, bytearray(ml_hdr + shape + conn_info + addl + name_record + trailer)))
     return out, next_lid
+
+
+# Positions of a road end: (display class, position in the list of the class, node 0 = start / 1 = end)
+RoadEnd = tuple[int, int, int]
+
+
+def _conn_ref(end: RoadEnd) -> int:
+    """Encode a road end as the 25-bit reference of a conn_info entry."""
+    dc, pos, node = end
+    return dc << 21 | pos << 9 | node
+
+
+def _junction_refs(ends_at: Mapping[tuple[int, int], list[RoadEnd]], cross: Mapping[RoadEnd, int]) -> dict[RoadEnd, int]:
+    """Return the conn_info reference of every road end that has one.
+
+    The ends at a junction refer to each other in a ring. The firmware follows it to match the car to the next
+    road and to get from a residential street to the routing graph. ``cross`` holds the references into
+    neighbouring parcels, each of which replaces the step that would close the ring inside this parcel.
+    """
+    refs: dict[RoadEnd, int] = {}
+    for ends in ends_at.values():
+        ends = sorted(ends)
+        if len(ends) > 1:
+            refs.update((end, _conn_ref(nxt)) for end, nxt in zip(ends, ends[1:] + ends[:1]))
+        if ends[-1] in cross:
+            refs[ends[-1]] = cross[ends[-1]]
+    return refs
 
 
 def build_road_frame_with_links(
@@ -394,8 +435,14 @@ def build_road_frame_with_links(
     start_link_id: int = 0x00010001,
     gx: int = 0,
     gy: int = 0,
+    cross: Mapping[RoadEnd, int] | None = None,
+    name_refs: Mapping[str, int] | None = None,
 ) -> tuple[bytes, list[RoutableLink], int]:
-    """Build BASIC[0] Road Data Frame, optionally with routable MultiLinks and ADDL[6]."""
+    """Build BASIC[0] Road Data Frame, optionally with routable MultiLinks and ADDL[6].
+
+    ``cross`` are the references of road ends to roads in neighbouring parcels, see _border_refs().
+    ``name_refs`` are the places of the road names in the name frame, see _add_road_names().
+    """
     ndc = 16
     nad = 7
     hlen = 8 + ndc * 4 + nad * 4  # 100 bytes = 0x32 words
@@ -403,6 +450,7 @@ def build_road_frame_with_links(
     dc_polylines: dict[int, list[bytearray]] = {}
     parcel_lids: list[int] = []
     routable_links: list[RoutableLink] = []
+    ends_at: dict[tuple[int, int], list[RoadEnd]] = {}
     next_lid = start_link_id
     gx_off = gx * 4096
     gy_off = gy * 4096
@@ -415,6 +463,7 @@ def build_road_frame_with_links(
                 oneway=r.oneway,
                 start_link_id=next_lid if r.link_id is None else r.link_id,
                 link_type=r.link_type,
+                name_ref=(name_refs or {}).get(_road_name(r)),
             )
             if r.link_id is None:
                 next_lid = free_lid
@@ -422,6 +471,8 @@ def build_road_frame_with_links(
                 bucket = dc_polylines.setdefault(r.dc, [])
                 for lid, pts, ml in rmls:
                     if len(bucket) < 4095:
+                        ends_at.setdefault(tuple(pts[0]), []).append((r.dc, len(bucket), 0))
+                        ends_at.setdefault(tuple(pts[-1]), []).append((r.dc, len(bucket), 1))
                         bucket.append(ml)
                         parcel_lids.append(lid)
                         gpts = [(gx_off + px, gy_off + py) for px, py in pts]
@@ -456,6 +507,7 @@ def build_road_frame_with_links(
                     if len(bucket) < 4095:
                         bucket.append(bytearray(ml))
 
+    refs = _junction_refs(ends_at, cross or {})
     dc_mgmt = bytearray()
     addl_mgmt = bytearray(b"\xff\xff\x00\x00" * nad)
     body = bytearray()
@@ -468,21 +520,27 @@ def build_road_frame_with_links(
             dc_off = hlen + len(body)
             dc_mgmt.extend(struct.pack(">HH", _u16_words(dc_off), len(mls) & 0x0FFF))
             body.extend(struct.pack(">H", 0xF000))
-            for ml in mls:
+            for pos, ml in enumerate(mls):
                 if routable:
                     ml_off = hlen + len(body)
                     ml_w = ml_off // 2
                     sh_sz = struct.unpack_from(">H", ml, 6)[0] * 2
-                    sh0_w = ml_w + 14
-                    sh1_w = ml_w + 14 + (sh_sz - 6) // 2
-                    conn_off = 28 + sh_sz
+                    hdr_w = ml[3]
+                    ad_words = struct.unpack_from(">H", ml, 8)[0]  # 4 with a name, else 3
+                    sh0_w = ml_w + hdr_w
+                    sh1_w = sh0_w + (sh_sz - 6) // 2
+                    conn_off = 2 * hdr_w + sh_sz
                     ad_off = conn_off + 16
                     addl0_w = ml_w + ad_off // 2
-                    addl1_w = addl0_w + 2
+                    addl1_w = addl0_w + ad_words - 1
+                    for node, flag in enumerate((0x40000000, 0x80000000)):
+                        struct.pack_into(">I", ml, conn_off + 8 * node, flag | refs.get((dc, pos, node), 0x1FFFFFF))
                     struct.pack_into(">H", ml, conn_off + 6, addl0_w & 0xFFFF)
                     struct.pack_into(">H", ml, conn_off + 14, addl1_w & 0xFFFF)
                     struct.pack_into(">H", ml, ad_off, sh0_w & 0xFFFF)
-                    struct.pack_into(">H", ml, ad_off + 4, sh1_w & 0xFFFF)
+                    if ad_words == 4:
+                        struct.pack_into(">H", ml, ad_off + 4, (addl0_w + ad_words) & 0xFFFF)
+                    struct.pack_into(">H", ml, ad_off + 2 * ad_words - 2, sh1_w & 0xFFFF)
                 else:
                     n_nodes, shape_w, addl_w = struct.unpack_from(">HHH", ml, 4)
                     ml_w = (hlen + len(body)) // 2
@@ -697,7 +755,7 @@ def build_name_frame(
     if road_labels:
         l3 = []
         for rl in road_labels:
-            rec = build_name_st5(rl.name.upper(), rl.x, rl.y, angle_deg=rl.angle_deg, ds=0x1E, attr2=0x0216)
+            rec = build_name_st5(rl.name.upper(), rl.x, rl.y, angle_deg=rl.angle_deg, ds=rl.ds, attr2=0x0216)
             if rec:
                 l3.append(rec)
         if l3:
@@ -718,7 +776,7 @@ def build_name_frame(
         l5 = []
         for pl in places:
             attr2 = 0x0104 if pl.place in ("city", "town") else 0x0106
-            rec = build_name_st6(pl.name.upper(), pl.x, pl.y, ds=0x1E, attr2=attr2)
+            rec = build_name_st6(pl.name.upper(), pl.x, pl.y, ds=pl.ds, attr2=attr2)
             if rec:
                 l5.append(rec)
         if l5:
@@ -740,15 +798,151 @@ def build_name_frame(
     return struct.pack(">H", hlen // 2) + bytes(tbl) + bytes(body)
 
 
+def _road_name(road: ClippedRoad) -> str:
+    """Return the name of a road for the maneuver list, or its number, written as on the reference disc."""
+    return (road.name or (road.ref or "").split(";")[0].replace(" ", "")).strip().upper()
+
+
+def _add_road_names(name_frame: bytes, names: Iterable[str]) -> tuple[bytes, dict[str, int]]:
+    """Append road names for the MultiLinks to list 6 of a name frame; also return their word offsets.
+
+    These records are never drawn on the map: their display scale mask is 0.
+    """
+    records = bytearray()
+    refs: dict[str, int] = {}
+    for name in sorted(set(names)):
+        raw = encode_latin1(name, max_len=60)
+        if not raw:
+            continue
+        raw = b"1=" + raw
+        raw += b"\x00" * (len(raw) % 2)
+        refs[name] = _u16_words(len(name_frame) + len(records))
+        records += struct.pack(">HHHHHHH", 7 + len(raw) // 2, 0x0420, 0x0201, 0x0201, 0xFFFF, 0, len(raw) // 2) + raw
+    if not refs:
+        return name_frame, refs
+    frame = bytearray(name_frame) + records
+    struct.pack_into(">HH", frame, 2 + 6 * 4, _u16_words(len(name_frame)), len(refs))
+    return bytes(frame), refs
+
+
+# Heading change in degrees (clockwise) of the 13 turn categories and 9 roundabout exits the firmware knows.
+_TURN_ANGLES = (0, 22, 45, 90, 135, 135, -180, -135, -135, -90, -45, -22, 180)
+_EXIT_ANGLES = (0, 45, 90, 135, 180, 225, 270, 315, 180)
+_NUM_SYMBOLS = len(_TURN_ANGLES) + len(_EXIT_ANGLES)
+_SYMBOL_SIZE = 62
+# Symbol lists of EXPCTVGA.KWI: (list type, entries, first symbol). A symbol number is also its picture number.
+# 0x150 = turns, 0x152/0x153 = roundabouts (right/left-hand traffic). The firmware looks up the lists of the
+# other two display sizes as well and gives up when one is missing; their numbers have no picture.
+_SYMBOL_LISTS = (
+    (0x148, 13, 0x100),
+    (0x14A, 9, 0x110),
+    (0x14B, 9, 0x110),
+    (0x150, 13, 1),
+    (0x152, 9, 14),
+    (0x153, 9, 14),
+    (0x158, 13, 0x120),
+    (0x15A, 9, 0x130),
+    (0x15B, 9, 0x130),
+)
+
+
+def _symbol_mask(angle: int, roundabout: bool) -> list[list[int]]:
+    """Draw a turn arrow as opacity rows (0 = transparent, 31 = opaque)."""
+    dx, dy = math.sin(math.radians(angle)), -math.cos(math.radians(angle))
+    if roundabout:
+        lines = [((31, 58), (31, 41)), ((31 + 11 * dx, 30 + 11 * dy), (31 + 19 * dx, 30 + 19 * dy))]
+    elif abs(angle) == 180:
+        side = 11 if angle > 0 else -11
+        lines = [((31 - side, 58), (31 - side, 18)), ((31 - side, 18), (31 + side, 18)), ((31 + side, 18), (31 + side, 38))]
+    else:
+        x, y = 31 - 12 * dx, 28 - 11 * dy
+        lines = [((x, 58), (x, y)), ((x, y), (x + 24 * dx, y + 24 * dy))]
+    tip = lines[-1][1]
+
+    def cover(px: int, py: int) -> int:
+        inside = [4.0 - math.dist((px, py), _closest_on_line((px, py), *line)) for line in lines]
+        if roundabout:
+            inside.append(3.0 - abs(math.dist((px, py), (31, 30)) - 11))
+        along = (px - tip[0]) * dx + (py - tip[1]) * dy
+        across = abs((px - tip[0]) * dy - (py - tip[1]) * dx)
+        inside.append(min(along, (11 - across - along) * 0.7))
+        return round(31 * min(max(max(inside) + 0.5, 0.0), 1.0))
+
+    return [[cover(px, py) for px in range(_SYMBOL_SIZE)] for py in range(_SYMBOL_SIZE)]
+
+
+def _closest_on_line(p: tuple[float, float], a: tuple[float, float], b: tuple[float, float]) -> tuple[float, float]:
+    ux, uy = b[0] - a[0], b[1] - a[1]
+    t = min(max(((p[0] - a[0]) * ux + (p[1] - a[1]) * uy) / (ux * ux + uy * uy), 0.0), 1.0)
+    return a[0] + t * ux, a[1] + t * uy
+
+
+def build_pctvga_kwi() -> bytes:
+    """Draw the arrows of the maneuver boxes (PCTVGA.KWI): one white picture and an opacity mask per symbol."""
+
+    def picture(rows: list[list[int]]) -> bytes:
+        runs = [(value, len(list(run))) for row in rows for value, run in itertools.groupby(row)]
+        half = _SYMBOL_SIZE // 2
+        return struct.pack(">7H", 6, 0, 1, _SYMBOL_SIZE, _SYMBOL_SIZE, half, half) + b"".join(
+            bytes((value, count - 1)) for value, count in runs
+        )
+
+    masks = [_symbol_mask(a, False) for a in _TURN_ANGLES] + [_symbol_mask(a, True) for a in _EXIT_ANGLES]
+    blobs = [picture([[0] * _SYMBOL_SIZE] * _SYMBOL_SIZE)] + [picture(m) for m in masks]
+    offsets = list(itertools.accumulate((len(b) // 2 for b in blobs), initial=1 + 3 * 2 * _NUM_SYMBOLS))
+    directory = struct.pack(">H", 2 * _NUM_SYMBOLS)
+    for blob in [0] * _NUM_SYMBOLS + list(range(1, _NUM_SYMBOLS + 1)):
+        directory += struct.pack(">IH", offsets[blob], len(blobs[blob]) // 2)
+    pictures = directory + b"".join(blobs)
+
+    ramp = [(255 - i * 255 // 31) * 0x010101 for i in range(32)] + [0] * 224
+    palettes = struct.pack(">3H", 1, 3, 0x203) + struct.pack(">3H256I", 0xFFFF, 0xFFFF, 0x100, *ramp)
+    palette_map = struct.pack(">3H", 1, 0, 0)
+    map_at, palettes_at = 19, 19 + len(palette_map) // 2
+    pictures_at = palettes_at + len(palettes) // 2
+    head = struct.pack(">5H", map_at, 2, 1, 0, 1)
+    head += struct.pack(">IHIH", map_at, len(palette_map) // 2, palettes_at, len(palettes) // 2)
+    head += struct.pack(">II4H", pictures_at, len(pictures) // 2, 0xFFFF, 0xFFFF, 0, 0)
+    return head + palette_map + palettes + pictures
+
+
+def build_expctvga_kwi() -> bytes:
+    """Build the table that turns a maneuver into its symbol (EXPCTVGA.KWI).
+
+    The firmware (0x01d095b4) drops every turn it cannot look up here: the route then has a destination
+    but no turn boxes and no turn announcements.
+    """
+    list_words = 3 * len(_SYMBOL_LISTS)
+    table = struct.pack(">HIHIH", 7, 7, list_words, 7 + list_words, 3)
+    table += b"".join(struct.pack(">3H", *row) for row in _SYMBOL_LISTS)
+    table += struct.pack(">3H", 0x10A8, _NUM_SYMBOLS, 7 + list_words + 3)  # symbol -> its mask picture
+    table += b"".join(struct.pack(">2H", i, i + _NUM_SYMBOLS) for i in range(1, _NUM_SYMBOLS + 1))
+    head_words = 21
+    head = MID_BYTES + struct.pack(
+        ">3HIH2HIHIHH", 0, 0x500, head_words, head_words, len(table) // 2, 0, 0, head_words, 0, head_words, 0, 0
+    )
+    return head + table
+
+
+def _add_maneuver_files(pct2mng: bytes) -> bytes:
+    """Put the records of EXPCTVGA.KWI (type 11, 2) and PCTVGA.KWI (11, 0) in front of those of PCT2MNG.KWI."""
+    size, record_words, count = struct.unpack_from(">3H", pct2mng)
+    out = struct.pack(">3H", size, record_words, count + 2)
+    out += struct.pack(">IHIH12s", 11, 2, 0, 2, b"EXPCTVGA.KWI") + struct.pack(">IHIH12s", 11, 0, 0, 2, b"PCTVGA.KWI")
+    return (out + pct2mng[2 * size :].rstrip(b"\x00")).ljust(96, b"\x00")
+
+
 def _assemble_parcel_binary(
     pdata: ParcelData,
     road_bytes: bytes,
     bkgd_bytes: bytes,
     name_bytes: bytes,
-    region_key: int = 0x08000000,
+    region_keys: tuple[int, ...],
+    country_code: int | None = None,
 ) -> bytes:
     spec = LEVEL_BY_ID[pdata.level]
-    hdr_size = 124
+    hdr_size = 120 + 4 * len(region_keys)
+    pmcode = spec.pmcode if country_code is None else country_code << 24 | spec.pmcode & 0xFFFFFF
     llcode = ((pdata.py & 0xFF) << 8) | (pdata.px & 0xFF)
     dipid = 0xE000  # 1x1 non-integrated parcel
 
@@ -770,7 +964,7 @@ def _assemble_parcel_binary(
             ">HHIHHHHHIHH",
             llcode,
             dipid,
-            spec.pmcode,
+            pmcode,
             0x00FA,
             spec.rlx,
             spec.rly,
@@ -778,9 +972,9 @@ def _assemble_parcel_binary(
             0x0000,
             0xFFFFFFFF,
             0x0000,
-            1,
+            len(region_keys),
         )
-        + struct.pack(">I", region_key)
+        + struct.pack(f">{len(region_keys)}I", *region_keys)
         + mfde
         + neighbors
     )
@@ -835,9 +1029,16 @@ def _largest_shapes(
 
 
 def _assemble_parcel(
-    pdata: ParcelData, routable: bool, start_link_id: int, country_codes: tuple[int, ...] | None, region_key: int
+    pdata: ParcelData,
+    routable: bool,
+    start_link_id: int,
+    country_codes: tuple[int, ...] | None,
+    region_keys: tuple[int, ...],
+    cross: Mapping[RoadEnd, int] | None = None,
 ) -> tuple[bytes, list[RoutableLink], int]:
     """Serialize a parcel as it is; raise ParcelTooLarge if it does not fit."""
+    name_frame = build_name_frame(pdata.places, pdata.road_labels, pdata.shields)
+    name_frame, name_refs = _add_road_names(name_frame, map(_road_name, pdata.roads) if routable else ())
     road_frame, links, next_lid = build_road_frame_with_links(
         pdata.roads,
         lvl_planning=max(pdata.level, 2) << 10,
@@ -845,24 +1046,27 @@ def _assemble_parcel(
         start_link_id=start_link_id,
         gx=pdata.gx,
         gy=pdata.gy,
+        cross=cross,
+        name_refs=name_refs,
     )
     bkgd_frame = build_background_frame(pdata.polygons, pdata.bg_lines, country_codes=country_codes)
-    name_frame = build_name_frame(pdata.places, pdata.road_labels, pdata.shields)
-    raw = _assemble_parcel_binary(pdata, road_frame, bkgd_frame, name_frame, region_key=region_key)
+    raw = _assemble_parcel_binary(
+        pdata, road_frame, bkgd_frame, name_frame, region_keys, country_codes[0] if country_codes else None
+    )
     if len(raw) > MAX_PARCEL_BYTES:
         raise ParcelTooLarge(f"{len(raw):,} bytes exceed {MAX_PARCEL_BYTES:,}")
     return raw, links, next_lid
 
 
 def _fit_parcel(
-    pdata: ParcelData, routable: bool, start_link_id: int, country_codes: tuple[int, ...] | None, region_key: int
+    pdata: ParcelData, routable: bool, start_link_id: int, country_codes: tuple[int, ...] | None, region_keys: tuple[int, ...]
 ) -> tuple[ParcelData, bytes, list[RoutableLink], int]:
     """Serialize a parcel, thinned out as little as needed; also return what is left of it.
 
     Small areas go first, then road shape, then the least important roads: low class, unnamed, short.
     Link IDs of discarded attempts are never used.
     """
-    build = (routable, start_link_id, country_codes, region_key)
+    build = (routable, start_link_id, country_codes, region_keys)
     try:
         return pdata, *_assemble_parcel(pdata, *build)
     except ParcelTooLarge:
@@ -903,7 +1107,7 @@ def build_parcel_bytes_with_links(
     region_key: int = 0x08000000,
 ) -> tuple[bytes, bool, list[RoutableLink], int]:
     """Serialize a ParcelData with density/size guard, returning links only from the final pass."""
-    fitted, raw, links, next_lid = _fit_parcel(pdata, routable, start_link_id, country_codes, region_key)
+    fitted, raw, links, next_lid = _fit_parcel(pdata, routable, start_link_id, country_codes, (region_key,))
     return raw, fitted is not pdata, links, next_lid
 
 
@@ -1002,6 +1206,17 @@ def build_parman(parcel_entries: dict[int, tuple[int, int]], n_parcels: int = 40
     return bytes(buf), (raw_sz + LOG_SIZE - 1) // LOG_SIZE
 
 
+def _with_neighbors(
+    pbytes: bytes, key: tuple[int, int, int], placed: Mapping[tuple[int, int, int], tuple[int, int]]
+) -> bytes:
+    """Fill in the addresses of the 8 neighbouring parcels, clockwise from north, at the end of the parcel header."""
+    level, gx, gy = key
+    around = ((0, 1), (1, 1), (1, 0), (1, -1), (0, -1), (-1, -1), (-1, 0), (-1, 1))
+    table = b"".join(struct.pack(">IH", *placed.get((level, gx + dx, gy + dy), (0xFFFFFFFF, 0))) for dx, dy in around)
+    end = 2 * struct.unpack_from(">H", pbytes)[0]
+    return pbytes[: end - len(table)] + table + pbytes[end:]
+
+
 def _overall_parcel_bbox(
     tiled_parcels: Mapping[int, Mapping[tuple[int, int], ParcelData]],
     fallback: tuple[float, float, float, float] | None,
@@ -1064,7 +1279,7 @@ def _prepare_l0_parcel(task: tuple[Any, tuple[str, ...]]) -> tuple[int, bool, Pa
     pieces = [(road, pts) for road in pdata.roads for pts, _deltas in _partition_multilink_chunks(road.points)]
     roads = [replace(road, points=pts, link_id=2 * i + 1) for i, (road, pts) in enumerate(pieces)]
     whole = replace(pdata, roads=roads)
-    fitted, _raw, links, _next = _fit_parcel(whole, True, 1, (code,), 0)
+    fitted, _raw, links, _next = _fit_parcel(whole, True, 1, (code,), (0,))
     trimmed = fitted is not whole
     road_of = {r.link_id: r for r in fitted.roads}
     kept = [road_of[lnk.link_id] for lnk in links]
@@ -1080,9 +1295,34 @@ def _prepare_l0_parcel(task: tuple[Any, tuple[str, ...]]) -> tuple[int, bool, Pa
 class _NumberedParcels:
     """Level-0 parcels that are ready to be encoded with their final link IDs."""
 
-    parcels: dict[tuple[int, int], tuple[int, bool, bytes, bytes, bytes]] = field(default_factory=dict)
+    parcels: dict[tuple[int, int], tuple[int, bool, bytes, bytes, bytes, dict[RoadEnd, int]]] = field(default_factory=dict)
     links: dict[int, list[RoutableLink]] = field(default_factory=dict)  # by region
     style: dict[int, int] = field(default_factory=dict)  # link ID -> display class << 4 | coarsest map level
+
+
+_AROUND_CORNER = ((-1, -1), (0, -1), (0, 0), (-1, 0))  # parcels at a grid corner, each next to the one before
+_BORDER_SIDE = {(0, 1): 0, (1, 0): 1, (0, -1): 2, (-1, 0): 3}  # north, east, south, west
+
+
+def _border_refs(ends: Mapping[tuple[int, int], Mapping[tuple[int, int], list[RoadEnd]]]) -> dict[tuple[int, int], dict[RoadEnd, int]]:
+    """Return {parcel: references of its road ends to roads in the neighbouring parcels}.
+
+    ``ends`` are the road ends on parcel borders: {global point: {parcel: road ends}}.
+    """
+    out: dict[tuple[int, int], dict[RoadEnd, int]] = {}
+    for (x, y), by_parcel in ends.items():
+        around = [(x // 4096 + dx, y // 4096 + dy) for dx, dy in _AROUND_CORNER]
+        ring = [key for key in around if key in by_parcel]
+        sides = [_BORDER_SIDE.get((b[0] - a[0], b[1] - a[1])) for a, b in zip(ring, ring[1:] + ring[:1])]
+        if None in sides:  # parcels that only touch at the corner cannot refer to each other
+            pairs = [(a, b) for a, b in zip(ring, ring[1:]) if (b[0] - a[0], b[1] - a[1]) in _BORDER_SIDE][:1]
+            hops = [hop for a, b in pairs for hop in ((a, b), (b, a))]
+        else:
+            hops = list(zip(ring, ring[1:] + ring[:1]))
+        for a, b in hops:
+            side = _BORDER_SIDE[b[0] - a[0], b[1] - a[1]]
+            out.setdefault(a, {})[max(by_parcel[a])] = 0x20000000 | side << 26 | _conn_ref(min(by_parcel[b]))
+    return out
 
 
 def _number_links(
@@ -1118,8 +1358,10 @@ def _number_links(
 
     assign_upper_classes(out.links)
     order = order_links(out.links)
+    border: dict[tuple[int, int], dict[tuple[int, int], list[RoadEnd]]] = {}
     for key, (code, trimmed, blob, links) in found.items():
         ids, backs = array("I"), bytearray()
+        n_of_class: Counter[int] = Counter()
         for lnk in links:
             old = lnk.link_id
             lnk.link_id, back = order[old]
@@ -1129,7 +1371,14 @@ def _number_links(
                 lnk.oneway = -lnk.oneway
             ids.append(lnk.link_id)
             backs.append(back)
-        out.parcels[key] = code, trimmed, blob, ids.tobytes(), bytes(backs)
+            dc = style[old] >> 4
+            for node, pt in enumerate((lnk.points[0], lnk.points[-1])):
+                if pt[0] % 4096 == 0 or pt[1] % 4096 == 0:
+                    border.setdefault(pt, {}).setdefault(key, []).append((dc, n_of_class[dc], node))
+            n_of_class[dc] += 1
+        out.parcels[key] = code, trimmed, blob, ids.tobytes(), bytes(backs), {}
+    for key, refs in _border_refs(border).items():
+        out.parcels[key][-1].update(refs)
     return out
 
 
@@ -1138,36 +1387,36 @@ def _prepare_l0_blob(task: tuple[Any, tuple[str, ...]]) -> tuple[int, bool, byte
     return code, trimmed, pickle.dumps(fitted), rows
 
 
-def _encode_l0_parcel(task: tuple[bytes, int, int, bytes, bytes]) -> bytes:
+def _encode_l0_parcel(task: tuple[bytes, int, int, bytes, bytes, dict[RoadEnd, int]]) -> bytes:
     """Serialize a parcel of _number_links() with its final link IDs."""
-    blob, code, region_key, ids, backs = task
+    blob, code, region_key, ids, backs, cross = task
     pdata: ParcelData = pickle.loads(blob)
     for road, link_id, back in zip(pdata.roads, array("I", ids), backs):
         road.link_id = link_id
         if back:
             road.points = road.points[::-1]
             road.oneway = -road.oneway
-    return _assemble_parcel(pdata, True, 0, (code,), region_key)[0]
+    return _assemble_parcel(pdata, True, 0, (code,), (region_key,), cross)[0]
 
 
-def _encode_map_parcel(task: tuple[Any, tuple[str, ...] | None, int, int, list[tuple[int, bool, bytes]] | None]) -> tuple[bytes, bool]:
+def _encode_map_parcel(
+    task: tuple[Any, tuple[str, ...] | None, tuple[int, ...], list[tuple[bool, bytes]] | None],
+) -> tuple[bytes, bool]:
     """Serialize a parcel without own links. ``linked`` are its roads from _linked_map_roads(), if any."""
-    packed, countries, region_key, main, linked = task
+    packed, countries, region_keys, linked = task
     pdata = unpack_parcel(packed)
     codes = (_parcel_country_code(pdata, countries),) if countries else None
     if linked is not None:
         roads = []
-        for region, has_ids, blob in linked:
-            # shortcut: a parcel names one region, so roads of a second region in it stay without IDs
-            keep = has_ids and region == main
-            roads += [r if keep else replace(r, link_id=0, span=0, nodes=()) for r in pickle.loads(blob)]
+        for has_ids, blob in linked:
+            roads += [r if has_ids else replace(r, link_id=0, span=0, nodes=()) for r in pickle.loads(blob)]
         pdata = replace(pdata, roads=roads)
-    fitted, raw, _links, _next = _fit_parcel(pdata, False, 1, codes, region_key)
+    fitted, raw, _links, _next = _fit_parcel(pdata, False, 1, codes, region_keys)
     return raw, fitted is not pdata
 
 
-def _map_roads_of_region(task: tuple[int, list[tuple]]) -> dict[tuple[int, int], tuple[int, bytes]]:
-    """Cut the links of one region into the parcels of a map level: {parcel: (number of roads, roads)}."""
+def _map_roads_of_region(task: tuple[int, list[tuple]]) -> dict[tuple[int, int], bytes]:
+    """Cut the links of one region into the parcels of a map level: {parcel: pickled roads}."""
     level, rows = task
     scale = 2**level  # a parcel is that many Level-0 parcels wide
     size = 4096 * scale
@@ -1200,7 +1449,7 @@ def _map_roads_of_region(task: tuple[int, list[tuple]]) -> dict[tuple[int, int],
                                 pts, dc, rtype, oneway, False, False, link_type=link_type, link_id=link_id, span=span
                             )
                         )
-    return {key: (len(roads), pickle.dumps(roads)) for key, roads in out.items()}
+    return {key: pickle.dumps(roads) for key, roads in out.items()}
 
 
 def _linked_map_roads(
@@ -1208,11 +1457,11 @@ def _linked_map_roads(
     levels: list[Level],
     style: dict[int, int],
     pool: WorkerPool | None = None,
-) -> dict[tuple[int, int], tuple[int, list[tuple[int, bool, bytes]]]]:
-    """Return {parcel: (region, [(region, has link IDs, pickled roads)])} of a map level above 0.
+) -> dict[tuple[int, int], tuple[tuple[int, ...], list[tuple[bool, bytes]]]]:
+    """Return {parcel: (regions, [(has link IDs, pickled roads)])} of a map level above 0.
 
-    The roads carry the link IDs of the routing level. Without them the firmware cannot find a route on the map
-    and draws a straight line to the destination.
+    The roads carry the link IDs of the routing level. Without them, or without the region of a road in the parcel
+    header, the firmware cannot find that part of a route on the map and draws a straight line instead.
     """
     depth = level // 2 - 1
 
@@ -1236,15 +1485,15 @@ def _linked_map_roads(
             return [x for x in levels[0].links[region] if x.route_class < depth and shown(x)]
         return [x for x in levels[depth].links[region] if depth or x.route_class or shown(x)]
 
-    found: dict[tuple[int, int], list[tuple[int, bool, bytes]]] = {}
-    count: dict[tuple[int, int], Counter[int]] = {}
+    found: dict[tuple[int, int], tuple[set[int], list[tuple[bool, bytes]]]] = {}
     tasks = ((level, rows(links_of(*group))) for group in groups)
     for (linked, region), cut in zip(groups, (pool or WorkerPool(1)).map(_map_roads_of_region, tasks)):
-        for key, (n, blob) in cut.items():
-            found.setdefault(key, []).append((region, linked, blob))
+        for key, blob in cut.items():
+            regions, roads = found.setdefault(key, (set(), []))
+            roads.append((linked, blob))
             if linked:
-                count.setdefault(key, Counter())[region] += n
-    return {key: (count[key].most_common(1)[0][0] if key in count else 0, roads) for key, roads in found.items()}
+                regions.add(region)
+    return {key: (tuple(sorted(regions)) or (0,), roads) for key, (regions, roads) in found.items()}
 
 
 def _assemble_alldata_internal(
@@ -1268,7 +1517,7 @@ def _assemble_alldata_internal(
         parcel_to_region = {k: 0 for k in l0_parcels}
 
     block_groups: dict[tuple[int, int], list[tuple[int, int, int]]] = {}
-    all_parcel_blobs: list[tuple[int, int, int, bytes]] = []
+    all_parcel_blobs: list[tuple[tuple[int, int, int], int, int, int, bytes]] = []
     hierarchy: list[Level] = []
     numbered = _NumberedParcels()
     if routing and l0_parcels:
@@ -1286,24 +1535,24 @@ def _assemble_alldata_internal(
         encoded: Iterator[tuple[bytes, bool]]
         if level == 0 and numbered.parcels:
 
-            def l0_tasks() -> Iterator[tuple[bytes, int, int, bytes, bytes]]:
+            def l0_tasks() -> Iterator[tuple[bytes, int, int, bytes, bytes, dict[RoadEnd, int]]]:
                 for key in keys:
-                    code, _trimmed, blob, ids, backs = numbered.parcels[key]
-                    yield blob, code, level_bits | regions[key], ids, backs
+                    code, _trimmed, blob, ids, backs, cross = numbered.parcels[key]
+                    yield blob, code, level_bits | regions[key], ids, backs, cross
 
             trims = [numbered.parcels[key][1] for key in keys]
             encoded = zip(pool.map(_encode_l0_parcel, l0_tasks()), trims)
         else:
             linked = _linked_map_roads(level, hierarchy, numbered.style, pool) if hierarchy else {}
-            regions.update((key, linked[key][0]) for key in keys if key in linked)
+            of_parcel = {key: linked.get(key, ((regions[key],), None)) for key in keys}
             encoded = pool.map(
                 _encode_map_parcel,
                 (
                     (
                         _packed_parcel(pmap, key),
                         countries if routing else None,
-                        level_bits | regions[key],
-                        *linked.get(key, (0, None)),
+                        tuple(level_bits | region for region in of_parcel[key][0]),
+                        of_parcel[key][1],
                     )
                     for key in keys
                 ),
@@ -1311,11 +1560,11 @@ def _assemble_alldata_internal(
         for key, (pbytes, trimmed) in zip(keys, encoded):
             stats.trimmed_parcels += trimmed
             stats.max_parcel_bytes = max(stats.max_parcel_bytes, len(pbytes))
-            all_parcel_blobs.append((*locate_parcel(*key, LEVEL_BY_ID[level])[:3], pbytes))
+            all_parcel_blobs.append(((level, *key), *locate_parcel(*key, LEVEL_BY_ID[level])[:3], pbytes))
         numbered.parcels.clear()
 
     active_bmt_dummy: dict[int, dict[int, tuple[int, int]]] = {}
-    for bsmr_idx, blk_idx, _par_idx, _pbytes in all_parcel_blobs:
+    for _key, bsmr_idx, blk_idx, _par_idx, _pbytes in all_parcel_blobs:
         active_bmt_dummy.setdefault(bsmr_idx, {})[blk_idx] = (0, 0)
 
     pdmdh_sec_start = 3
@@ -1324,12 +1573,13 @@ def _assemble_alldata_internal(
 
     cur_byte_off = (pdmdh_sec_start + pdmdh_secs) * SECTOR_SIZE
     parcel_stream: list[bytes] = []
-    for bsmr_idx, blk_idx, par_idx, pbytes in all_parcel_blobs:
-        dsa = encode_dsa(cur_byte_off)
-        sz32 = len(pbytes) // LOG_SIZE
+    placed: dict[tuple[int, int, int], tuple[int, int]] = {}
+    for key3, bsmr_idx, blk_idx, par_idx, pbytes in all_parcel_blobs:
+        placed[key3] = dsa, sz32 = encode_dsa(cur_byte_off), len(pbytes) // LOG_SIZE
         block_groups.setdefault((bsmr_idx, blk_idx), []).append((par_idx, dsa, sz32))
-        parcel_stream.append(pbytes)
         cur_byte_off += len(pbytes)
+    for key3, *_place, pbytes in all_parcel_blobs:
+        parcel_stream.append(_with_neighbors(pbytes, key3, placed))
 
     rem = cur_byte_off % SECTOR_SIZE
     if rem:
@@ -1414,7 +1664,9 @@ def build_kiwi_disc_files(
     extra_files: dict[str, bytes] = {}
     if pois:
         extra_files["VERPARA.KWI"] = build_verpara_kwi()
-        extra_files["PCT2MNG.KWI"] = build_pct2mng_kwi()
+        extra_files["PCT2MNG.KWI"] = _add_maneuver_files(build_pct2mng_kwi())
+        extra_files["EXPCTVGA.KWI"] = build_expctvga_kwi()
+        extra_files["PCTVGA.KWI"] = build_pctvga_kwi()
 
     if routing:
         links_by_region = hierarchy[0].links if hierarchy else {}

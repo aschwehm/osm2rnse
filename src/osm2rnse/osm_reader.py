@@ -84,6 +84,7 @@ class PlaceFeature:
     lat: float
     name: str
     place: str
+    population: int = 0
 
 
 @dataclass(slots=True)
@@ -360,6 +361,18 @@ def _classify_bg_line(tags: dict[str, str]) -> str | None:
     if ww in ("river", "canal", "stream"):
         return ww
     return None
+
+
+def _parse_population(val: str | None) -> int:
+    if not val:
+        return 0
+    digits = re.sub(r"[^\d]", "", val.split(";")[0])
+    if not digits:
+        return 0
+    try:
+        return int(digits)
+    except ValueError:
+        return 0
 
 
 def _parse_bool_tag(val: str | None) -> bool:
@@ -726,10 +739,18 @@ def read_gpkg(path: Path, bbox: BBox | None = None) -> OsmDataset:
                 lon, lat = decoded[1]  # type: ignore[misc]
                 if bbox and not (bbox[0] <= lon <= bbox[2] and bbox[1] <= lat <= bbox[3]):
                     continue
+                tags = parse_hstore_tags(other_tags) if other_tags else {}
                 if place in SUPPORTED_PLACES and name:
-                    ds.places.append(PlaceFeature(lon=lon, lat=lat, name=name, place=place))
-                if other_tags:
-                    tags = parse_hstore_tags(other_tags)
+                    ds.places.append(
+                        PlaceFeature(
+                            lon=lon,
+                            lat=lat,
+                            name=name,
+                            place=place,
+                            population=_parse_population(tags.get("population")),
+                        )
+                    )
+                if tags:
                     hn = tags.get("addr:housenumber")
                     st_name = tags.get("addr:street")
                     if hn and st_name:
@@ -896,6 +917,7 @@ _WAY_FILTER_KEYS = frozenset(
 _NODE_KV_KEYS = (
     "place",
     "name",
+    "population",
     "addr:housenumber",
     "addr:street",
     "addr:postcode",
@@ -1161,7 +1183,7 @@ def _scan_blob(task: tuple[str, int, int, BBox | None]) -> tuple[Any, ...]:
                     continue
                 name, place = tags.get("name"), tags.get("place")
                 if place in SUPPORTED_PLACES and name:
-                    places.append((lon, lat, name, place))
+                    places.append((lon, lat, name, place, _parse_population(tags.get("population"))))
                 number, street = tags.get("addr:housenumber"), tags.get("addr:street")
                 if number and street:
                     addresses.append((lon, lat, street, number, tags.get("addr:postcode")))

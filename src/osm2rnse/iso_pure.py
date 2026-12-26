@@ -165,6 +165,10 @@ def build_pure_iso(
     ts7 = _dir_timestamp(now)
     ts17 = _pvd_timestamp(now)
 
+    # An auto-generated PAD.BIN needs its root record counted in the directory size
+    if pad_bytes_explicit is None:
+        root.files.append(("PAD.BIN", b""))
+
     # Compute each directory's byte size using dummy LBA 0 first (record sizes don't depend on LBA)
     for d in dirs_bfs:
         dummy_recs = [
@@ -235,10 +239,6 @@ def build_pure_iso(
         cur_lba += secs
 
     total_sectors = max(cur_lba, min_sectors if not has_pad else cur_lba)
-
-    # Update PAD.BIN size on root dir if auto-generated
-    if not has_pad:
-        root.files.append(("PAD.BIN", b""))
 
     # Map directory index -> node for ".." records and path reconstruction
     dir_by_index = {d.index: d for d in dirs_bfs}

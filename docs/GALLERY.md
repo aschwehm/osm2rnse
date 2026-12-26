@@ -10,6 +10,14 @@ on-screen menus and controls belong to that firmware and its rights holders. The
 
 ![3D birdview with calibrated street names](images/map-3d-birdview.png)
 
+## Live turn-by-turn maneuver boxes & map-matching
+
+![Live turn-by-turn maneuver boxes and map-matching](images/guidance-turn-boxes.png)
+
+## Automatic 50 m junction zoom
+
+![Automatic 50 m junction zoom](images/guidance-junction-zoom.png)
+
 ## 2D map with blue A61 motorway shield
 
 ![2D map with blue A61 motorway shield](images/map-shields-2d.png)

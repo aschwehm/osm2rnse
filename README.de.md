@@ -2,7 +2,7 @@
 
 [English](README.md) | [Deutsch](README.de.md)
 
-![Version 0.0.2b (Alpha)](https://img.shields.io/badge/version-0.0.2b%20(Alpha)-red)
+![Version 0.0.3a (Alpha)](https://img.shields.io/badge/version-0.0.3a%20(Alpha)-red)
 [![CI](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml)
 [![Release](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
@@ -20,11 +20,14 @@ reines Python ohne Laufzeitabhängigkeiten, Linux und Windows, Kommandozeile ode
 [jroark/rnse](https://github.com/jroark/rnse) mit selbst bereitgestellter Firmware, die nicht enthalten ist.
 Menüs und Bedienelemente gehören zu dieser Firmware und ihren Rechteinhabern.*
 
-## Nur im Emulator geprüft: Tester mit echter Hardware gesucht
+## Erster Echtgeräte-Test bestanden: weitere Tester gesucht
 
-> [!WARNING]
-> `v0.0.2b` (Alpha) ist bisher **nur im Emulator [jroark/rnse](https://github.com/jroark/rnse)** geprüft.
-> Ein Test auf echter Hardware steht **noch aus**. Nutzung auf eigenes Risiko, die Gerätefirmware **nicht** verändern.
+> [!NOTE]
+> `v0.0.2b` lief auf einem **echten Audi RNS-E 193** (`pcbbc 0310`, SD-Slot 2 `0x96`) mit Karte, Suche, POIs und Routing.
+> **`v0.0.3a` (Alpha)** behebt alle Befunde der ersten Testfahrt (Live-Zielführung, Abbiegeboxen & Kreuzungszoom,
+> Wohnstraßen-Snap, Mehrregionen-Übersichtslinie, saubere Orts-/Straßennamen beim Rauszoomen, OEM-kompatible
+> Länder-Zonen-IDs und FAT32-SD-Images für 4–32 GB) — im Emulator verifiziert und bereit für die nächste Probefahrt.
+> Nutzung auf eigenes Risiko, die Gerätefirmware **nicht** verändern.
 
 Du hast ein RNS-E 193 und willst eine Disc ausprobieren? Dann
 **[erstelle einen Hardware-Testbericht](https://github.com/aschwehm/osm2rnse/issues/new?template=hardware-test-report.md)**.
@@ -49,22 +52,24 @@ oder kopiere diese Tabelle:
 
 ## Stand
 
-| Im Emulator geprüft | |
+| Geprüft | |
 |---|---|
-| 2D und 3D (Vogelperspektive) mit kalibrierten Straßennamen | ✅ |
-| Gelbe und blaue Straßenschilder (`VERPARA` / `PCT2MNG`) | ✅ |
-| Routing mit Level 0/2/4/6/8 über Regionen, Übersichtslinie, `maxspeed`, Einbahn, Kreisverkehre | ✅ |
-| Suche: Ort, Straße, Hausnummer, Kreuzung | ✅ |
+| Erster Echtgeräte-Boot auf Audi RNS-E 193 (`pcbbc 0310`, SD-Slot 2 `0x96`): 2D/3D, Suche, POIs, Routing | ✅ |
+| 2D und 3D (Vogelperspektive) mit kalibrierten, kollisionsgefilterten Orts- und Straßennamen | ✅ |
+| Gelbe/blaue Straßenschilder (`VERPARA`) + Abbiege-/Kreisverkehr-Symbole (`EXPCTVGA` / `PCTVGA`) | ✅ |
+| Live-Map-Matching, Kreuzungszoom und Level-0/2/4/6/8-Mehrregionen-Routing (`maxspeed`, Einbahn, Kreisverkehre) | ✅ |
+| Suche: Ort, Straße, Hausnummer, Kreuzung (OEM-kompatible `ZONESEL`-Zonen-IDs) | ✅ |
 | Qualitätsgefilterte Sonderziele: Nähe, im Ort, per Name | ✅ |
 | 8 europäische Länder: DE/AT/CH/LI geprüft; Codes für FR/NL/BE/LU abgeleitet | ✅ |
 | `05.CMP`-`EXPBPE`-Kompression (etwa 50 % kleiner) | ✅ |
-| ISO 9660 in reinem Python und `0x96`-SD-Image | ✅ |
-| Browser-GUI (Linux, Windows `.bat` / `.exe`) mit Ausschnittwahl auf der Karte | ✅ |
-| Sprachausgabe: `VOICEDAT.KWI` aus dem Voice Studio (WAV-Ordner, Piper, Qwen3-TTS); Ton im echten Auto ungetestet | ✅ |
+| ISO 9660 in reinem Python und `0x96`-SD-Images (FAT16 + FAT32 mit 4/8/16/32-GB-Kartenpresets) | ✅ |
+| Browser-GUI (Linux, Windows `.bat` / `.exe`) mit Ausschnittwahl & Voice Studio | ✅ |
+| Sprachausgabe: `VOICEDAT.KWI` (WAV-Ordner, Piper, Qwen3-TTS); Ton im echten Auto noch ungetestet | ✅ |
 
 | Noch nicht / ungetestet | |
 |---|---|
-| Echte Hardware: physisches RNS-E 193 | 🚧 |
+| Physischer DVD-R/DVD+R-Brenntest & Stock-Firmware | 🚧 |
+| Echtgeräte-Testfahrt der neuen `v0.0.3a`-Live-Zielführung & Sprachausgabe | 🚧 |
 | TMC / dynamische Verkehrsdaten | 🚧 |
 | Grenzüberschreitende Builds aus Mehrländer-PBF | 🚧 |
 | RNS-E 192 (nicht 193PU) | 🚧 |

@@ -230,6 +230,7 @@ class ClippedPlace:
     y: int
     name: str
     place: str
+    ds: int = 0x1E
 
 
 @dataclass(slots=True)
@@ -238,6 +239,7 @@ class ClippedRoadLabel:
     y: int
     angle_deg: float
     name: str
+    ds: int = 0x1E
 
 
 @dataclass(slots=True)
@@ -676,8 +678,39 @@ def _allowed_place(place: str, level: int) -> bool:
     if level == 2:
         return place in ("city", "town", "village", "suburb")
     if level == 4:
-        return place in ("city", "town", "village")
-    return place in ("city", "town")
+        return place in ("city", "town")
+    if level == 6:
+        return place in ("city", "town")
+    return place == "city"
+
+
+_PLACE_RANK = {"city": 0, "town": 1, "village": 2, "suburb": 3, "hamlet": 4}
+_DS_BITS = (0x10, 0x08, 0x04, 0x02)  # closest -> coarsest display scale within a KIWI level
+
+
+def _initial_place_ds(place: str, population: int, level: int) -> int:
+    """OEM-calibrated display-scale mask per place class and map level."""
+    if level == 0:
+        return 0x1E if place in ("city", "town", "village") else 0x1C
+    if level == 2:
+        if place == "city":
+            return 0x1E
+        if place == "town":
+            return 0x1E if population >= 15_000 else 0x1C
+        if place == "village":
+            return 0x18 if population >= 2_000 else 0x10
+        return 0x10  # suburb: 400m only
+    if level == 4:
+        if place == "city":
+            return 0x1E
+        if population >= 35_000:
+            return 0x1E
+        return 0x18 if population >= 15_000 else 0x10
+    if level == 6:
+        if place == "city":
+            return 0x1E if population >= 80_000 else 0x18
+        return 0x10
+    return 0x1E if population >= 150_000 else 0x18
 
 
 # Every level of the routing hierarchy needs map parcels: the firmware looks them up for a route's links
@@ -776,14 +809,30 @@ def _tile_road_texts(road: RoadFeature, level: int, out: _TileResult) -> None:
     """Collect label and shield positions from an unsplit way so Issue #6 angles & lengths are preserved."""
     spec = LEVEL_BY_ID[level]
     dc, _rtype = HIGHWAY_STYLE[road.highway]
-    lbl_text = road.name if level == 0 else (road.ref or road.name)
-    if not lbl_text and road.ref:
+    if level == 0:
+        lbl_text = road.name or road.ref
+        is_ref_only = not road.name and bool(road.ref)
+    elif level == 2:
+        # At Level 2 (400m..1.6km), only emit road numbers (L 236, K 49), not residential/local street names
         lbl_text = road.ref
+        is_ref_only = True
+    else:
+        lbl_text = None
+        is_ref_only = False
     min_dc = 7 if level == 0 else (9 if level == 2 else 10)
     want_shield = bool(dc >= 9 and shield_code(road.ref) is not None)
     want_label = bool(lbl_text and dc >= min_dc and not want_shield)
     if not want_label and not want_shield:
         return
+    if level == 0:
+        if is_ref_only or dc >= 9:
+            lbl_ds = 0x1E if is_ref_only else 0x1C
+        elif dc == 8:
+            lbl_ds = 0x1C  # 50m..100m, hidden at 300m
+        else:
+            lbl_ds = 0x18  # residential/unclassified: 50m..75m only (OEM-matched)
+    else:
+        lbl_ds = 0x18  # Level 2 road refs: 400m..750m
     coords = list(road.coords)
     for gx, gy in _parcels_of(coords, spec):
         center_lat = KIWI_LAT_MIN + gy * spec.dlat + 0.5 * spec.dlat
@@ -796,7 +845,7 @@ def _tile_road_texts(road: RoadFeature, level: int, out: _TileResult) -> None:
             if want_label:
                 min_len = (140.0 if dc >= 8 else 200.0) if level == 0 else 220.0
                 if total_len >= min_len and 220 <= mx <= 3876 and 220 <= my <= 3876:
-                    out.labels.append((dc, total_len, gx, gy, lbl_text, mx, my, ang))
+                    out.labels.append((dc, total_len, gx, gy, lbl_text, mx, my, ang, lbl_ds))
             elif road.ref and total_len >= 180.0 and 240 <= mx <= 3856 and 240 <= my <= 3856:
                 clean_ref = road.ref.split(";")[0].split("/")[0].strip().replace(" ", "").upper()
                 if 2 <= len(clean_ref) <= 8:
@@ -933,16 +982,68 @@ def _place_texts(
     """Add place names, then road labels and shields that keep their distance across parcel boundaries."""
     level = parcels.level
     spec = LEVEL_BY_ID[level]
-    for pl in all_places:
-        if not _allowed_place(pl.place, level):
-            continue
+
+    # Per-scale spatial collision filtering for place names (highest-priority places first)
+    scale_factors = (1.0, 1.45, 2.0, 2.7)  # relative screen footprint at ds bits 0x10, 0x08, 0x04, 0x02
+    base_half_h = 160.0 if level == 0 else (200.0 if level == 2 else (240.0 if level == 4 else 280.0))
+    base_char_w = 52.0 if level == 0 else (68.0 if level == 2 else (84.0 if level == 4 else 100.0))
+    max_places_per_parcel = 0 if level == 0 else (48 if level == 2 else (20 if level == 4 else 12))
+    place_boxes: dict[int, dict[tuple[int, int], list[tuple[float, float, float, float]]]] = {
+        bit: {} for bit in _DS_BITS
+    }
+    pcell = 2048.0
+
+    def _place_collides(bit: int, x0: float, y0: float, x1: float, y1: float) -> bool:
+        grid = place_boxes[bit]
+        cx0, cx1 = int(math.floor(x0 / pcell)), int(math.floor(x1 / pcell))
+        cy0, cy1 = int(math.floor(y0 / pcell)), int(math.floor(y1 / pcell))
+        for cx in range(cx0, cx1 + 1):
+            for cy in range(cy0, cy1 + 1):
+                for bx0, by0, bx1, by1 in grid.get((cx, cy), ()):
+                    if x0 < bx1 and x1 > bx0 and y0 < by1 and y1 > by0:
+                        return True
+        return False
+
+    def _add_place_box(bit: int, x0: float, y0: float, x1: float, y1: float) -> None:
+        grid = place_boxes[bit]
+        cx0, cx1 = int(math.floor(x0 / pcell)), int(math.floor(x1 / pcell))
+        cy0, cy1 = int(math.floor(y0 / pcell)), int(math.floor(y1 / pcell))
+        box = (x0, y0, x1, y1)
+        for cx in range(cx0, cx1 + 1):
+            for cy in range(cy0, cy1 + 1):
+                grid.setdefault((cx, cy), []).append(box)
+
+    ranked_places = sorted(
+        (pl for pl in all_places if _allowed_place(pl.place, level)),
+        key=lambda pl: (_PLACE_RANK.get(pl.place, 9), -pl.population, pl.name),
+    )
+    for pl in ranked_places:
         gx, gy = grid_index_for_lonlat(pl.lon, pl.lat, spec)
+        if max_places_per_parcel and len(parcels.texts.get((gx, gy), ([], [], []))[0]) >= max_places_per_parcel:
+            continue
         ll_lon = KIWI_LON_MIN + gx * spec.dlon
         ll_lat = KIWI_LAT_MIN + gy * spec.dlat
         lx, ly = wgs84_to_parcel_local(pl.lon, pl.lat, ll_lon, ll_lat, spec)
         ix = max(0, min(4095, int(round(lx))))
         iy = max(0, min(4095, int(round(ly))))
-        parcels.text((gx, gy))[0].append(ClippedPlace(x=ix, y=iy, name=pl.name, place=pl.place))
+        gx_u = gx * 4096.0 + ix
+        gy_u = gy * 4096.0 + iy
+        want_ds = _initial_place_ds(pl.place, pl.population, level)
+        half_w0 = max(4, min(len(pl.name), 22)) * base_char_w * 0.5 + 80.0
+        kept_ds = 0
+        if level == 0:
+            kept_ds = want_ds
+        else:
+            for bit, sf in zip(_DS_BITS, scale_factors):
+                if not (want_ds & bit):
+                    continue
+                hw = half_w0 * sf
+                hh = base_half_h * sf
+                if not _place_collides(bit, gx_u - hw, gy_u - hh, gx_u + hw, gy_u + hh):
+                    kept_ds |= bit
+                    _add_place_box(bit, gx_u - hw, gy_u - hh, gx_u + hw, gy_u + hh)
+        if kept_ds:
+            parcels.text((gx, gy))[0].append(ClippedPlace(x=ix, y=iy, name=pl.name, place=pl.place, ds=kept_ds))
 
     # Spatially spaced road labels & shields across parcel boundaries (oriented capsule clearance)
     clearance = 250.0 if level == 0 else (450.0 if level == 2 else 700.0)
@@ -985,7 +1086,7 @@ def _place_texts(
 
     placed_by_name: dict[str, list[tuple[float, float]]] = {}
     label_candidates.sort(key=lambda c: (c[0], c[1]), reverse=True)
-    for _dc, _tlen, gx, gy, name, mx, my, ang in label_candidates:
+    for _dc, _tlen, gx, gy, name, mx, my, ang, lbl_ds in label_candidates:
         road_labels = parcels.text((gx, gy))[1]
         if len(road_labels) >= max_labels:
             continue
@@ -1000,7 +1101,7 @@ def _place_texts(
             continue
         _add_occupied_span(gx_u, gy_u, half_len, ang)
         placed_by_name.setdefault(nkey, []).append((gx_u, gy_u))
-        road_labels.append(ClippedRoadLabel(x=mx, y=my, angle_deg=ang, name=name))
+        road_labels.append(ClippedRoadLabel(x=mx, y=my, angle_deg=ang, name=name, ds=lbl_ds))
 
     shield_dist2 = 900 * 900
     shield_candidates: dict[tuple[int, int], list[tuple]] = {}

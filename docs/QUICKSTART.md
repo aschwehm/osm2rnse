@@ -63,11 +63,12 @@ Get an extract from [Geofabrik](https://download.geofabrik.de/). On Windows use 
 # One country, one bounding box (min_lon,min_lat,max_lon,max_lat)
 .venv/bin/osm2rnse region.osm.pbf -o out/bk.iso --country DE --bbox 7.747,49.755,8.045,49.928
 
-# SD card image (0x96)
+# SD card image (0x96): compact 16 MiB FAT16, or full FAT32 card preset (4/8/16/32 GB)
 .venv/bin/osm2rnse region.osm.pbf -o out/bk.img
+.venv/bin/osm2rnse region.osm.pbf -o out/bk_32gb.img --sd-card-gb 32
 
 # DVD-ISO plus SD card image in one run
-.venv/bin/osm2rnse region.osm.pbf -o out/bk.iso --sd-image out/bk.img
+.venv/bin/osm2rnse region.osm.pbf -o out/bk.iso --sd-image out/bk.img --sd-card-gb 32
 ```
 
 `osm2rnse --help` lists all options.

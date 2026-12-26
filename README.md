@@ -2,7 +2,7 @@
 
 [English](README.md) | [Deutsch](README.de.md)
 
-![Version 0.0.2b (Alpha)](https://img.shields.io/badge/version-0.0.2b%20(Alpha)-red)
+![Version 0.0.3a (Alpha)](https://img.shields.io/badge/version-0.0.3a%20(Alpha)-red)
 [![CI](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml)
 [![Release](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
@@ -20,11 +20,14 @@ no runtime dependencies, Linux and Windows, command line or local browser GUI.
 [jroark/rnse](https://github.com/jroark/rnse) with user-supplied firmware, which is not included.
 On-screen menus and controls belong to that firmware and its rights holders.*
 
-## Emulator only: real-hardware testers wanted
+## First real-hardware test done: more testers wanted
 
-> [!WARNING]
-> `v0.0.2b` (Alpha) is verified **only in the [jroark/rnse](https://github.com/jroark/rnse) emulator** so far.
-> It has **not** been tested on real hardware. Use at your own risk and do **not** modify the unit's firmware.
+> [!NOTE]
+> `v0.0.2b` booted and navigated on a **real Audi RNS-E 193** (`pcbbc 0310` firmware, SD Slot 2 `0x96`).
+> **`v0.0.3a` (Alpha)** fixes every issue found on that first road test (live turn-by-turn guidance, maneuver
+> symbols, residential street snapping, multi-region overview lines, zoomed-out label clutter, saved-destination
+> country codes, and FAT32 4–32 GB SD card images) — verified in the emulator and ready for the next road test.
+> Use at your own risk and do **not** modify the unit's firmware.
 
 If you own an RNS-E 193 and want to try a disc, please
 **[open a Hardware Test Report](https://github.com/aschwehm/osm2rnse/issues/new?template=hardware-test-report.md)**.
@@ -48,22 +51,24 @@ Failures are as useful as successes. Read [hardware testing](docs/HARDWARE_TESTI
 
 ## Status
 
-| Verified in the emulator | |
+| Verified | |
 |---|---|
-| 2D and 3D birdview with calibrated street names | ✅ |
-| Yellow and blue road shields (`VERPARA` / `PCT2MNG`) | ✅ |
-| Level 0/2/4/6/8 routing across regions, overview line, `maxspeed`, one-way, roundabouts | ✅ |
-| Search: city, street, house number, intersection | ✅ |
+| First real-car boot on Audi RNS-E 193 (`pcbbc 0310`, SD Slot 2 `0x96`): 2D/3D, search, POIs, routing | ✅ |
+| 2D and 3D birdview with calibrated, collision-filtered place and street names | ✅ |
+| Yellow and blue road shields (`VERPARA`) + turn & roundabout maneuver boxes (`EXPCTVGA` / `PCTVGA`) | ✅ |
+| Live driving map-matching, junction zoom, and Level 0/2/4/6/8 multi-region routing (`maxspeed`, one-way, roundabouts) | ✅ |
+| Search: city, street, house number, intersection (OEM-compatible `ZONESEL` country zone IDs) | ✅ |
 | Quality-filtered POIs: nearby, in a city, by name | ✅ |
 | 8 European countries: DE/AT/CH/LI verified; FR/NL/BE/LU codes derived | ✅ |
 | `05.CMP` `EXPBPE` compression (about 50% smaller) | ✅ |
-| Pure-Python ISO 9660 and `0x96` SD card image | ✅ |
-| Browser GUI (Linux, Windows `.bat` / `.exe`) with map bounding box selection | ✅ |
-| Spoken voice guidance: `VOICEDAT.KWI`, built by the Voice Studio (WAV folder, Piper, Qwen3-TTS); real-car audio untested | ✅ |
+| Pure-Python ISO 9660 and `0x96` SD card images (FAT16 + FAT32 with 4/8/16/32 GB card presets) | ✅ |
+| Browser GUI (Linux, Windows `.bat` / `.exe`) with map bounding box selection & Voice Studio | ✅ |
+| Spoken voice guidance: `VOICEDAT.KWI` (WAV folder, Piper, Qwen3-TTS); real-car audio untested | ✅ |
 
 | Not yet / untested | |
 |---|---|
-| Real hardware: physical RNS-E 193 unit | 🚧 |
+| Physical DVD-R / DVD+R burn test & stock firmware test | 🚧 |
+| Real-car verification of `v0.0.3a` live turn-by-turn guidance & voice audio | 🚧 |
 | TMC / dynamic traffic | 🚧 |
 | Cross-border multi-country PBF builds | 🚧 |
 | RNS-E 192 (non-193PU) | 🚧 |

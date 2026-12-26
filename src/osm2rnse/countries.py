@@ -17,21 +17,23 @@ class Country(NamedTuple):
     plate: str
 
 
-# Codes of DE, AT, CH, LI: read from ZONESEL.IDX and the map polygons of the reference disc.
-# FR, BE, NL, LU are on the other disc of the set: their codes follow from the firmware's country list,
-# which is sorted by code (ita fra deu bel nld lux che aut vat mco lie ...).
+# Zone numbers (SZCD) match the OEM EU DVD2 ZONESEL.IDX (AT=1, CH=4, DE=5, LI=9) so destinations
+# stored in the unit's NVRAM on an OEM disc keep their country label on an osm2rnse disc.
+# FR/BE/NL/LU follow the same international plate-code ordering (B=2, F=8, L=13, NL=16) in gaps unused on DVD2.
+# Firmware country codes (VDID) of DE, AT, CH, LI come from ZONESEL.IDX and map polygons;
+# FR, BE, NL, LU follow from the firmware's country list (ita fra deu bel nld lux che aut vat mco lie ...).
 COUNTRIES: dict[str, Country] = {
-    "DE": Country(1, 3, ("Germany", "Deutschland", "Allemagne", "Alemania", "Germania", "Duitsland", "Tyskland", "Alemanha"), "D"),
-    "LI": Country(2, 11, ("Liechtenstein",) * 8, "FL"),
-    "AT": Country(3, 8, ("Austria", "Österreich", "Autriche", "Austria", "Austria", "Oostenrijk", "Østrig", "Áustria"), "A"),
+    "DE": Country(5, 3, ("Germany", "Deutschland", "Allemagne", "Alemania", "Germania", "Duitsland", "Tyskland", "Alemanha"), "D"),
+    "LI": Country(9, 11, ("Liechtenstein",) * 8, "FL"),
+    "AT": Country(1, 8, ("Austria", "Österreich", "Autriche", "Austria", "Austria", "Oostenrijk", "Østrig", "Áustria"), "A"),
     "CH": Country(4, 7, ("Switzerland", "Schweiz", "Suisse", "Suiza", "Svizzera", "Zwitserland", "Schweiz", "Suíça"), "CH"),
-    "FR": Country(5, 2, ("France", "Frankreich", "France", "Francia", "Francia", "Frankrijk", "Frankrig", "França"), "F"),
+    "FR": Country(8, 2, ("France", "Frankreich", "France", "Francia", "Francia", "Frankrijk", "Frankrig", "França"), "F"),
     "NL": Country(
-        6, 5, ("Netherlands", "Niederlande", "Pays-Bas", "Países Bajos", "Paesi Bassi", "Nederland", "Holland", "Países Baixos"), "NL"
+        16, 5, ("Netherlands", "Niederlande", "Pays-Bas", "Países Bajos", "Paesi Bassi", "Nederland", "Holland", "Países Baixos"), "NL"
     ),
-    "BE": Country(7, 4, ("Belgium", "Belgien", "Belgique", "Bélgica", "Belgio", "België", "Belgien", "Bélgica"), "B"),
+    "BE": Country(2, 4, ("Belgium", "Belgien", "Belgique", "Bélgica", "Belgio", "België", "Belgien", "Bélgica"), "B"),
     "LU": Country(
-        8, 6, ("Luxembourg", "Luxemburg", "Luxembourg", "Luxemburgo", "Lussemburgo", "Luxemburg", "Luxembourg", "Luxemburgo"), "L"
+        13, 6, ("Luxembourg", "Luxemburg", "Luxembourg", "Luxemburgo", "Lussemburgo", "Luxemburg", "Luxembourg", "Luxemburgo"), "L"
     ),
 }
 

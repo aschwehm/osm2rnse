@@ -32,7 +32,7 @@ from osm2rnse.kiwi_geo import tile_dataset
 from osm2rnse.kiwi_writer import build_kiwi_disc_files
 from osm2rnse.osm_reader import BBox, read_osm
 from osm2rnse.parallel import WorkerPool
-from osm2rnse.sd_builder import build_sd_image
+from osm2rnse.sd_builder import build_sd_image, check_sd_options
 from osm2rnse.workdir import WorkDir, remove_stale, work_dir
 
 
@@ -328,7 +328,7 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
         pois: bool = bool(cfg.get("pois", True))
         compress: bool = cfg["compress"]
         iso_backend = cfg["iso_backend"]
-        sd_fat_mb: int = cfg["sd_fat_mb"]
+        sd_opts = {"fat_mb": cfg["sd_fat_mb"], "fs": cfg["sd_fs"], "card_gb": cfg["sd_card_gb"]}
 
         voice_cfg: voice_tts.VoiceConfig | None = cfg.get("voice")
         total_stages = 5 if compress else 4
@@ -477,10 +477,10 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
                 _check_cancel(job)
 
                 stage_idx += 1
-                job.set_progress("Writing SD Card (FAT16 + 0x96)", stage_idx, total_stages, 94)
+                job.set_progress("Writing SD Card (FAT16/FAT32 + 0x96)", stage_idx, total_stages, 94)
                 sd_path = out_dir / f"{out_base}.img"
                 tsd0 = time.perf_counter()
-                sd_stats = build_sd_image(iso_tmp, sd_path, fat_mb=sd_fat_mb)
+                sd_stats = build_sd_image(iso_tmp, sd_path, **sd_opts)
                 tsd1 = time.perf_counter()
                 artifacts["sd"] = str(sd_path)
                 job.log(
@@ -505,10 +505,10 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
             if out_fmt == "both":
                 _check_cancel(job)
                 stage_idx += 1
-                job.set_progress("Writing SD Card (FAT16 + 0x96)", stage_idx, total_stages, 94)
+                job.set_progress("Writing SD Card (FAT16/FAT32 + 0x96)", stage_idx, total_stages, 94)
                 sd_path = out_dir / f"{out_base}.img"
                 tsd0 = time.perf_counter()
-                sd_stats = build_sd_image(iso_path, sd_path, fat_mb=sd_fat_mb)
+                sd_stats = build_sd_image(iso_path, sd_path, **sd_opts)
                 tsd1 = time.perf_counter()
                 artifacts["sd"] = str(sd_path)
                 job.log(
@@ -911,8 +911,9 @@ def _make_handler(state: GuiState) -> type[BaseHTTPRequestHandler]:
                     if iso_backend not in ("auto", "xorriso", "pure"):
                         raise ValueError(f"Invalid iso_backend: {iso_backend}")
                     sd_fat_mb = int(body.get("sd_fat_mb") or 16)
-                    if not (16 <= sd_fat_mb <= 2000):
-                        raise ValueError("sd_fat_mb must be between 16 and 2000 MiB")
+                    sd_card_gb = int(body["sd_card_gb"]) if body.get("sd_card_gb") else None
+                    sd_fs = str(body.get("sd_fs") or "auto").lower()
+                    check_sd_options(sd_fat_mb, sd_fs, sd_card_gb)
 
                     voice_cfg = None
                     if body.get("voice"):
@@ -936,6 +937,8 @@ def _make_handler(state: GuiState) -> type[BaseHTTPRequestHandler]:
                             "compress": compress,
                             "iso_backend": iso_backend,
                             "sd_fat_mb": sd_fat_mb,
+                            "sd_card_gb": sd_card_gb,
+                            "sd_fs": sd_fs,
                         }
                     )
                     worker = threading.Thread(target=_run_build_job, args=(job, state), daemon=True)
@@ -2485,10 +2488,18 @@ _INDEX_HTML = r"""<!DOCTYPE html>
 
           <div id="sd-fat-wrap" class="hidden">
             <div class="field-head">
-              <label class="group-label" for="sd-fat-mb" data-i18n="sd_fat_label">SD FAT16 Size (MiB)</label>
-              <button type="button" class="help-tip" data-tip="tip_sd_fat" aria-label="Help: SD FAT16 Size">?</button>
+              <label class="group-label" for="sd-fat-mb" data-i18n="sd_fat_label">SD Card Size</label>
+              <button type="button" class="help-tip" data-tip="tip_sd_fat" aria-label="Help: SD Card Size">?</button>
             </div>
-            <input type="number" id="sd-fat-mb" min="16" max="2000" value="16">
+            <select id="sd-preset">
+              <option value="compact" data-i18n="sd_compact">Compact 16 MB (FAT16)</option>
+              <option value="4" data-i18n="sd_4">4 GB SD (FAT32)</option>
+              <option value="8" data-i18n="sd_8">8 GB SD (FAT32)</option>
+              <option value="16" data-i18n="sd_16">16 GB SD (FAT32)</option>
+              <option value="32" data-i18n="sd_32">32 GB SD (FAT32)</option>
+              <option value="custom" data-i18n="sd_custom">Custom size (MiB)</option>
+            </select>
+            <input type="number" id="sd-fat-mb" class="hidden" min="16" max="30000" value="1024" aria-label="Music partition size in MiB">
           </div>
         </div>
 
@@ -2787,7 +2798,14 @@ const I18N = {
     output_dir_label: "Output Directory",
     output_name_label: "Filename Base",
     output_name_placeholder: "auto from input",
-    sd_fat_label: "SD FAT16 Size (MiB)",
+    sd_fat_label: "SD Card Size",
+    sd_compact: "Compact 16 MB (FAT16)",
+    sd_4: "4 GB SD (FAT32)",
+    sd_8: "8 GB SD (FAT32)",
+    sd_16: "16 GB SD (FAT32)",
+    sd_32: "32 GB SD (FAT32)",
+    sd_custom: "Custom size (MiB)",
+    sd_mib_aria: "Music partition size in MiB",
     tog_routing: "Routing Graph",
     tog_search: "Address Search",
     tog_pois: "POIs & Road Shields",
@@ -2816,7 +2834,7 @@ const I18N = {
     map_full: "No selection: full file (no crop)",
     map_zoom_in: "Zoom in",
     map_zoom_out: "Zoom out",
-    tip_format: "DVD-ISO: standard RNS-E map disc image (burn to DVD, load into NavPOInt, or test in the emulator). SD 0x96: ready-to-flash SD image (FAT16 + hidden 0x96 map partition) for pcbbc custom firmware in SD Slot 2. Both: writes both files.",
+    tip_format: "DVD-ISO: standard RNS-E map disc image (burn to DVD, load into NavPOInt, or test in the emulator). SD 0x96: ready-to-flash SD image (FAT16/FAT32 + hidden 0x96 map partition) for pcbbc custom firmware in SD Slot 2. Both: writes both files.",
     tip_source: "Select an OpenStreetMap extract (.osm.pbf, e.g. from Geofabrik) or GeoPackage (.gpkg). Use Browse… or paste the path so large files are read directly in-place without copying.",
     tip_disc_title: "Volume name shown in the RNS-E media info and ISO header (up to 64 characters).",
     tip_country: "Countries indexed for RNS-E address search. Auto detects all countries touched by the extract. Tip: border extracts (like Rhineland-Palatinate) include small BE/FR/LU villages, so pick DE explicitly if you only want Germany.",
@@ -2824,7 +2842,7 @@ const I18N = {
     tip_iso_backend: "Tool used to write the ISO 9660 disc image. auto uses xorriso when installed and otherwise falls back to the built-in zero-dependency Python writer (identical RNS-E result).",
     tip_output_dir: "Folder where finished .iso/.img files and temporary staging data are saved (keeps C:\\Temp clean on Windows).",
     tip_output_name: "Output filename without extension (e.g. rlp_map -> rlp_map.iso). Leave empty to derive automatically from the input file.",
-    tip_sd_fat: "Size of Partition 1 (FAT16) reserved for MP3 music on the SD card. The RNS-E map is automatically placed right behind it in Partition 2 (type 0x96).",
+    tip_sd_fat: "Partition 1 holds your MP3 music, the RNS-E map sits behind it in Partition 2 (type 0x96). Pick your card size to fill the whole card (FAT32, SDHC up to 32 GB). Compact keeps the file small. Custom: 16..30000 MiB, FAT32 from 512 MiB. A card-sized image is as large as the card, so flashing takes a while.",
     tip_routing: "Generates the multi-level routing graph (REGION.KWI) with speed limits, one-ways, and roundabouts. Uncheck for a map-only view.",
     tip_search: "Builds city, street, and house-number search indexes (IDX) for the RNS-E destination entry menu. Requires Routing Graph.",
     tip_pois: "Adds highway/federal road shields (e.g. A61, B41) and Special Destinations (fuel, parking, hospitals, restaurants, hotels, etc.).",
@@ -2884,7 +2902,14 @@ const I18N = {
     output_dir_label: "Ausgabe-Ordner",
     output_name_label: "Dateiname",
     output_name_placeholder: "automatisch aus Eingabe",
-    sd_fat_label: "SD FAT16 (MiB)",
+    sd_fat_label: "SD-Kartengr\u00f6\u00dfe",
+    sd_compact: "Kompakt 16 MB (FAT16)",
+    sd_4: "4-GB-SD (FAT32)",
+    sd_8: "8-GB-SD (FAT32)",
+    sd_16: "16-GB-SD (FAT32)",
+    sd_32: "32-GB-SD (FAT32)",
+    sd_custom: "Eigene Gr\u00f6\u00dfe (MiB)",
+    sd_mib_aria: "Gr\u00f6\u00dfe der Musikpartition in MiB",
     tog_routing: "Routing-Graph",
     tog_search: "Adresssuche",
     tog_pois: "POIs & Stra\u00dfenschilder",
@@ -2913,7 +2938,7 @@ const I18N = {
     map_full: "Keine Auswahl: gesamte Datei (kein Zuschnitt)",
     map_zoom_in: "Vergr\u00f6\u00dfern",
     map_zoom_out: "Verkleinern",
-    tip_format: "DVD-ISO: Standard-Karten-Image fürs RNS-E (zum Brennen auf DVD, für NavPOInt oder den Emulator). SD 0x96: direkt flashbares SD-Image (FAT16 + versteckte 0x96-Kartenpartition) für pcbbc-Custom-Firmware in SD-Slot 2. Beide: erzeugt beide Dateien.",
+    tip_format: "DVD-ISO: Standard-Karten-Image fürs RNS-E (zum Brennen auf DVD, für NavPOInt oder den Emulator). SD 0x96: direkt flashbares SD-Image (FAT16/FAT32 + versteckte 0x96-Kartenpartition) für pcbbc-Custom-Firmware in SD-Slot 2. Beide: erzeugt beide Dateien.",
     tip_source: "OpenStreetMap-Ausschnitt (.osm.pbf, z. B. von Geofabrik) oder GeoPackage (.gpkg) wählen. Mit Durchsuchen… oder eingefügtem Pfad wird die Datei direkt am Speicherort gelesen, ohne Kopie auf C:.",
     tip_disc_title: "Medienname für die RNS-E-Anzeige und das ISO-Volume-Label (bis 64 Zeichen).",
     tip_country: "Länder für die RNS-E-Adresssuche. Auto erkennt alle Länder im Ausschnitt automatisch. Tipp: Grenzregionen (z. B. Rheinland-Pfalz) enthalten kleine BE/FR/LU-Grenzorte — wähle direkt DE, wenn nur Deutschland erscheinen soll.",
@@ -2921,7 +2946,7 @@ const I18N = {
     tip_iso_backend: "Engine zum Schreiben der ISO-9660-Datei. auto nutzt xorriso falls vorhanden und sonst den eingebauten Python-Writer ohne Zusatzprogramme (identisches Ergebnis).",
     tip_output_dir: "Zielordner für die fertigen .iso/.img-Dateien sowie temporäre Arbeitsdaten (lässt C:\\Temp auf Windows sauber).",
     tip_output_name: "Dateiname ohne Endung (z. B. rlp_karte -> rlp_karte.iso). Leer lassen, um automatisch den Namen der Eingabedatei zu verwenden.",
-    tip_sd_fat: "Größe von Partition 1 (FAT16) für MP3-Musik auf der SD-Karte. Die Kartendaten landen automatisch dahinter in Partition 2 (Typ 0x96).",
+    tip_sd_fat: "Partition 1 nimmt deine MP3-Musik auf, die RNS-E-Karte liegt dahinter in Partition 2 (Typ 0x96). Mit der passenden Kartengröße wird die ganze Karte genutzt (FAT32, SDHC bis 32 GB). Kompakt hält die Datei klein. Eigene Größe: 16..30000 MiB, ab 512 MiB FAT32. Ein Image in Kartengröße ist so groß wie die Karte, das Flashen dauert entsprechend.",
     tip_routing: "Erzeugt den mehrstufigen Routing-Graphen (REGION.KWI) inkl. Tempolimits, Einbahnstraßen und Kreisverkehren. Ohne Haken entsteht eine reine Anzeigekarte.",
     tip_search: "Erstellt Orts-, Straßen- und Hausnummern-Suchindizes (IDX) für die RNS-E-Zieleingabe. Benötigt den Routing-Graph.",
     tip_pois: "Fügt Autobahn-/Bundesstraßenschilder (z. B. A61, B41) sowie Sonderziele (Tankstellen, Parkplätze, Kliniken, Restaurants, Hotels usw.) hinzu.",
@@ -3003,6 +3028,7 @@ function applyLang(lang) {
   });
   $("bbox-input").placeholder = dict.bbox_placeholder;
   $("output-name").placeholder = dict.output_name_placeholder;
+  $("sd-fat-mb").setAttribute("aria-label", dict.sd_mib_aria);
   $("bbox-canvas").setAttribute("aria-label", dict.map_title);
   $("map-zoom-in").setAttribute("aria-label", dict.map_zoom_in);
   $("map-zoom-out").setAttribute("aria-label", dict.map_zoom_out);
@@ -3863,7 +3889,7 @@ async function startBuild() {
     pois: $("opt-pois").checked,
     compress: $("opt-compress").checked,
     iso_backend: $("iso-backend").value,
-    sd_fat_mb: parseInt($("sd-fat-mb").value || "16", 10),
+    ...sdPayload(),
     output_dir: $("output-dir").value.trim(),
     output_name: $("output-name").value.trim(),
     voice: $("opt-voice").checked ? voicePayload() : null
@@ -3886,6 +3912,13 @@ async function startBuild() {
     $("error-box").style.display = "block";
     $("error-box").textContent = err.message;
   }
+}
+
+function sdPayload() {
+  const preset = $("sd-preset").value;
+  if (preset === "compact") return { sd_fat_mb: 16, sd_fs: "fat16" };
+  if (preset === "custom") return { sd_fat_mb: parseInt($("sd-fat-mb").value || "16", 10), sd_fs: "auto" };
+  return { sd_card_gb: parseInt(preset, 10), sd_fs: "fat32" };
 }
 
 async function cancelBuild() {
@@ -3913,6 +3946,10 @@ document.addEventListener("DOMContentLoaded", () => {
       $("sd-fat-wrap").classList.toggle("hidden", selectedFormat === "iso");
       updateReadyPreview();
     });
+  });
+
+  $("sd-preset").addEventListener("change", () => {
+    $("sd-fat-mb").classList.toggle("hidden", $("sd-preset").value !== "custom");
   });
 
   $("opt-routing").addEventListener("change", () => {

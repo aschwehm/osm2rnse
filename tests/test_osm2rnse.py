@@ -697,7 +697,9 @@ def test_4a_index_writer_and_full_disc_files() -> None:
     )
     tiled = tile_dataset(ds, levels=(0, 2, 4), split_junctions=True)
     alldata, extra, stats = build_kiwi_disc_files(tiled, bbox=ds.bbox, routing=True, country="auto")
-    assert set(extra.keys()) == {"REGION.KWI", "INDEXDAT.KWI", "IDX/ZONESEL.IDX", "VERPARA.KWI", "PCT2MNG.KWI"}
+    assert set(extra.keys()) == {
+        "REGION.KWI", "INDEXDAT.KWI", "IDX/ZONESEL.IDX", "VERPARA.KWI", "PCT2MNG.KWI", "EXPCTVGA.KWI", "PCTVGA.KWI"
+    }
     assert stats.routable_links >= 4
     assert stats.region_stats is not None and stats.region_stats.num_regions == 1
     # Check mhr[1], mhr[2], and mhr[30] in ALLDATA.KWI
@@ -763,7 +765,7 @@ def test_4b_address_search_indices_and_link_snapping() -> None:
         assert own_path in buf
         assert b"IDX\\SADSR001.IDX" in buf
 
-    # 4) Full build_kiwi_disc_files with dataset: SADSR001.IDX SRT1 has non-zero snapped LKID + matching ARCD
+    # 4) Full build_kiwi_disc_files with dataset: SADSR005.IDX (DE=5) SRT1 has non-zero snapped LKID + matching ARCD
     ds = OsmDataset(
         roads=[
             RoadFeature(coords=[(7.855, 49.838), (7.860, 49.838), (7.865, 49.838)], highway="primary", name="Hasengasse"),
@@ -780,13 +782,13 @@ def test_4b_address_search_indices_and_link_snapping() -> None:
         "IDX/ZNSADSRC.IDX",
         "IDX/ZNPOISRC.IDX",
         "IDX/FMCDT001.IDX",
-        "IDX/SADSR001.IDX",
+        "IDX/SADSR005.IDX",
     }.issubset(extra.keys())
     assert stats.address_stats is not None
     assert stats.address_stats.cities == 1
     assert stats.address_stats.streets == 2
 
-    sadsr = extra["IDX/SADSR001.IDX"]
+    sadsr = extra["IDX/SADSR005.IDX"]
     assert sadsr[:4] == b"DFSR"
     assert b"SRMX" in sadsr and b"SRHA" in sadsr
     srt1_pos = sadsr.rindex(b"SRT1")
@@ -937,14 +939,14 @@ def test_5c_05_cmp_bcmp_roundtrip_and_iso_lba_order(tmp_path: Path) -> None:
     assert "/ALLDATA.KWI" in parsed and parsed["/ALLDATA.KWI"].compressed
     assert "/REGION.KWI" in parsed and parsed["/REGION.KWI"].compressed
     assert "/INDEXDAT.KWI" in parsed and parsed["/INDEXDAT.KWI"].compressed
-    assert "/IDX/SADSR001.IDX" in parsed and parsed["/IDX/SADSR001.IDX"].compressed
+    assert "/IDX/SADSR005.IDX" in parsed and parsed["/IDX/SADSR005.IDX"].compressed
 
     # Verify round-trip decompression matches uncompressed originals (up to optional 2048-B 64K guard pad)
     for iso_p, comp_bytes, orig_bytes in (
         ("/ALLDATA.KWI", comp_alldata, alldata_raw),
         ("/REGION.KWI", comp_extra["REGION.KWI"], extra_raw["REGION.KWI"]),
         ("/INDEXDAT.KWI", comp_extra["INDEXDAT.KWI"], extra_raw["INDEXDAT.KWI"]),
-        ("/IDX/SADSR001.IDX", comp_extra["IDX/SADSR001.IDX"], extra_raw["IDX/SADSR001.IDX"]),
+        ("/IDX/SADSR005.IDX", comp_extra["IDX/SADSR005.IDX"], extra_raw["IDX/SADSR005.IDX"]),
     ):
         ce = parsed[iso_p]
         dec = decompress_bcmp_stream(
@@ -1573,8 +1575,8 @@ def test_14_poi_audit_rules_and_dedupe() -> None:
 def test_14_poisr_levels_point_to_poidt_records() -> None:
     """All four POISR levels list the right names and their records address real POIDT records."""
     files = _build_search_files()
-    poisr, poidt = files["IDX/POISR001.IDX"], files["IDX/POIDT001.IDX"]
-    assert b"POISR001.IDX" in files["IDX/ZNPOISRC.IDX"] and b"SADSR" not in files["IDX/ZNPOISRC.IDX"]
+    poisr, poidt = files["IDX/POISR005.IDX"], files["IDX/POIDT001.IDX"]
+    assert b"POISR005.IDX" in files["IDX/ZNPOISRC.IDX"] and b"SADSR" not in files["IDX/ZNPOISRC.IDX"]
     poidt_data_w = 0x30 + _u32(poidt, 14)
 
     def names(sec: list[int], root_w: int = 0) -> list[str]:
@@ -1608,8 +1610,8 @@ def test_14_poisr_levels_point_to_poidt_records() -> None:
 def test_15_intersections_resolve_street_to_point() -> None:
     """STID + ARCD of a street record lead to its cross streets, each with exactly one ITSDT point."""
     files = _build_search_files()
-    itssr, itsdt = files["IDX/ITSSR001.IDX"], files["IDX/ITSDT001.IDX"]
-    assert b"ITSSR001.IDX" in files["IDX/ZNITSSRC.IDX"]
+    itssr, itsdt = files["IDX/ITSSR005.IDX"], files["IDX/ITSDT005.IDX"]
+    assert b"ITSSR005.IDX" in files["IDX/ZNITSSRC.IDX"]
     top = _dfsr_sections(itssr)[b"SRBT"]
     cross = _dfsr_sections(itssr, top[4])[b"SRAL"]
     points_w = 0x30 + _u32(itsdt, 14)
@@ -1658,7 +1660,7 @@ def test_15_indexdat_entries_and_poig() -> None:
     bare = _build_search_files(pois=False)["INDEXDAT.KWI"]
     assert b"DSRCFITS" in bare and b"PINRPKIT" in bare and b"FPOI" not in bare and b"PKNR" not in bare
     for name, tag, poig in (("ITSSR", b"SRAL", 1), ("POISR", b"SRMX", 2)):
-        data = files[f"IDX/{name}001.IDX"]
+        data = files[f"IDX/{name}005.IDX"]
         assert _u32(data, data.index(tag) // 2 + 2 * 20) == poig
 
 
@@ -1843,11 +1845,13 @@ def test_6c_two_countries_on_one_disc() -> None:
     assert map_countries(ds, ds.bbox) == ("LI", "AT")
     ds.pois = [PoiFeature(name="Gasthaus", ctgy=0x1080, lon=9.5262, lat=47.2391)]
     _, extra, stats = build_kiwi_disc_files(tile_dataset(ds), bbox=ds.bbox, dataset=ds)
-    # both zones are listed, the one without points of interest too
-    assert b"POISR002.IDX" in extra["IDX/ZNPOISRC.IDX"] and b"SADSR003.IDX" in extra["IDX/ZNPOISRC.IDX"]
+    # both zones are listed, the one without points of interest too (LI=9, AT=1 matching OEM DVD2)
+    assert b"POISR009.IDX" in extra["IDX/ZNPOISRC.IDX"] and b"SADSR001.IDX" in extra["IDX/ZNPOISRC.IDX"]
     assert stats.address_stats.zones == 2 and stats.address_stats.cities == 3
-    assert b"FELDKIRCH" in extra["IDX/SADSR003.IDX"] and b"RUGGELL" not in extra["IDX/SADSR003.IDX"]
-    assert b"RUGGELL" in extra["IDX/SADSR002.IDX"] and b"FELDKIRCH" not in extra["IDX/SADSR002.IDX"]
+    assert b"FELDKIRCH" in extra["IDX/SADSR001.IDX"] and b"RUGGELL" not in extra["IDX/SADSR001.IDX"]
+    assert b"RUGGELL" in extra["IDX/SADSR009.IDX"] and b"FELDKIRCH" not in extra["IDX/SADSR009.IDX"]
+    assert (COUNTRIES["DE"].zone, COUNTRIES["AT"].zone, COUNTRIES["CH"].zone, COUNTRIES["LI"].zone) == (5, 1, 4, 9)
+    assert COUNTRIES["FR"].zone != COUNTRIES["DE"].zone
     zones = extra["IDX/ZONESEL.IDX"]
     assert "Österreich".encode("latin-1") in zones and b"Liechtenstein" in zones and b"Deutschland" not in zones
     # Both countries point into the shared name file: every ARCD must hit the name of its own city
