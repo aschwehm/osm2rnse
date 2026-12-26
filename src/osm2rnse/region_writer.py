@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import collections
 import heapq
 import math
@@ -13,6 +14,7 @@ from osm2rnse.kiwi_geo import (
     KIWI_LAT_MIN,
     KIWI_LON_MIN,
     LEVEL_BY_ID,
+    LINK_RAMP,
     ParcelData,
     ParcelMap,
     douglas_peucker,
@@ -31,6 +33,12 @@ MAX_REGION_LINKS = 6000       # 7,281 fit in Slot 2, together with links of neig
 MAX_REGION_SLOT9_WORDS = 28000  # Safe margin below 0x7FFF Slot-9 shape offset limit
 MAX_NODE_DEGREE = 16          # 4-bit (deg - 1) field in Slot 0
 UPPER_LEVELS = (4, 6, 8)
+WHOLE_LEVEL_LINKS = 6900      # a region without neighbours may be as large as the largest on the reference disc
+WHOLE_LEVEL_NODES = 5900
+WHOLE_LEVEL_SHARE = 0.97      # of these two, because the count is an estimate
+PLANNED_SHARE = 0.9           # of the two limits above, while the classes of the links are not final
+TOP_LEVEL_RTYPES = (2, 1, 0)  # slowest road type that starts on the top level, thinned out in this order
+CORRIDOR_PLACES = 40          # places all over the map whose connections show the most useful roads
 FIRST_LINK_ID = 0x00010001
 MIN_ISLAND_LINKS = 100       # smaller pieces of the network without connection to the rest are only drawn
 MAX_CONTINUATION_TURN = 60    # degrees; a sharper bend is no straight-on continuation
@@ -217,12 +225,40 @@ def _simplified(points: list[tuple[int, int]]) -> list[tuple[int, int]]:
     return [(int(x), int(y)) for x, y in slim]
 
 
+def _node_positions(at_node: Mapping[Node, list[tuple[RoutableLink, int]]], level: int) -> dict[Node, tuple[int, int]]:
+    """Return the Slot 7 position of every node, so that the two ends of a link differ in both axes.
+
+    The coarse grids of the upper levels put many neighbouring nodes in one place, in one row or in one column.
+    The firmware's clipping can loop forever on such a link, and then it rejects the route. Nodes with many
+    neighbours choose first; a node stays inside its Level-2 cell.
+    """
+    border = 4096 // 4 ** ((level - 2) // 2)
+    pos = {pt: _to_cell_units(pt, level) for pt in at_node}
+    near = {
+        pt: {end for lnk, _r in around for end in (lnk.points[0], lnk.points[-1]) if end != pt}
+        for pt, around in at_node.items()
+    }
+
+    def free(value: int, taken: set[int]) -> int:
+        """Return the closest value inside the cell that is not taken."""
+        near_first = (v for d in range(1, border) for v in (value - d, value + d))
+        return next(v for v in near_first if v not in taken and v // border == value // border and v % border)
+
+    for pt in sorted(near, key=lambda pt: (-len(near[pt]), pt)):
+        x, y = pos[pt]
+        columns, rows = {pos[o][0] for o in near[pt]}, {pos[o][1] for o in near[pt]}
+        if x in columns or y in rows:
+            pos[pt] = free(x, columns) if x in columns else x, free(y, rows) if y in rows else y
+    return pos
+
+
 def _build_frames_7_9(
     links: list[RoutableLink],
     nid: dict[Node, int],
-    level: int = 2,
+    level: int,
+    pos: Mapping[Node, tuple[int, int]],
 ) -> tuple[bytes, bytes, int]:
-    """Build Slot 7 (node coordinates) and Slot 9 (link shapes) for a region block."""
+    """Build Slot 7 (node coordinates, from ``pos``) and Slot 9 (link shapes) for a region block."""
     def _s3(v: int) -> bytes:
         val = abs(v) | (0x800000 if v < 0 else 0)
         return val.to_bytes(3, "big")
@@ -231,7 +267,7 @@ def _build_frames_7_9(
     cells: dict[tuple[int, int], int] = {}
     nodes_buf = bytearray()
     for pt in nid:
-        x, y = _to_cell_units(pt, level)
+        x, y = pos[pt]
         c = cells.setdefault((y >> 12, x >> 12), len(cells))
         nodes_buf.extend(struct.pack(">I", (c << 24) | ((x & 4095) << 12) | (y & 4095)))
 
@@ -252,7 +288,8 @@ def _build_frames_7_9(
     shapes = bytearray()
     base = 7 + 1 + len(links)
     for lnk in links:
-        q = [_to_cell_units(pt, level) for pt in lnk.points]
+        a, b = lnk.points[0], lnk.points[-1]
+        q = [pos[a], *(_to_cell_units(pt, level) for pt in lnk.points[1:-1]), pos[b]]
         if level > 2:
             q = _simplified(q)
         rec: bytes | None = None
@@ -457,6 +494,129 @@ def _connect_regions(links_by_region: dict[int, list[RoutableLink]], cls: int) -
             fresh &= nodes
 
 
+def _attach_motorways(every: list[RoutableLink], lost: list[RoutableLink], cls: int) -> None:
+    """Raise the roads that lead from the ends of cut-off motorways to the network of a class, and back."""
+    upper = {pt for lnk in every if lnk.route_class >= cls for pt in (lnk.points[0], lnk.points[-1])}
+    to_upper, from_upper = (_nearest_upper(m, upper)[1] for m in _hops(x for x in every if x.route_class >= cls - 1))
+    before, after = _hops(lost)
+    n_links = collections.Counter(pt for lnk in lost for pt in (lnk.points[0], lnk.points[-1]))
+    for toward, here, onward in ((to_upper, before, after), (from_upper, after, before)):
+        for node in [pt for pt in here if pt not in onward or n_links[pt] == 1]:
+            while node in toward:
+                lnk, node = toward[node]
+                lnk.route_class = max(lnk.route_class, cls)
+
+
+def _long_distance_uses(links: list[RoutableLink]) -> collections.Counter[int]:
+    """Count for every link ID how many of the fastest routes between places all over the map use it."""
+    before, _after = _hops(links)
+    nodes = sorted(before)
+    places = nodes[:: max(1, len(nodes) // CORRIDOR_PLACES)]
+    uses: collections.Counter[int] = collections.Counter()
+    for goal in places:
+        _dist, toward = _nearest_upper(before, {goal})
+        for node in places:
+            while node in toward:
+                lnk, node = toward[node]
+                uses[lnk.link_id] += 1
+    return uses
+
+
+def _merged_sizes(links_by_region: dict[int, list[RoutableLink]], cls: int) -> tuple[dict[int, tuple[int, int]], int]:
+    """Return the size of the level of a class once its chains are merged.
+
+    The result is ({Level-2 region: (links, nodes)}, nodes of the whole level); regions share some nodes.
+    """
+    regions_at: dict[Node, set[int]] = collections.defaultdict(set)
+    at_node: dict[Node, list[RoutableLink]] = collections.defaultdict(list)
+    for r, lnks in links_by_region.items():
+        for lnk in lnks:
+            for pt in (lnk.points[0], lnk.points[-1]):
+                regions_at[pt].add(r)
+                if lnk.route_class >= cls:
+                    at_node[pt].append(lnk)
+    links = collections.Counter({r: sum(x.route_class >= cls for x in lnks) for r, lnks in links_by_region.items()})
+    nodes: collections.Counter[int] = collections.Counter()
+    n_nodes = 0
+    for pt, around in at_node.items():
+        regions = regions_at[pt]
+        if len(regions) == 1 and len(around) == 2 and _joinable(around[0], around[1], pt):
+            links.subtract(regions)
+        else:
+            nodes.update(regions)
+            n_nodes += 1
+    return {r: (links[r], nodes[r]) for r in links_by_region}, n_nodes
+
+
+def _planned_groups(links_by_region: dict[int, list[RoutableLink]], cls: int) -> list[list[int]]:
+    """Return the Level-2 regions that will share a region on the level of a class.
+
+    The limits have a reserve, because later changes of classes split some links. build_hierarchy() halves the same
+    list, so its regions are these groups or several of them together.
+    """
+    sizes, _n_nodes = _merged_sizes(links_by_region, cls)
+
+    def fits(part: list[int]) -> bool:
+        n_links, n_nodes = (sum(sizes[r][i] for r in part) for i in (0, 1))
+        return n_links <= PLANNED_SHARE * MAX_REGION_LINKS and n_nodes <= PLANNED_SHARE * MAX_REGION_NODES
+
+    return _halves(sorted(links_by_region), fits)
+
+
+def _fits_one_region(links_by_region: dict[int, list[RoutableLink]], cls: int) -> bool:
+    sizes, n_nodes = _merged_sizes(links_by_region, cls)
+    n_links = sum(links for links, _nodes in sizes.values())
+    return n_links <= WHOLE_LEVEL_SHARE * WHOLE_LEVEL_LINKS and n_nodes <= WHOLE_LEVEL_SHARE * WHOLE_LEVEL_NODES
+
+
+def _assign_top_class(links_by_region: dict[int, list[RoutableLink]], whole: dict[Node, Node]) -> None:
+    """Choose the roads of the top level, as many as still fit in one region.
+
+    A long route uses the top level only in the regions of start and destination. With several regions the direct
+    motorway may lie in one of the others, and the route takes a long detour.
+    """
+    every = [lnk for lnks in links_by_region.values() for lnk in lnks]
+    cls = len(UPPER_LEVELS)
+    groups = {
+        part[0]: [lnk for r in part for lnk in links_by_region[r] if lnk.route_class >= cls - 1]
+        for part in _planned_groups(links_by_region, cls - 1)
+    }
+    wanted = [lnk for lnk in every if lnk.route_class >= cls]
+    below = [lnk for lnk in every if lnk.route_class >= cls - 1]
+    for slowest in TOP_LEVEL_RTYPES:
+        for lnk in below:
+            lnk.route_class = cls - 1
+        chosen = [lnk for lnk in wanted if lnk.rtype <= slowest]
+        for lnk in chosen:
+            lnk.route_class = cls
+        _keep_main_network(every, whole, cls)
+        lost = [x for x in chosen if x.route_class < cls and x.rtype == 0 and x.link_type != LINK_RAMP]
+        if lost:
+            _attach_motorways(every, lost, cls)
+            for lnk in chosen:
+                lnk.route_class = cls
+            _keep_main_network(every, whole, cls)
+        _connect_regions(groups, cls)
+        if _fits_one_region(links_by_region, cls):
+            break
+    else:
+        return
+    # Fill the room that is left with the roads that most long routes would take
+    uses = _long_distance_uses(below)
+    basis = [lnk.route_class for lnk in below]
+
+    def with_roads_used(least: int) -> bool:
+        """Add all roads that serve that many routes; tell if the level still fits in one region."""
+        for lnk, before in zip(below, basis):
+            lnk.route_class = cls if uses[lnk.link_id] >= least else before
+        _keep_main_network(every, whole, cls)
+        _connect_regions(groups, cls)
+        return _fits_one_region(links_by_region, cls)
+
+    steps = sorted({*uses.values(), max(uses.values(), default=0) + 1})
+    with_roads_used(steps[bisect.bisect_left(steps, True, hi=len(steps) - 1, key=with_roads_used)])
+
+
 def assign_upper_classes(links_by_region: dict[int, list[RoutableLink]]) -> None:
     """Adapt route_class (in place) so that long routes never get stuck.
 
@@ -468,7 +628,7 @@ def assign_upper_classes(links_by_region: dict[int, list[RoutableLink]]) -> None
     every = [lnk for lnks in links_by_region.values() for lnk in lnks]
     whole = _weak_components(every)
     groups = links_by_region
-    for cls in range(1, len(UPPER_LEVELS) + 1):
+    for cls in range(1, len(UPPER_LEVELS)):
         _keep_main_network(every, whole, cls)
         _connect_regions(groups, cls)
         if cls == 1:
@@ -478,6 +638,7 @@ def assign_upper_classes(links_by_region: dict[int, list[RoutableLink]]) -> None
                 sorted(upper), lambda part: _upper_partition_fits([lnk for r in part for lnk in upper[r]], UPPER_LEVELS[0])
             )
             groups = {part[0]: [lnk for r in part for lnk in upper[r]] for part in parts}
+    _assign_top_class(links_by_region, whole)
 
 
 def _degree(incident: list[tuple[RoutableLink, int]], route_class: int) -> int:
@@ -587,6 +748,7 @@ class Level:
     at_node: dict[Node, list[tuple[RoutableLink, int]]] = field(default_factory=lambda: collections.defaultdict(list))
     nids: dict[int, dict[Node, int]] = field(default_factory=dict)
     n_boundary: dict[int, int] = field(default_factory=dict)
+    pos: dict[Node, tuple[int, int]] = field(default_factory=dict)  # node -> Slot 7 position
 
     def index_nodes(self, below: Level | None) -> None:
         """Number the nodes per region, shared ones first; a parent also holds copies of its children's upper nodes."""
@@ -601,6 +763,7 @@ class Level:
             shared = {pt for pt in pts if any(o != r for _lnk, o in self.at_node[pt])}
             self.nids[r] = {pt: i for i, pt in enumerate(sorted(shared) + sorted(pts - shared))}
             self.n_boundary[r] = len(shared)
+        self.pos = _node_positions(self.at_node, self.level)
 
 
 def _halves(regions: list[int], fits: Callable[[list[int]], bool]) -> list[list[int]]:
@@ -611,9 +774,10 @@ def _halves(regions: list[int], fits: Callable[[list[int]], bool]) -> list[list[
     return _halves(regions[:mid], fits) + _halves(regions[mid:], fits)
 
 
-def _upper_partition_fits(lnks: list[RoutableLink], level: int) -> bool:
+def _upper_partition_fits(lnks: list[RoutableLink], level: int, whole_level: bool = False) -> bool:
     nodes = {pt for lnk in lnks for pt in (lnk.points[0], lnk.points[-1])}
-    if len(lnks) > MAX_REGION_LINKS or len(nodes) > MAX_REGION_NODES:
+    max_links, max_nodes = (WHOLE_LEVEL_LINKS, WHOLE_LEVEL_NODES) if whole_level else (MAX_REGION_LINKS, MAX_REGION_NODES)
+    if len(lnks) > max_links or len(nodes) > max_nodes:
         return False
     cells = {(x >> 12, y >> 12) for x, y in (_to_cell_units(pt, level) for pt in nodes)}
     words = 8 + len(lnks) + sum(
@@ -646,23 +810,23 @@ def build_hierarchy(
         }
 
     levels = [base]
-    group = {r: [r] for r in sorted(links_by_region)}  # region of the level below -> its Level-2 regions
+    everywhere = sorted(links_by_region)
+    lower = {r: r for r in everywhere}  # Level-2 region -> its region on the level below
     for cls in sorted(merged):
         level = UPPER_LEVELS[cls - 1]
 
-        def fits(regions: list[int]) -> bool:
-            return _upper_partition_fits([lnk for r in regions for r2 in group[r] for lnk in merged[cls][r2]], level)
+        def fits(part: list[int]) -> bool:
+            # A region of the level below stays in one piece
+            return len({lower[r] for r in part}) == 1 or _upper_partition_fits(
+                [lnk for r in part for lnk in merged[cls][r]], level, len(part) == len(everywhere)
+            )
 
-        parts = _halves(sorted(group), fits)
         upper = Level(level, {})
-        for idx, regions in enumerate(parts):
-            upper.children[idx] = regions
-            levels[-1].parent.update((r, idx) for r in regions)
-            upper.links[idx] = [
-                replace(lnk, route_class=lnk.route_class - cls)
-                for r in regions for r2 in group[r] for lnk in merged[cls][r2]
-            ]
-        group = {idx: [r2 for r in regions for r2 in group[r]] for idx, regions in enumerate(parts)}
+        for idx, part in enumerate(_halves(everywhere, fits)):
+            upper.children[idx] = sorted({lower[r] for r in part})
+            levels[-1].parent.update((r, idx) for r in upper.children[idx])
+            upper.links[idx] = [replace(lnk, route_class=lnk.route_class - cls) for r in part for lnk in merged[cls][r]]
+        lower = {r: levels[-1].parent[below] for r, below in lower.items()}
         upper.index_nodes(levels[-1])
         levels.append(upper)
     return levels
@@ -789,7 +953,7 @@ def _build_region_block(
             )
         )
 
-    f7, f9, n_cells = _build_frames_7_9([it[0] for it in items], nid, lev.level)
+    f7, f9, n_cells = _build_frames_7_9([it[0] for it in items], nid, lev.level, lev.pos)
     slots: dict[int, bytes] = {0: bytes(f0), 1: bytes(f1), 2: bytes(f2), 7: f7, 9: f9}
     if f3:
         slots[3] = struct.pack(">2H", len(f3) // 6, 0) + bytes(f3)

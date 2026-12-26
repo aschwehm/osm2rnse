@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import collections
+import functools
+import itertools
 import math
 import re
 import struct
@@ -15,6 +17,7 @@ from osm2rnse.countries import COUNTRIES, Country, country_at
 from osm2rnse.region_writer import _l0_global_to_lonlat
 
 SECTOR_SIZE = 2048
+MIN_POSTCODE_SHARE = 0.05  # of the addresses of a town, for a postcode to count as its own
 
 _PLACE_RANK = {"city": 0, "town": 1, "village": 2, "suburb": 3, "hamlet": 4}
 
@@ -29,6 +32,14 @@ _LATIN1_CLEAN = str.maketrans(
         "”": '"',
         "…": "...",
     }
+)
+
+# Letters without a Unicode decomposition: spelling in search keys, and in names if Latin-1 lacks them
+_ASCII_SPELLING = str.maketrans(
+    {"ẞ": "SS", "Æ": "AE", "Œ": "OE", "Ø": "O", "Ł": "L", "Đ": "D", "Ð": "D", "Þ": "TH", "Ħ": "H", "Ŧ": "T", "Ŋ": "N", "ı": "I"}
+)
+_ASCII_SPELLING_LOWER = str.maketrans(
+    {"ß": "ss", "æ": "ae", "œ": "oe", "ø": "o", "ł": "l", "đ": "d", "ð": "d", "þ": "th", "ħ": "h", "ŧ": "t", "ŋ": "n"}
 )
 
 
@@ -59,24 +70,40 @@ def _encode_s24_rlxy(lat: float, lon: float) -> bytes:
     return u_lat.to_bytes(3, "big") + u_lon.to_bytes(3, "big")
 
 
+def _to_ascii(text: str) -> str:
+    """Drop accents (Ä -> A, É -> E, Ł -> L) and everything that has no ASCII form."""
+    folded = unicodedata.normalize("NFKD", text.translate(_ASCII_SPELLING).translate(_ASCII_SPELLING_LOWER))
+    return folded.encode("ascii", "ignore").decode("ascii")
+
+
+def to_latin1(text: str) -> bytes:
+    """Encode a name as Latin-1; letters outside of it lose their accent (Č -> C) instead of becoming '?'."""
+    s = " ".join(unicodedata.normalize("NFC", text).translate(_LATIN1_CLEAN).split())
+    s = "".join(ch if "\x20" <= ch <= "\x7e" or "\xa1" <= ch <= "\xff" else _to_ascii(ch) for ch in s)
+    return " ".join(s.split()).encode("latin-1")
+
+
 def _to_latin1_upper(text: str, max_len: int = 60) -> bytes:
-    s = " ".join(text.strip().translate(_LATIN1_CLEAN).split()).upper()
-    if len(s) > max_len:
-        s = s[:max_len].rstrip()
-    return s.encode("latin-1", "replace")
+    return to_latin1(unicodedata.normalize("NFC", text).upper())[:max_len].rstrip()
 
 
 def _to_search_key(text: str, max_len: int = 60) -> bytes:
     """Normalize name to uppercase ASCII search key (e.g. MÜHLWEG -> MUHLWEG, STRASSE)."""
-    s = " ".join(text.strip().translate(_LATIN1_CLEAN).split()).upper()
-    s = s.replace("ß", "SS").replace("ẞ", "SS")
-    # Decompose accents (Ä -> A, Ü -> U, Ö -> O, É -> E) for speller wheel matching
-    decomposed = unicodedata.normalize("NFKD", s)
-    ascii_only = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
-    ascii_only = ascii_only.encode("ascii", "ignore").decode("ascii")
-    if len(ascii_only) > max_len:
-        ascii_only = ascii_only[:max_len].rstrip()
-    return ascii_only.encode("ascii")
+    s = _to_ascii(unicodedata.normalize("NFC", text).translate(_LATIN1_CLEAN).upper())
+    return " ".join(s.split())[:max_len].rstrip().encode("ascii")
+
+
+def name_variants(kych: bytes, disp: bytes) -> list[tuple[bytes, int, bytes]]:
+    """Index entries of one name as (search key, FGFZ, NAME field).
+
+    LISTE shows only records with FGFZ bit 7, whose key is also the name. A name with an accent therefore has two
+    records: the plain spelling, which only the speller finds, and the real one. The low bits of the latter hold
+    the position where both start to differ.
+    """
+    if kych == disp:
+        return [(kych, 0x80, b"")]
+    pos = next((i for i, (a, b) in enumerate(zip(kych, disp)) if a != b), min(len(kych), len(disp)))
+    return [(kych, 0x00, bytes([len(disp)]) + disp), (disp, 0x80 | pos, b"")]
 
 
 def _lang_block(names: list[str]) -> bytes:
@@ -203,6 +230,28 @@ def _srha_data_desc(next_count: int = 1) -> bytes:
                 ("RPLN", "NORMUL", 1),
                 ("RPST", "FDRLLG", 1),
                 ("RPSO", "FDRLLG", 1),
+            ],
+        )
+    )
+
+
+def _city_list_desc() -> bytes:
+    return _fix_vrbl_cmch(
+        _dcsf_fields(
+            b"DCTF",
+            [
+                ("BFRL", "FDRLUB", 1),
+                ("NFRL", "FDRLUB", 1),
+                ("FGFZ", "NORMUB", 1),
+                ("RLXY", "NORMP6", 1),
+                ("ARCD", "NORMUL", 1),
+                ("KYCH", "VRBLCHUB", None),
+                ("NAME", "VRBLCHUB", None),
+                ("STID", "NORMUL", 1),
+                ("NXKD", "NORMUH", 1),
+                ("NXFN", "NORMUH", 1),
+                ("NXST", "OFSTLG", 1),
+                ("NXCT", "NORMUL", 1),
             ],
         )
     )
@@ -363,63 +412,55 @@ def build_znsadsrc_idx(
 
 def _pack_street_records(
     items: list[tuple[bytes, bytes, int, int, int]],
-) -> tuple[bytes, list[int], int]:
+    city_lists: dict[int, tuple[int, int]] | None = None,
+    lists_w: int = 0,
+) -> tuple[bytes, list[tuple[bytes, int, int]], int]:
     """Pack SRMX / SRHA_extra street records: (kych, disp_name, stid, rpst_w, rpcn).
 
-    Returns (records_bytes, record_word_offsets, max_rec_words).
+    ``city_lists`` maps a stid to its (trie word offset, cities) in the city list section at file word ``lists_w``;
+    such a street points there instead of at its address ranges.
+    Returns (records_bytes, trie items (key, record word offset, stid), max_rec_words).
     """
-    if not items:
-        return b"", [], 0
-
-    raw_recs: list[bytes] = []
+    rows: list[tuple[bytes, int, bytes]] = []
     for kych, disp, stid, rpst_w, rpcn in items:
-        same = kych == disp
-        fgfz = 0x80 if same else 0x00
-        stfg = b"\x3f\x00\x00" if same else b"\xbf\x00\x00"
-        body = bytearray(
-            struct.pack(">B3sIBII", fgfz, stfg, stid, 0x51, rpst_w, rpcn)
-            + bytes([len(kych)])
-            + kych
-        )
-        if not same:
-            body.extend(bytes([len(disp)]) + disp)
-        if len(body) % 2:
-            body.append(0)
-        raw_recs.append(bytes(body))
-
-    lengths = [(len(b) + 2) // 2 for b in raw_recs]
-    out = bytearray()
-    offs_w: list[int] = []
-    for i, body in enumerate(raw_recs):
-        offs_w.append(len(out) // 2)
-        bfrl = lengths[i - 1] if i > 0 else 0
-        nfrl = lengths[i] if i < len(raw_recs) - 1 else 0
-        out.extend(bytes([bfrl, nfrl]))
-        out.extend(body)
-    return bytes(out), offs_w, max(lengths)
+        for key, fgfz, name in name_variants(kych, disp):
+            text = bytes([len(key)]) + key + name
+            if city_lists and stid in city_lists:
+                stfg = b"\xaf\xc2\x03" if name else b"\x2f\xc2\x03"
+                body = struct.pack(">B3sIBI", fgfz, stfg, stid, 0, lists_w) + text
+                body += struct.pack(">BBII", 0x20, 0x91, *city_lists[stid])
+            else:
+                stfg = b"\xbf\x00\x00" if name else b"\x3f\x00\x00"
+                body = struct.pack(">B3sIBII", fgfz, stfg, stid, 0x51, rpst_w, rpcn) + text
+            rows.append((key, stid, body))
+    rows.sort()
+    data, offs_w, max_w = pack_linked_records([body for _k, _s, body in rows])
+    return data, [(key, off, stid) for (key, stid, _b), off in zip(rows, offs_w)], max_w
 
 
 def _build_flat_or_1level_trie(
-    items: list[tuple[bytes, int]],
+    items: list[tuple[bytes, int, object]],
     base_word_off: int = 0,
     threshold: int = 40,
     trie_base_w: int = 0,
 ) -> tuple[bytes, int, int]:
     """Build either a flat SELN=0 trie header (14B) or a 1-level initial-char trie.
 
-    ``items`` is a sorted list of (kych_bytes, word_offset_from_records_start).
+    ``items`` is a sorted list of (kych_bytes, word_offset_from_records_start, entry). Records of the same entry
+    (plain and accented spelling) count once in FNLT, the number of rows in LISTE.
     Returns (trie_bytes, root_node_words, root_seln).
     """
     n = len(items)
+    rows = len({entry for _k, _o, entry in items})
     if n == 0 or n <= threshold:
-        node = struct.pack(">IIIH", base_word_off, n, n, 0)
+        node = struct.pack(">IIIH", base_word_off, n, rows, 0)
         return node, 7, 0
 
     # Group by first byte of kych
     buckets: list[tuple[int, int, int]] = []  # (ch_byte, start_idx, count)
     cur_ch = items[0][0][0]
     start_i = 0
-    for i, (kych, _off_w) in enumerate(items):
+    for i, (kych, _off_w, _entry) in enumerate(items):
         ch = kych[0]
         if ch != cur_ch:
             buckets.append((cur_ch, start_i, i - start_i))
@@ -428,20 +469,21 @@ def _build_flat_or_1level_trie(
     buckets.append((cur_ch, start_i, n - start_i))
 
     if len(buckets) <= 1:
-        node = struct.pack(">IIIH", base_word_off, n, n, 0)
+        node = struct.pack(">IIIH", base_word_off, n, rows, 0)
         return node, 7, 0
 
     root_raw_len = 13 + len(buckets) * 8
     root_padded_len = root_raw_len + (root_raw_len % 2)
     root_words = root_padded_len // 2
 
-    root = bytearray(struct.pack(">IIIB", base_word_off, n, n, len(buckets)))
+    root = bytearray(struct.pack(">IIIB", base_word_off, n, rows, len(buckets)))
     leaves = bytearray()
     cur_leaf_w = trie_base_w + root_words  # NEXT counts from the start of the trie section
     for ch, s_idx, cnt in buckets:
         leaf_off_w = items[s_idx][1]
         root.extend(struct.pack(">HIH", ch, cur_leaf_w, 7))
-        leaves.extend(struct.pack(">IIIH", leaf_off_w, cnt, cnt, 0))
+        leaf_rows = len({entry for _k, _o, entry in items[s_idx : s_idx + cnt]})
+        leaves.extend(struct.pack(">IIIH", leaf_off_w, cnt, leaf_rows, 0))
         cur_leaf_w += 7
     if len(root) < root_padded_len:
         root.append(0)
@@ -578,7 +620,7 @@ def build_area_chain(base_w: int, dict_path: str, dict_hdr_words: int) -> bytes:
 def make_link_resolver(links):
     """Return f(lat, lon) -> (link_id, lat, lon) snapped onto the nearest suitable L0 link.
 
-    The parcel of the point comes first, the ones around it only count if it has no link. A road gets a
+    The parcels around the point's own one are searched if they may hold something closer. A road gets a
     handicap if it is probably not the one a place belongs to: motorways and unnamed service roads.
     """
     spec = LEVEL_BY_ID[0]
@@ -597,10 +639,18 @@ def make_link_resolver(links):
         y += gy * 4096
         squeeze = math.cos(math.radians(lat)) * spec.dlon / spec.dlat  # units are shorter from west to east
         best = (math.inf, 0, x, y)
-        near = by_parcel.get((gx, gy)) or [
-            item for dx in range(-3, 4) for dy in range(-3, 4) for item in by_parcel.get((gx + dx, gy + dy), ())
-        ]
-        for x0, y0, x1, y1, lnk, extra in near:
+        in_x, in_y = x - gx * 4096, y - gy * 4096
+        edge = min(min(in_x, 4096 - in_x) * squeeze, in_y, 4096 - in_y)
+
+        def candidates():
+            yield from by_parcel.get((gx, gy), ())
+            if best[0] > edge:
+                for dx in range(-3, 4):
+                    for dy in range(-3, 4):
+                        if dx or dy:
+                            yield from by_parcel.get((gx + dx, gy + dy), ())
+
+        for x0, y0, x1, y1, lnk, extra in candidates():
             if math.hypot(max(x0 - x, 0, x - x1) * squeeze, max(y0 - y, 0, y - y1)) + extra > best[0]:
                 continue
             for (ax, ay), (bx, by) in zip(lnk.points, lnk.points[1:]):
@@ -653,9 +703,10 @@ def build_srt1_record(
     """Build one SRT1 record (20 B bare, or 28/32/34 B with STAD + optional ZIPN).
 
     BFRL and NFRL (bytes 0..1) are initialized to 0 and patched across the SRT1 table.
+    A range holds the odd or the even numbers from lo to hi, never both: the unit offers no others for input.
     """
     if lo is not None and hi is not None:
-        fgsa = 0x84 if primary else 0x04
+        fgsa = (0x80 if primary else 0) | (0x04 if lo % 2 else 0x02)
         if postcode is not None and 4 <= len(postcode) <= 5:
             tail = (
                 struct.pack(">IBB", link_id, 0x05, len(postcode))
@@ -679,6 +730,26 @@ def build_srt1_record(
     return bytes(rec)
 
 
+# The unit takes up to 99 cities from a street's address ranges; a street in more cities needs a city list of its own
+MAX_INLINE_CITIES = 99
+
+
+def _with_town(cities: list[tuple[int, bytes, bytes, float, float]]) -> list[tuple[int, bytes, bytes, float, float]]:
+    """Tell places of the same name apart in the list: "NEUDORF, <nearest town>"; a town keeps its plain name."""
+    towns = [c for c in cities if c[0] <= 1]
+    count = collections.Counter(c[2] for c in cities)
+    out = []
+    for c in cities:
+        rank, kych, disp, lat, lon = c
+        if count[disp] > 1 and rank > 1 and towns:
+            cos = math.cos(math.radians(lat))
+            town = min(towns, key=lambda t: ((t[3] - lat) ** 2 + ((t[4] - lon) * cos) ** 2, t[2]))
+            if town[2] != disp:
+                c = (rank, (kych + b", " + town[1])[:48], (disp + b", " + town[2])[:48], lat, lon)
+        out.append(c)
+    return out
+
+
 def _collect_sorted_cities(dataset: OsmDataset) -> list[tuple[int, bytes, bytes, float, float, int]]:
     """Collect, deduplicate, sort, and assign FMCDT ARCDs to dataset cities."""
     city_map: dict[tuple[bytes, int, int], tuple[int, bytes, bytes, float, float]] = {}
@@ -699,7 +770,7 @@ def _collect_sorted_cities(dataset: OsmDataset) -> list[tuple[int, bytes, bytes,
         clon = 0.5 * (min_lon + max_lon)
         city_map[(b"MAP", 0, 0)] = (0, b"MAP", b"MAP", clat, clon)
 
-    cities_sorted = sorted(city_map.values(), key=lambda c: (c[1], c[2]))
+    cities_sorted = sorted(_with_town(list(city_map.values())), key=lambda c: c[1:])
     cities: list[tuple[int, bytes, bytes, float, float, int]] = []
     _names, name_offs_w, _max_w = _pack_area_names([c[2] for c in cities_sorted])
     for idx, (_rank, kych, disp, lat, lon) in enumerate(cities_sorted):
@@ -710,8 +781,8 @@ def _collect_sorted_cities(dataset: OsmDataset) -> list[tuple[int, bytes, bytes,
 
 def major_cities_of(dataset: OsmDataset, cities: list) -> list:
     """Cities and towns; streets and places near them are listed there in addition to the nearest suburb."""
-    major_keys = {_to_search_key(pl.name, max_len=48) for pl in dataset.places if _PLACE_RANK.get(pl.place, 9) <= 1}
-    return [c for c in cities if c[1] in major_keys]
+    major = {(pl.lat, pl.lon) for pl in dataset.places if _PLACE_RANK.get(pl.place, 9) <= 1}
+    return [c for c in cities if (c[3], c[4]) in major]
 
 
 class NearestPoint:
@@ -779,6 +850,25 @@ def collect_streets(dataset: OsmDataset, finder: CityFinder):
     return global_streets, city_streets
 
 
+def _number_ranges(link_of: dict[int, int]) -> list[tuple[int, int, int]]:
+    """Turn {house number: link} into ranges (lo, hi, link) that hold the odd or the even numbers and never overlap.
+
+    Numbers missing in between belong to the closest number, so that they can be entered.
+    """
+    out: list[tuple[int, int, int]] = []
+    for parity in (0, 1):
+        numbers = [n for n in sorted(link_of) if n % 2 == parity]
+        runs = [(link, list(run)) for link, run in itertools.groupby(numbers, key=link_of.__getitem__)]
+        lo = numbers[0] if numbers else 0
+        for (link, run), (_link, following) in itertools.pairwise([*runs, (0, [math.inf])]):
+            hi = run[-1]
+            if following[0] < math.inf:
+                hi += (following[0] - hi) // 4 * 2
+            out.append((lo, hi, link))
+            lo = hi + 2
+    return sorted(out)
+
+
 def build_sadsr_idx(
     dataset: OsmDataset,
     rel_path: str = "IDX\\SADSR001.IDX",
@@ -799,71 +889,101 @@ def build_sadsr_idx(
     stids = {street: i for i, street in enumerate(sorted(global_streets), 1)}
 
     # Index named L0 links & attach real OSM addr:housenumber ranges per link
-    links_by_street: dict[bytes, list[tuple[int, float, float]]] = collections.defaultdict(list)
+    links_by_street: dict[tuple[bytes, bytes], list[tuple[int, float, float]]] = collections.defaultdict(list)
+    line_points: dict[tuple[bytes, bytes], list[tuple[float, float, int]]] = collections.defaultdict(list)
     for lnk in links:
         if not getattr(lnk, "name", None) or not lnk.points:
             continue
-        lk_kych = _to_search_key(lnk.name, max_len=48)
-        if not lk_kych:
+        street = _street_name_key(lnk.name)
+        if not street:
             continue
         # Centre of the middle segment: an end point is a junction and may lie in the next parcel
         k = (len(lnk.points) - 1) // 2
         (ax, ay), (bx, by) = lnk.points[k], lnk.points[k + 1]
         mid_lon, mid_lat = _l0_global_to_lonlat(((ax + bx) / 2, (ay + by) / 2))
-        links_by_street[lk_kych].append((lnk.link_id, mid_lon, mid_lat))
+        row = len(links_by_street[street])
+        links_by_street[street].append((lnk.link_id, mid_lon, mid_lat))
+        # Points along the whole line, 25 m apart: the link beside a house is not always the one with the closest centre.
+        # None at the ends, which links share.
+        line = [_l0_global_to_lonlat(p) for p in lnk.points]
+        for (lon0, lat0), (lon1, lat1) in zip(line, line[1:]):
+            steps = int(max(abs(lon1 - lon0), abs(lat1 - lat0)) / 0.0003) + 1
+            line_points[street] += [
+                (lat0 + (lat1 - lat0) * (i + 0.5) / steps, lon0 + (lon1 - lon0) * (i + 0.5) / steps, row) for i in range(steps)
+            ]
 
     resolve_link = make_link_resolver(links)
-    known_streets = {key for key, _display in global_streets}
-    nearest_link: dict[bytes, NearestPoint] = {}
-    # Aggregated per-(kych, link_id): [min_hn, max_hn, lat, lon, Counter[postcode]]
-    global_hn_by_link: dict[tuple[bytes, int], list] = {}
-    street_postcodes: dict[bytes, collections.Counter[bytes]] = collections.defaultdict(collections.Counter)
+    spellings: dict[bytes, list[tuple[bytes, bytes]]] = collections.defaultdict(list)
+    for street in sorted(global_streets):
+        spellings[street[0]].append(street)
+    nearest_link: dict[tuple[bytes, bytes], NearestPoint] = {}
+    # Per (street, link_id): (lat, lon, {house number: Counter[postcode]})
+    hn_by_link: dict[tuple[tuple[bytes, bytes], int], tuple[float, float, dict[int, collections.Counter]]] = {}
+    street_postcodes: dict[tuple[bytes, bytes], collections.Counter[bytes]] = collections.defaultdict(collections.Counter)
     for addr in getattr(dataset, "addresses", ()):
-        kych = _to_search_key(addr.street, max_len=48)
-        if not kych:
-            continue
+        street = _street_name_key(addr.street)
         nums = _parse_housenumbers(addr.housenumber)
-        if not nums:
+        if not street or not nums:
             continue
-        cands = links_by_street.get(kych)
-        squeeze = math.cos(math.radians(addr.lat))
-        if cands:
-            if kych not in nearest_link:
-                nearest_link[kych] = NearestPoint([(c[2], c[1]) for c in cands])
-            best_lid, best_lon, best_lat = cands[nearest_link[kych].find(addr.lat, addr.lon, squeeze)]
-        elif links and kych in known_streets:  # closed to cars: lead to the nearest open road
-            best_lid, best_lat, best_lon = resolve_link(addr.lat, addr.lon)
-        else:
-            continue
-        if (addr.lat - best_lat) ** 2 + ((addr.lon - best_lon) * squeeze) ** 2 > 0.025 * 0.025:
-            continue
-        plz = _normalize_postcode(addr.postcode)
-        if plz:
-            street_postcodes[kych][plz] += 1
-        agg = global_hn_by_link.get((kych, best_lid))
-        lo_n, hi_n = min(nums), max(nums)
-        if agg is None:
-            pc_cnt = collections.Counter([plz] if plz else [])
-            global_hn_by_link[(kych, best_lid)] = [lo_n, hi_n, best_lat, best_lon, pc_cnt]
-        else:
-            if lo_n < agg[0]:
-                agg[0] = lo_n
-            if hi_n > agg[1]:
-                agg[1] = hi_n
+        # The address may spell the street without its accents, or the other way round
+        for street in [street] if street in global_streets else spellings.get(street[0], ()):
+            squeeze = math.cos(math.radians(addr.lat))
+            line = line_points.get(street)
+            if line:
+                if street not in nearest_link:
+                    nearest_link[street] = NearestPoint([p[:2] for p in line])
+                lat, lon, row = line[nearest_link[street].find(addr.lat, addr.lon, squeeze)]
+            if line and (addr.lat - lat) ** 2 + ((addr.lon - lon) * squeeze) ** 2 <= 0.003 * 0.003:
+                best_lid, best_lon, best_lat = links_by_street[street][row]
+            elif links:  # closed to cars here (the name may exist elsewhere): lead to the nearest open road
+                best_lid, best_lat, best_lon = resolve_link(addr.lat, addr.lon)
+            else:
+                continue
+            if (addr.lat - best_lat) ** 2 + ((addr.lon - best_lon) * squeeze) ** 2 > 0.025 * 0.025:
+                continue
+            plz = _normalize_postcode(addr.postcode)
+            numbers = hn_by_link.setdefault((street, best_lid), (best_lat, best_lon, {}))[2]
+            for num in nums:
+                numbers.setdefault(num, collections.Counter())[plz] += 1
             if plz:
-                agg[4][plz] += 1
+                street_postcodes[street][plz] += 1
 
-    # Organize matched house-number link ranges globally and per city
-    global_hn_ranges: dict[bytes, list[tuple[int, float, float, bytes | None, int, int]]] = collections.defaultdict(list)
-    city_hn_ranges: dict[tuple[int, bytes], list[tuple[int, float, float, bytes | None, int, int]]] = collections.defaultdict(list)
-    for (kych, lid), (lo_n, hi_n, l_lat, l_lon, pc_cnt) in global_hn_by_link.items():
-        plz = pc_cnt.most_common(1)[0][0] if pc_cnt else (
-            street_postcodes[kych].most_common(1)[0][0] if street_postcodes[kych] else None
-        )
-        item = (lid, l_lat, l_lon, plz, lo_n, hi_n)
-        global_hn_ranges[kych].append(item)
-        for c in finder.at(l_lat, l_lon):
-            city_hn_ranges[(c[0], kych)].append(item)
+    # The links that every city offers for a number; a city that has numbers of a street also lists the street
+    offers: dict[tuple[int, tuple[bytes, bytes]], dict[int, list[int]]] = collections.defaultdict(dict)
+    city_postcodes: dict[int, collections.Counter] = collections.defaultdict(collections.Counter)
+    for (street, lid), (l_lat, l_lon, numbers) in hn_by_link.items():
+        for i, c in enumerate(finder.at(l_lat, l_lon)):
+            city_streets[c[0]].setdefault(street, (l_lat, l_lon, c[5]))
+            for num, found in numbers.items():
+                offers[(c[0], street)].setdefault(num, []).append(lid)
+                if i == 0:
+                    city_postcodes[c[0]].update(found)
+
+    # A town also lists the streets of the villages around it. Where two streets of one name have the same number,
+    # the one with a postcode of the town counts, then the one closer to its centre.
+    centre = {c[0]: (c[3], c[4]) for c in cities}
+    city_hn_ranges: dict[tuple[int, tuple[bytes, bytes]], list[tuple[int, float, float, bytes | None, int, int]]] = {}
+    for (c_idx, street), by_number in offers.items():
+        lat0, lon0 = centre[c_idx]
+        squeeze = math.cos(math.radians(lat0))
+        own = city_postcodes[c_idx]
+        own_plz = {plz for plz, n in own.items() if plz and n >= MIN_POSTCODE_SHARE * own.total()}
+
+        def rank(lid: int, num: int) -> tuple:
+            l_lat, l_lon, numbers = hn_by_link[(street, lid)]
+            away = (l_lat - lat0) ** 2 + ((l_lon - lon0) * squeeze) ** 2
+            return own_plz.isdisjoint(numbers[num]), away, lid
+
+        link_of = {num: min(lids, key=lambda lid: rank(lid, num)) for num, lids in by_number.items()}
+        ranges = city_hn_ranges[(c_idx, street)] = []
+        for lo, hi, lid in _number_ranges(link_of):
+            l_lat, l_lon, numbers = hn_by_link[(street, lid)]
+            plzs = collections.Counter()
+            for num, found in numbers.items():
+                if lo <= num <= hi and num % 2 == lo % 2:
+                    plzs.update({plz: n for plz, n in found.items() if plz})
+            best = (plzs or street_postcodes[street]).most_common(1)
+            ranges.append((lid, l_lat, l_lon, best[0][0] if best else None, lo, hi))
 
     # Build SRT1 (ADDRESS RANGE) records: 20 B bare or 28/32/34 B with OSM house-number ranges
     raw_srt1_recs: list[bytes] = []
@@ -871,7 +991,6 @@ def build_sadsr_idx(
     hn_range_count = 0
 
     def _emit_street_srt1(
-        kych: bytes,
         arcd: int,
         fallback_lat: float,
         fallback_lon: float,
@@ -880,9 +999,7 @@ def build_sadsr_idx(
         nonlocal srt1_cur_w, hn_range_count
         first_w = srt1_cur_w
         if hn_list:
-            # Sort by (lo, hi, link_id) and cap at 255 records per street (8-bit RPCN safe)
-            sorted_hns = sorted(hn_list, key=lambda x: (x[4], x[5], x[0]))[:255]
-            for idx, (lid, l_lat, l_lon, plz, lo_n, hi_n) in enumerate(sorted_hns):
+            for idx, (lid, l_lat, l_lon, plz, lo_n, hi_n) in enumerate(hn_list):
                 rec = build_srt1_record(
                     primary=(idx == 0),
                     arcd=arcd,
@@ -896,7 +1013,7 @@ def build_sadsr_idx(
                 raw_srt1_recs.append(rec)
                 srt1_cur_w += len(rec) // 2
                 hn_range_count += 1
-            return first_w, len(sorted_hns)
+            return first_w, len(hn_list)
 
         link_id, s_lat, s_lon = resolve_link(fallback_lat, fallback_lon)
         rec = build_srt1_record(primary=True, arcd=arcd, lat=s_lat, lon=s_lon, link_id=link_id)
@@ -904,14 +1021,27 @@ def build_sadsr_idx(
         srt1_cur_w += len(rec) // 2
         return first_w, 1
 
+    # The records of a street stand together, one group per city with a primary record each: without a city the
+    # unit asks which one is meant. A city's street list points at its own group.
+    street_cities: dict[tuple[bytes, bytes], list[int]] = collections.defaultdict(list)
+    for c_idx in city_streets:
+        for street in city_streets[c_idx]:
+            street_cities[street].append(c_idx)
+    arcds = {c[0]: c[5] for c in cities}
+    srt1_of: dict[tuple[int, tuple[bytes, bytes]], tuple[int, int]] = {}
     global_items: list[tuple[bytes, bytes, int, int, int]] = []
-    for stid, ((kych, disp), (rlat, rlon, arcd)) in enumerate(sorted(global_streets.items()), 1):
-        rpst_w, rpcn = _emit_street_srt1(kych, arcd, rlat, rlon, global_hn_ranges.get(kych, []))
-        global_items.append((kych, disp, stid, rpst_w, rpcn))
+    for street, stid in stids.items():
+        rpst_w, rpcn = srt1_cur_w, 0
+        for c_idx in sorted(street_cities[street]):
+            rlat, rlon, _a = city_streets[c_idx][street]
+            part = _emit_street_srt1(arcds[c_idx], rlat, rlon, city_hn_ranges.get((c_idx, street), []))
+            srt1_of[(c_idx, street)] = part
+            rpcn += part[1]
+        global_items.append((*street, stid, rpst_w, rpcn))
 
     # Fallback dummy street if dataset has no named roads
     if not global_items:
-        rpst_w, rpcn = _emit_street_srt1(b"STRASSE", cities[0][5], cities[0][3], cities[0][4], [])
+        rpst_w, rpcn = _emit_street_srt1(cities[0][5], cities[0][3], cities[0][4], [])
         global_items.append((b"STRASSE", b"STRASSE", 1, rpst_w, rpcn))
 
     # Per-city street records for SRHA_extra (STREET ADDRESS / CITY)
@@ -920,21 +1050,20 @@ def build_sadsr_idx(
     city_trie_offs_w: list[int] = []
     cur_extra_recs_w = 0
     cur_extra_trie_w = 0
+    extra_max_w = 0
     total_city_street_recs = 0
 
     for c_idx, _ck, _cd, clat, clon, arcd in cities:
         st_dict = city_streets[c_idx]
         if not st_dict:
-            rpst_w, rpcn = _emit_street_srt1(b"ZENTRUM", arcd, clat, clon, [])
+            rpst_w, rpcn = _emit_street_srt1(arcd, clat, clon, [])
             c_items = [(b"ZENTRUM", b"ZENTRUM", len(stids) + 1, rpst_w, rpcn)]
         else:
-            c_items = []
-            for (kych, disp), (rlat, rlon, _a) in sorted(st_dict.items()):
-                rpst_w, rpcn = _emit_street_srt1(kych, arcd, rlat, rlon, city_hn_ranges.get((c_idx, kych), []))
-                c_items.append((kych, disp, stids[(kych, disp)], rpst_w, rpcn))
+            c_items = [(*street, stids[street], *srt1_of[(c_idx, street)]) for street in sorted(st_dict)]
 
-        rec_bytes, offs_w, c_max_w = _pack_street_records(c_items)
-        trie_items = [(it[0], cur_extra_recs_w + offs_w[i]) for i, it in enumerate(c_items)]
+        rec_bytes, street_keys, c_max_w = _pack_street_records(c_items)
+        extra_max_w = max(extra_max_w, c_max_w)
+        trie_items = [(key, cur_extra_recs_w + off, stid) for key, off, stid in street_keys]
         trie_bytes, _, _ = _build_flat_or_1level_trie(
             trie_items,
             base_word_off=cur_extra_recs_w,
@@ -947,7 +1076,7 @@ def build_sadsr_idx(
         city_street_blocks.append(rec_bytes)
         cur_extra_trie_w += len(trie_bytes) // 2
         cur_extra_recs_w += len(rec_bytes) // 2
-        total_city_street_recs += len(c_items)
+        total_city_street_recs += len(street_keys)
 
     # Patch BFRL/NFRL across variable-length SRT1 records
     srt1_buf = bytearray()
@@ -965,48 +1094,46 @@ def build_sadsr_idx(
         srt1_buf.extend(patched)
     srt1_count = n_srt1
 
+    # City lists of the streets that exist in too many cities
+    list_groups: list[list[tuple[bytes, object, bytes]]] = []
+    list_stids: list[int] = []
+    by_idx = {c[0]: c for c in cities}
+    for street, stid in stids.items():
+        if len(street_cities[street]) <= MAX_INLINE_CITIES:
+            continue
+        list_stids.append(stid)
+        group = []
+        for c_idx in street_cities[street]:
+            _i, c_key, c_disp, clat, clon, arcd = by_idx[c_idx]
+            target = struct.pack(">IBII", stid, 0x51, *srt1_of[(c_idx, street)])
+            for key, fgfz, _name in name_variants(c_key, c_disp):
+                body = bytes([fgfz]) + _encode_s24_rlxy(clat, clon) + struct.pack(">I", arcd)
+                body += bytes([len(key)]) + key + bytes([len(c_disp)]) + c_disp + target
+                group.append((key, c_idx, body))
+        list_groups.append(group)
+    city_lists: dict[int, tuple[int, int]] = {}
+    if list_groups:
+        list_section, list_roots = name_section(b"SRAL", "STREET ADDRESS", list_groups, _city_list_desc())
+        city_lists = {
+            stid: (root[0], len({entry for _k, entry, _b in group}))
+            for stid, root, group in zip(list_stids, list_roots, list_groups)
+        }
+
     # Pack SRMX (global streets)
-    srmx_recs, srmx_offs_w, srmx_max_w = _pack_street_records(global_items)
+    srmx_recs, srmx_keys, srmx_max_w = _pack_street_records(global_items, city_lists)
     srmx_trie, srmx_root_w, srmx_root_seln = _build_flat_or_1level_trie(
-        [(it[0], srmx_offs_w[i]) for i, it in enumerate(global_items)],
+        srmx_keys,
         base_word_off=0,
         threshold=40,
     )
 
     # Pack SRHA (cities)
-    srha_raw_recs: list[bytes] = []
-    for c_idx, kych, disp, clat, clon, arcd in cities:
-        same = kych == disp
-        fgfz = 0x80 if same else 0x00
-        stfg = b"\x27\x00" if same else b"\x37\x00"
-        body = bytearray(
-            b"ARCD"
-            + struct.pack(">IB", arcd, fgfz)
-            + bytes([len(kych)])
-            + kych
-            + stfg
-            + struct.pack(">BI", 0x41, city_trie_offs_w[c_idx])
-        )
-        if not same:
-            body.extend(bytes([len(disp)]) + disp)
-        body.extend(_encode_s24_rlxy(clat, clon))
-        if len(body) % 2:
-            body.append(0)
-        srha_raw_recs.append(bytes(body))
-
-    srha_lengths = [(len(b) + 2) // 2 for b in srha_raw_recs]
-    srha_recs_buf = bytearray()
-    srha_offs_w: list[int] = []
-    for i, body in enumerate(srha_raw_recs):
-        srha_offs_w.append(len(srha_recs_buf) // 2)
-        bfrl = srha_lengths[i - 1] if i > 0 else 0
-        nfrl = srha_lengths[i] if i < len(srha_raw_recs) - 1 else 0
-        srha_recs_buf.extend(bytes([bfrl, nfrl]))
-        srha_recs_buf.extend(body)
-    srha_recs = bytes(srha_recs_buf)
-    srha_max_w = max(srha_lengths)
+    srha_rows = sorted(
+        (key, c[0], body) for c in cities for key, body in city_records(c, b"\x41", [city_trie_offs_w[c[0]]])
+    )
+    srha_recs, srha_offs_w, srha_max_w = pack_linked_records([body for _k, _c, body in srha_rows])
     srha_trie, srha_root_w, srha_root_seln = _build_flat_or_1level_trie(
-        [(cities[i][1], srha_offs_w[i]) for i in range(len(cities))],
+        [(key, off, c_idx) for (key, c_idx, _b), off in zip(srha_rows, srha_offs_w)],
         base_word_off=0,
         threshold=40,
     )
@@ -1089,6 +1216,9 @@ def build_sadsr_idx(
     srt1_desc_off = srt1_dfsr_off + 16 + srt1_sr_len
     srt1_recs_off = srt1_desc_off + len(srt1_desc)
 
+    lists_w = (srt1_recs_off + len(srt1_buf)) // 2
+    srmx_recs, _keys, _max_w = _pack_street_records(global_items, city_lists, lists_w)  # same length, now with the offset
+
     # Build top DFSR + SRMX + SRHA
     srmx_hdr = _build_srmx_header(
         b"SRMX",
@@ -1104,7 +1234,7 @@ def build_sadsr_idx(
         len(srmx_desc) // 2,
         len(srmx_recs) // 2,
         srmx_max_w,
-        len(global_items),
+        len(srmx_keys),
         (0x3F, 0x4A, 0x55, 0x60, 0x5D, 0x6B),
         root_seln=srmx_root_seln,
     ).ljust(top_stride, b"\x00")
@@ -1122,7 +1252,7 @@ def build_sadsr_idx(
         len(srha_desc) // 2,
         len(srha_recs) // 2,
         srha_max_w,
-        len(cities),
+        len(srha_rows),
         (0x3A, 0x45, 0x50, 0x5B, 0x82, 0x66),
         root_seln=srha_root_seln,
     ).ljust(top_stride, b"\x00")
@@ -1157,7 +1287,7 @@ def build_sadsr_idx(
         7,
         len(srmx_desc) // 2,
         cur_extra_recs_w,
-        0x28,
+        extra_max_w,
         total_city_street_recs,
         (0x43, 0x4E, 0x59, 0x64, 0x5D, 0x6F),
     )
@@ -1197,6 +1327,8 @@ def build_sadsr_idx(
     out.extend(srt1_desc)
     assert len(out) == srt1_recs_off
     out.extend(srt1_buf)
+    if list_groups:
+        out.extend(build_dfsr([list_section], lists_w, rel_path, [(srt1_dfsr_off // 2, (16 + srt1_sr_len) // 2)]))
 
     return bytes(out), len(cities), len(global_items), total_city_street_recs, hn_range_count, [c[2] for c in cities]
 
@@ -1286,8 +1418,19 @@ def pack_linked_records(bodies: list[bytes]) -> tuple[bytes, list[int], int]:
     return bytes(out), offs, max(lengths, default=0)
 
 
-def pack_name_groups(groups: list[list[tuple[bytes, bytes]]]) -> tuple[bytes, bytes, list[tuple[int, int, int]], int]:
-    """Pack groups of (search key, record body), each sorted by key, into one trie and one record blob.
+def city_records(city, kinds: bytes, offsets: list[int]) -> list[tuple[bytes, bytes]]:
+    """SRHA entries of one city as (search key, record body); ``kinds``/``offsets`` are its pointers, if any."""
+    _idx, kych, disp, lat, lon, arcd = city
+    out = []
+    for key, fgfz, name in name_variants(kych, disp):
+        body = b"ARCD" + struct.pack(">IB", arcd, fgfz) + bytes([len(key)]) + key
+        body += bytes([0x20 | (0x10 if name else 0) | (0x07 if kinds else 0), 0])
+        out.append((key, body + kinds + _u32s(*offsets) + name + _encode_s24_rlxy(lat, lon)))
+    return out
+
+
+def pack_name_groups(groups: list[list[tuple[bytes, object, bytes]]]) -> tuple[bytes, bytes, list[tuple[int, int, int]], int]:
+    """Pack groups of (search key, entry, record body) into one trie and one record blob.
 
     Returns (trie, records, per-group (trie word offset, root words, SELN), longest record).
     """
@@ -1295,10 +1438,11 @@ def pack_name_groups(groups: list[list[tuple[bytes, bytes]]]) -> tuple[bytes, by
     roots: list[tuple[int, int, int]] = []
     longest = 0
     for grp in groups:
-        data, offs, max_w = pack_linked_records([body for _k, body in grp])
+        grp = sorted(grp)
+        data, offs, max_w = pack_linked_records([body for _k, _e, body in grp])
         base, trie_w = len(recs) // 2, len(tries) // 2
         trie, root_w, seln = _build_flat_or_1level_trie(
-            [(k, base + o) for (k, _b), o in zip(grp, offs)], base_word_off=base, trie_base_w=trie_w
+            [(k, base + o, e) for (k, e, _b), o in zip(grp, offs)], base_word_off=base, trie_base_w=trie_w
         )
         roots.append((trie_w, root_w, seln))
         tries += trie
@@ -1307,7 +1451,7 @@ def pack_name_groups(groups: list[list[tuple[bytes, bytes]]]) -> tuple[bytes, by
     return bytes(tries), bytes(recs), roots, longest
 
 
-def name_section(tag: bytes, title: str, groups: list[list[tuple[bytes, bytes]]], rec_desc: bytes, poig: int = 0):
+def name_section(tag: bytes, title: str, groups: list[list[tuple[bytes, object, bytes]]], rec_desc: bytes, poig: int = 0):
     """KBA2 section over name groups; returns (section, per-group (trie word offset, root words, SELN))."""
     trie, recs, roots, longest = pack_name_groups(groups)
     root = (7, 4, roots[0][1], roots[0][2], 0)
@@ -1342,6 +1486,7 @@ def _merge_close_points(pts: set[tuple[float, float]], radius_m: float = 40.0) -
     return kept
 
 
+@functools.lru_cache(maxsize=1 << 16)  # every house number asks for its street again
 def _street_name_key(name: str | None) -> tuple[bytes, bytes] | None:
     if not name:
         return None
@@ -1392,17 +1537,16 @@ def build_intersection_files(
 
     points: dict[tuple[float, float], int] = {}  # point -> row in ITSDT
     order = sorted(table)
-    groups: list[list[tuple[bytes, bytes]]] = []
+    groups: list[list[tuple[bytes, object, bytes]]] = []
     for key in order:
         grp = []
         for (kych, disp), pts in sorted(table[key].items()):
-            same = kych == disp
-            body = bytes([0x33 if same else 0x3B, 0x80 if same else 0x00, len(kych)]) + kych
-            if not same:
-                body += bytes([len(disp)]) + disp
             # One record per point: the firmware ignores a selection whose POIC is not 1
             for pt in _merge_close_points(pts):
-                grp.append((kych, body + struct.pack(">IH", 5 * points.setdefault(pt, len(points)), 1)))
+                row = points.setdefault(pt, len(points))
+                for name_key, fgfz, name in name_variants(kych, disp):
+                    body = bytes([0x3B if name else 0x33, fgfz, len(name_key)]) + name_key + name
+                    grp.append((name_key, (disp, row), body + struct.pack(">IH", 5 * row, 1)))
         groups.append(grp)
 
     ulub = [("BFRL", "FDRLUB", 1), ("NFRL", "FDRLUB", 1)]

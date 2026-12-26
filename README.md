@@ -2,7 +2,7 @@
 
 [English](README.md) | [Deutsch](README.de.md)
 
-![Version 0.0.5b (Alpha)](https://img.shields.io/badge/version-0.0.5b%20(Alpha)-red)
+![Version 0.0.6a (Alpha)](https://img.shields.io/badge/version-0.0.6a%20(Alpha)-red)
 [![CI](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml)
 [![Release](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
@@ -26,11 +26,13 @@ On-screen menus and controls belong to that firmware and its rights holders.*
 > `v0.0.3b` passed a **live real-car road test on an Audi RNS-E 193** (`pcbbc 0310` firmware, SD Slot 2 `0x96`):
 > 2D/3D maps, search, routing, roundabout exit announcements, one-way icons, 3–4 s rerouting, clean zoomed-out
 > overview labels, and **spoken `VOICEDAT.KWI` voice guidance over car speakers** all worked.
-> **`v0.0.5b` (Alpha)** adds **on-screen speed-limit signs** directly from OpenStreetMap (`maxspeed`,
-> `maxspeed:forward` / `:backward`, `none` / `DE:motorway` → red-bordered numeric signs + blue German `130`
-> advisory sign via the MultiLink trailer and generated `SPW.CFG`), fixes **stale saved NVRAM destinations
-> after map updates** by deriving a content-hashed `DATA VERSION` per build, and includes the `v0.0.4a`
-> routing & guidance fixes (real-car verified: straight-on spam eliminated!).
+> **`v0.0.6a` (Alpha)** completes a full ground-truth QA audit (40 bidirectional routes & 20 city pairs
+> cross-checked against live OSRM and the emulator, 249 unit/regression tests): fixes accented/umlaut names in
+> every `LISTE` view (0 blank rows), restores all towns without POIs to city search (+2,127 towns in RLP), adds
+> statewide street-search city disambiguation (`SRAL`), eliminates long-distance "route not found" rejections &
+> +65% L8 detours, restores federal roads/shields/city labels at 7–15 km zoom, sharpens house-number accuracy,
+> keeps street names in dense-city turn boxes, and adds a deterministic Windows-safe MBR disk signature — on top
+> of on-screen speed-limit signs and content-hashed `DATA VERSION` for saved address-book destinations.
 > Use at your own risk and do **not** modify the unit's firmware.
 
 If you own an RNS-E 193 and want to try a disc, please
@@ -61,7 +63,7 @@ Failures are as useful as successes. Read [hardware testing](docs/HARDWARE_TESTI
 | 2D and 3D birdview with calibrated, collision-filtered place and street names | ✅ |
 | Yellow and blue road shields (`VERPARA`), turn & roundabout boxes (`EXPCTVGA` / `PCTVGA`), and on-screen speed-limit signs (`SPW.CFG` + MultiLink limits) | ✅ |
 | Live driving map-matching, junction zoom, continuation-aware maneuvers, and Level 0/2/4/6/8 multi-region routing (`maxspeed`, one-way, roundabouts, car access filtering) | ✅ |
-| Search: city, street, house number, intersection (OEM-compatible `ZONESEL` country zone IDs) | ✅ |
+| Search: city, street, house number, intersection (OEM-compatible `ZONESEL` IDs, umlauts/accents in `LISTE`, `SRAL` city disambiguation) | ✅ |
 | Quality-filtered POIs: nearby, in a city, by name | ✅ |
 | 8 European countries: DE/AT/CH/LI verified; FR/NL/BE/LU codes derived | ✅ |
 | `05.CMP` `EXPBPE` compression (about 50% smaller) | ✅ |

@@ -2,7 +2,7 @@
 
 [English](README.md) | [Deutsch](README.de.md)
 
-![Version 0.0.5b (Alpha)](https://img.shields.io/badge/version-0.0.5b%20(Alpha)-red)
+![Version 0.0.6a (Alpha)](https://img.shields.io/badge/version-0.0.6a%20(Alpha)-red)
 [![CI](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml)
 [![Release](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
@@ -26,11 +26,12 @@ Menüs und Bedienelemente gehören zu dieser Firmware und ihren Rechteinhabern.*
 > `v0.0.3b` hat die **Live-Testfahrt auf einem echten Audi RNS-E 193** (`pcbbc 0310`, SD-Slot 2 `0x96`) bestanden:
 > 2D/3D-Karte, Zielsuche, Routing, Kreisverkehr-Ausfahrtsansagen, Einbahn-Symbole, 3–4-s-Rerouting, saubere
 > Übersichtskarte und **gesprochene `VOICEDAT.KWI`-Sprachausgabe über die Autolautsprecher** liefen stabil.
-> **`v0.0.5b` (Alpha)** ergänzt **Tempolimit-Schilder direkt auf der Karte** aus OpenStreetMap (`maxspeed`,
-> `maxspeed:forward` / `:backward`, `none` / `DE:motorway` → rot umrandete Zahlenschilder + blaues `130`-Schild
-> Richtgeschwindigkeit über den MultiLink-Trailer und generierte `SPW.CFG`), behebt **veraltete gespeicherte
-> NVRAM-Ziele nach Karten-Updates** über eine inhaltsabhängige `DATA VERSION` je Build und enthält die im Auto
-> bestätigten `v0.0.4a`-Fixes (kein Geradeaus-Manöver-Spam mehr!).
+> **`v0.0.6a` (Alpha)** schließt ein komplettes Ground-Truth-QA-Audit ab (40 bidirektionale Strecken & 20
+> Städtepaare gegen Live-OSRM und Emulator geprüft, 249 Tests): behebt Umlaute/Akzente/ß in allen `LISTE`-Ansichten
+> (0 Leerzeilen), macht alle Orte ohne POI wieder suchbar (+2.127 Orte in RLP), ergänzt landesweite Ortsauswahl bei
+> Straßensuche (`SRAL`), beseitigt „Route nicht gefunden“ & +65-%-Umwege auf Langstrecken, bringt Bundesstraßen,
+> Schilder und Ortsnamen ab 7–15 km zurück, verbessert Hausnummern & Straßennamen in dichten Innenstädten und setzt
+> eine eindeutige MBR-Signatur — zusätzlich zu Tempolimit-Schildern und inhaltsbasierter `DATA VERSION` für das Adressbuch.
 > Nutzung auf eigenes Risiko, die Gerätefirmware **nicht** verändern.
 
 Du hast ein RNS-E 193 und willst eine Disc ausprobieren? Dann
@@ -62,7 +63,7 @@ oder kopiere diese Tabelle:
 | 2D und 3D (Vogelperspektive) mit kalibrierten, kollisionsgefilterten Orts- und Straßennamen | ✅ |
 | Gelbe/blaue Straßenschilder (`VERPARA`), Abbiege-/Kreisverkehr-Symbole (`EXPCTVGA` / `PCTVGA`) und Tempolimit-Schilder (`SPW.CFG` + MultiLink-Limits) | ✅ |
 | Live-Map-Matching, Kreuzungszoom, saubere Fortsetzungs-Manöver und Level-0/2/4/6/8-Routing (`maxspeed`, Einbahn, Kreisverkehre, Pkw-Zugangsfilter) | ✅ |
-| Suche: Ort, Straße, Hausnummer, Kreuzung (OEM-kompatible `ZONESEL`-Zonen-IDs) | ✅ |
+| Suche: Ort, Straße, Hausnummer, Kreuzung (OEM-`ZONESEL`-IDs, Umlaute/Akzente in `LISTE`, `SRAL`-Ortsauswahl) | ✅ |
 | Qualitätsgefilterte Sonderziele: Nähe, im Ort, per Name | ✅ |
 | 8 europäische Länder: DE/AT/CH/LI geprüft; Codes für FR/NL/BE/LU abgeleitet | ✅ |
 | `05.CMP`-`EXPBPE`-Kompression (etwa 50 % kleiner) | ✅ |

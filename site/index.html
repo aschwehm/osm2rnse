@@ -56,7 +56,7 @@
   <aside class="plate" aria-labelledby="rel-title">
     <div class="plate-head"><h2 id="rel-title"><span class="dot" aria-hidden="true"></span><span lang="en">Latest Release</span><span lang="de">Neueste Version</span><span id="rel-live" hidden> · Live</span></h2><span class="micro">Alpha</span></div>
     <dl>
-      <div><dt>Tag</dt><dd id="rel-tag">v0.0.5b</dd></div>
+      <div><dt>Tag</dt><dd id="rel-tag">v0.0.6a</dd></div>
       <div><dt><span lang="en">Published</span><span lang="de">Veröffentlicht</span></dt><dd id="rel-date"><span lang="en">see releases</span><span lang="de">siehe Releases</span></dd></div>
     </dl>
     <ul class="downloads">
@@ -77,7 +77,7 @@
 <li class="ok"><b aria-hidden="true"></b><span><span lang="en">2D and 3D birdview with calibrated, collision-filtered place and street names</span><span lang="de">2D- und 3D-Ansicht mit kalibrierten, kollisionsgefilterten Orts- und Straßennamen</span></span></li>
 <li class="ok"><b aria-hidden="true"></b><span><span lang="en">Road shields (VERPARA), turn &amp; roundabout boxes (EXPCTVGA / PCTVGA), and on-screen speed-limit signs (SPW.CFG + MultiLink limits)</span><span lang="de">Straßenschilder (VERPARA), Abbiege-/Kreisverkehr-Boxen (EXPCTVGA / PCTVGA) und Tempolimit-Schilder (SPW.CFG + MultiLink-Limits)</span></span></li>
 <li class="ok"><b aria-hidden="true"></b><span><span lang="en">Live map-matching, junction zoom, and Level 0/2/4/6/8 routing (maxspeed, one-way, roundabouts, car access filter)</span><span lang="de">Live-Map-Matching, Kreuzungszoom und Level-0/2/4/6/8-Routing (maxspeed, Einbahn, Kreisverkehre, Pkw-Zugangsfilter)</span></span></li>
-<li class="ok"><b aria-hidden="true"></b><span><span lang="en">City, street, house number and intersection search (OEM-compatible ZONESEL country IDs)</span><span lang="de">Suche nach Ort, Straße, Hausnummer und Kreuzung (OEM-kompatible ZONESEL-Länder-IDs)</span></span></li>
+<li class="ok"><b aria-hidden="true"></b><span><span lang="en">City, street, house number and intersection search (OEM ZONESEL IDs, umlauts/accents in LISTE, SRAL city disambiguation)</span><span lang="de">Suche nach Ort, Straße, Hausnummer und Kreuzung (OEM-ZONESEL-IDs, Umlaute/Akzente in LISTE, SRAL-Ortsauswahl)</span></span></li>
 <li class="ok"><b aria-hidden="true"></b><span><span lang="en">Quality-filtered POIs: nearby, in a city, by name</span><span lang="de">Qualitätsgefilterte Sonderziele: Nähe, im Ort, per Name</span></span></li>
 <li class="ok"><b aria-hidden="true"></b><span><span lang="en">8 European countries: DE/AT/CH/LI verified; FR/NL/BE/LU derived</span><span lang="de">8 europäische Länder: DE/AT/CH/LI geprüft; FR/NL/BE/LU abgeleitet</span></span></li>
 <li class="ok"><b aria-hidden="true"></b><span><span lang="en">05.CMP EXPBPE compression, about 50% smaller</span><span lang="de">05.CMP-EXPBPE-Kompression, etwa 50 % kleiner</span></span></li>
@@ -128,7 +128,7 @@
   <header class="sec-head"><span class="num">03</span><h2 id="testing-title"><span lang="en">Real-hardware testers wanted</span><span lang="de">Tester mit echter Hardware gesucht</span></h2></header>
   <div class="deck">
     <div>
-      <p><span lang="en">Real-car road tests on an RNS-E 193 (SD Slot 2, pcbbc 0310) already verified live turn-by-turn guidance, clean maneuvers without straight-on spam, roundabouts, rerouting, and voice audio, and shaped v0.0.5b (speed-limit signs &amp; content-hashed map version for saved destinations). More SD and DVD reports decide what gets refined next. Failures count.</span><span lang="de">Echte Testfahrten auf einem RNS-E 193 (SD-Slot 2, pcbbc 0310) haben Live-Zielführung, saubere Manöver ohne Geradeaus-Spam, Kreisverkehre, Rerouting und Sprachausgabe bereits bestätigt und v0.0.5b geprägt (Tempolimit-Schilder &amp; inhaltsabhängige Kartenversion für gespeicherte Ziele). Weitere SD- und DVD-Berichte entscheiden über die nächsten Schritte. Auch Fehlschläge zählen.</span></p>
+      <p><span lang="en">Real-car road tests on an RNS-E 193 (SD Slot 2, pcbbc 0310) plus a full 40-route live-OSRM &amp; emulator QA pass shaped v0.0.6a (umlauts in LISTE, 20/20 long-distance city routes, 7–15 km federal roads &amp; shields, speed-limit signs, and content-hashed map version). More SD and DVD reports decide what gets refined next. Failures count.</span><span lang="de">Echte Testfahrten auf einem RNS-E 193 (SD-Slot 2, pcbbc 0310) sowie ein vollständiger 40-Strecken-OSRM- &amp; Emulator-QA-Lauf haben v0.0.6a geprägt (Umlaute in LISTE, 20/20 Langstrecken-Städtepaare, Bundesstraßen/Schilder ab 7–15 km, Tempolimit-Schilder &amp; inhaltsbasierte Kartenversion). Weitere SD- und DVD-Berichte entscheiden über die nächsten Schritte. Auch Fehlschläge zählen.</span></p>
       <ul class="safety">
         <li><span lang="en">At your own risk; never modify the firmware.</span><span lang="de">Auf eigenes Risiko; die Firmware nie verändern.</span></li>
         <li><span lang="en">Test while parked and keep your original media.</span><span lang="de">Im Stand testen und das Originalmedium aufheben.</span></li>

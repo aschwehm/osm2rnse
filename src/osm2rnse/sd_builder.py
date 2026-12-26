@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import shutil
 import struct
 import sys
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Literal, get_args
@@ -25,6 +25,7 @@ FAT32_AUTO_MB = 512
 CARD_GB_CHOICES = (4, 8, 16, 32)
 CARD_MARGIN = 0.02  # real cards of one nominal size differ in capacity
 FAT32_RESERVED_SECTORS = 32
+DISK_SIGNATURE_OFFSET = 0x1B8
 
 
 @dataclass(slots=True)
@@ -265,9 +266,15 @@ def build_sd_image(
             dst.write(root_dir)
 
         dst.seek(part2_start_lba * SECTOR_SIZE)
+        signature = zlib.crc32(mbr)
         with iso_path.open("rb") as src:
-            shutil.copyfileobj(src, dst, COPY_CHUNK_BYTES)
+            while chunk := src.read(COPY_CHUNK_BYTES):
+                signature = zlib.crc32(chunk, signature)
+                dst.write(chunk)
 
+        # Windows takes two cards with the same signature for one disk; 0 means that there is none
+        dst.seek(DISK_SIGNATURE_OFFSET)
+        dst.write(struct.pack("<I", signature or 1))
         dst.truncate(image_bytes)
 
     return SdImageStats(

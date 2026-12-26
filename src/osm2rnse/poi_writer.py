@@ -22,11 +22,14 @@ from osm2rnse.index_writer import (
     build_area_chain,
     build_dfsr,
     build_znsadsrc_idx,
+    city_records,
     dfsr_header_words,
     major_cities_of,
     make_link_resolver,
     name_section,
+    name_variants,
     pack_linked_records,
+    to_latin1,
 )
 from osm2rnse.osm_reader import OsmDataset, PoiFeature
 
@@ -275,8 +278,8 @@ def build_poidt_idx(
     pois.sort(key=lambda p: (p["arcd"], p["lat"], p["lon"]))
     rows: list[bytes] = []
     for p in pois:
-        nm = p["name"].encode("latin-1", "replace")[:60]
-        ad = p.get("addr", "").encode("latin-1", "replace")[:60]
+        nm = to_latin1(p["name"])[:60]
+        ad = to_latin1(p.get("addr", ""))[:60]
         tel = p.get("tel", "")
         r = bytearray(_u32(p["arcd"]) + _encode_s24_rlxy(p["lat"], p["lon"]) + bytes([len(nm)]) + nm)
         flags = (4 if ad else 0) | (1 if tel else 0)
@@ -471,20 +474,22 @@ def _poisr_category_desc(n: int) -> bytes:
     )
 
 
-def _poi_name_record(p: dict, arcd: int) -> tuple[bytes, bytes]:
-    """(search key, record body) pointing at the POIDT record of ``p``."""
-    kych, disp = p["kych"], p["disp"]
-    same = kych == disp
-    body = b"\x01" + _u32(arcd) + (b"\x80\x7d\x01\x00" if same else b"\x00\x7d\x03\x00") + _u16(p["ctgy"])
-    body += _encode_s24_rlxy(p["lat"], p["lon"]) + b"\x30" + _u32(p["w"], 1) + bytes([len(kych)]) + kych
-    return kych, body + (b"" if same else bytes([len(disp)]) + disp)
+def _poi_groups(groups: list[list[tuple[dict, int]]]) -> list[list[tuple[bytes, object, bytes]]]:
+    """Name records (search key, entry, body) that point at the POIDT records of the POIs."""
+    out = []
+    for g in groups:
+        rows = []
+        for p, arcd in g:
+            for key, fgfz, name in name_variants(p["kych"], p["disp"]):
+                body = b"\x01" + _u32(arcd) + bytes([fgfz, 0x7D, 3 if name else 1, 0]) + _u16(p["ctgy"])
+                body += _encode_s24_rlxy(p["lat"], p["lon"]) + b"\x30" + _u32(p["w"], 1) + bytes([len(key)]) + key + name
+                rows.append((key, (p["disp"], p["w"]), body))
+        out.append(rows)
+    return out
 
 
-def _poi_groups(groups: list[list[tuple[dict, int]]]) -> list[list[tuple[bytes, bytes]]]:
-    return [
-        [_poi_name_record(p, a) for p, a in sorted(g, key=lambda x: (x[0]["kych"], x[0]["disp"], x[0]["w"]))]
-        for g in groups
-    ]
+def _city_groups(rows: list[tuple[tuple, bytes, list[int]]]) -> list[tuple[bytes, object, bytes]]:
+    return [(key, city[0], body) for city, kinds, offs in rows for key, body in city_records(city, kinds, offs)]
 
 
 def _category_tree(leaves: dict[int, tuple[bytes, list[tuple[int, int]]]], base_w: int) -> tuple[bytes, int, int, int]:
@@ -519,14 +524,6 @@ def _category_tree(leaves: dict[int, tuple[bytes, list[tuple[int, int]]]], base_
         longest = max(longest, m)
     root, m = top(ptr)
     return root + kids, max(longest, m), root_w, len(mains)
-
-
-def _city_record(city, kinds: bytes, offsets: list[int]) -> tuple[bytes, bytes]:
-    _idx, kych, disp, lat, lon, arcd = city
-    same = kych == disp
-    body = b"ARCD" + _u32(arcd) + (b"\x80" if same else b"\x00") + bytes([len(kych)]) + kych
-    body += (b"\x27\x00" if same else b"\x37\x00") + kinds + _u32(*offsets)
-    return kych, body + (b"" if same else bytes([len(disp)]) + disp) + _encode_s24_rlxy(lat, lon)
 
 
 def build_poisr_idx(pois: list[dict], cities: list, own: str, poig: int = 1) -> bytes:
@@ -573,16 +570,18 @@ def build_poisr_idx(pois: list[dict], cities: list, own: str, poig: int = 1) -> 
     l3_city, l3_city_roots = name_section(
         b"SRHA",
         "CITY",
-        [[_city_record(c, b"\x41", [cell[(c[0], g)][0]]) for c in used if (c[0], g) in cell] for g in cats],
+        [_city_groups([(c, b"\x41", [cell[(c[0], g)][0]]) for c in used if (c[0], g) in cell]) for g in cats],
         _srha_data_desc(),
     )
 
     # Level 1: whole zone
     l1, _ = name_section(b"SRMX", title, _poi_groups([[(p, p["arcd"]) for p in pois]]), desc, poig)
+    # "Ort/PLZ" reads this list, not the one in SADSR: a city without POIs belongs in it too, without pointers
+    lists_of = {c[0]: (b"\x44\x12", [r[0], t]) for c, r, t in zip(used, l2_roots, tree_w)}
     l1_city, _ = name_section(
         b"SRHA",
         "CITY",
-        [[_city_record(c, b"\x44\x12", [r[0], t]) for c, r, t in zip(used, l2_roots, tree_w)]],
+        [_city_groups([(c, *lists_of.get(c[0], (b"", []))) for c in cities])],
         _srha_data_desc(2),
     )
     tree, longest, root_w, root_n = _category_tree(
@@ -705,7 +704,7 @@ def build_poi_index_files(
         searchable = [p for p in poi_dicts if p["kych"] and p["country"] == iso]
         own = f"IDX\\POISR{zone:03d}.IDX"
         if searchable:
-            poisr = build_poisr_idx(searchable, cities, own, poig)
+            poisr = build_poisr_idx(searchable, [c for c in cities if home[c[0]] == iso], own, poig)
             files[own.replace("\\", "/")] = poisr
             poisr_size += len(poisr)
         # Every country needs an entry: "Ort/PLZ" does not open for a zone that is missing here

@@ -1174,10 +1174,10 @@ def test_5e_gui_http_server_upload_build_and_download(tmp_path: Path) -> None:
 
 def test_7a_sadsr_trie_base_w_offset() -> None:
     """_build_flat_or_1level_trie adds trie_base_w to NEXT leaf offsets in SRHA_extra."""
-    items = [(f"STREET{i:03d}".encode("ascii"), i * 10) for i in range(45)]
+    items = [(f"STREET{i:03d}".encode("ascii"), i * 10, i) for i in range(45)]
     # Mix initial letters so a 1-level trie is emitted
-    items[0] = (b"ASTREET", 0)
-    items[44] = (b"GSTREET", 440)
+    items[0] = (b"ASTREET", 0, 0)
+    items[44] = (b"GSTREET", 440, 44)
     trie_base_w = 0x120
     trie_bytes, root_words, root_seln = _build_flat_or_1level_trie(
         items, base_word_off=50, threshold=40, trie_base_w=trie_base_w
@@ -1233,14 +1233,14 @@ def test_7b_osm_housenumbers_and_srt1_34b_mixed() -> None:
     p1 = (gx * 4096 + int(round(lx1)), gy * 4096 + int(round(ly1)))
     links = [RoutableLink(link_id=0x10001, points=[p0, p1], rtype=6, oneway=False, name="Main Street")]
     sadsr, _nc, _ns, _nl, hn_cnt, _ = build_sadsr_idx(tiny, links=links)
-    assert hn_cnt >= 2  # global + per-city 34B records
+    assert hn_cnt == 1  # the global street list shares the record of the city
 
     # Verify SRT1 table header has max_w == 17 words (34 B) and valid BFRL/NFRL link words
     i_srt1 = sadsr.find(b"SRT1")
     k1 = sadsr.find(b"KBST", i_srt1)
     k2 = sadsr.find(b"KBST", k1 + 4)
     _dw, _, recs_w, _, max_w, rec_cnt, _, _ = struct.unpack_from(">IIIIIIII", sadsr, k2 + 4)
-    assert max_w == 17 and rec_cnt >= 4
+    assert max_w == 17 and rec_cnt == 2
     off = len(sadsr) - recs_w * 2
     seen_lengths = set()
     prev_w = 0

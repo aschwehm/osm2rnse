@@ -10,8 +10,9 @@ into longer links. A search starts in L2, climbs to the upper levels near the st
 destination, so (**verified**):
 
 - every node in a region needs a directed path up to L4 and back inside the same region (accounting for one-way roads); tertiary roads therefore belong in L4 as well,
-- each upper level must be strongly connected,
-- map parcels must exist on every routing level used.
+- each upper level must be strongly connected, and the top level (L8) should stay a single region whenever possible (up to 6,900 links with no neighbours) to avoid cross-region long-distance detours,
+- rounded coordinates of connected endpoints in slots 7/9 must differ on both axes (zero-length or axis-parallel links on upper levels can trigger a firmware loop near cell boundaries),
+- map parcels must exist on every routing level used and draw the routed major roads (including federal roads at L6/L8).
 
 ## File layout
 

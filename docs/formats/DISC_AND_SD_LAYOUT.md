@@ -90,7 +90,9 @@ omits `PAD.BIN` from the SD ISO so Partition 2 (`0x96`) matches the exact size o
 
 | Offset | Size | Field |
 |---|---|---|
-| 0 | 446 | Zero (no boot code) |
+| 0 | 440 | Zero (no boot code) |
+| 440 | 4 | Non-zero deterministic 32-bit disk signature (avoids Windows volume collisions) |
+| 444 | 2 | Zero |
 | 446 | 16 | Entry 1: type `0x06` (FAT16) or `0x0C` (FAT32 LBA), start 2048, `F` sectors |
 | 462 | 16 | Entry 2: type `0x96`, start `2048+F`, `ceil(iso_bytes / 512)` sectors |
 | 478 | 32 | Zero |
