@@ -5,6 +5,7 @@ from __future__ import annotations
 import multiprocessing
 import os
 import shutil
+import sys
 from array import array
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -112,8 +113,14 @@ class WorkerPool:
 
     def _start(self) -> ProcessPoolExecutor | None:
         if self.workers > 1 and self._executor is None:
-            # Never fork: the GUI runs builds in a thread, and a forked copy of its locks can hang
-            method = "forkserver" if "forkserver" in multiprocessing.get_all_start_methods() else "spawn"
+            # Never fork: the GUI runs builds in a thread, and a forked copy of its locks can hang.
+            # Frozen bundles (AppImage, macOS .app, Windows .exe) and macOS use spawn so freeze_support() works reliably.
+            use_forkserver = (
+                "forkserver" in multiprocessing.get_all_start_methods()
+                and sys.platform != "darwin"
+                and not getattr(sys, "frozen", False)
+            )
+            method = "forkserver" if use_forkserver else "spawn"
             ctx = multiprocessing.get_context(method)
             if method == "forkserver":
                 ctx.set_forkserver_preload(["osm2rnse.kiwi_writer"])

@@ -105,7 +105,11 @@ if (navigator.clipboard) {
 
 /* Latest release; the static HTML stays as fallback. /releases/latest would skip prereleases. */
 const ASSETS = {
-  exe: (name) => name.endsWith(".exe"),
+  exe: (name) => name.endsWith("windows-x64.exe") || (name.endsWith(".exe") && !name.includes("arm64")),
+  "exe-arm64": (name) => name.endsWith("windows-arm64.exe"),
+  "mac-arm64": (name) => name.endsWith("macos-arm64.zip"),
+  "mac-x64": (name) => name.endsWith("macos-x86_64.zip"),
+  appimage: (name) => name.endsWith(".AppImage"),
   whl: (name) => name.endsWith(".whl"),
   src: (name) => name.endsWith(".tar.gz"),
   sums: (name) => name === "SHA256SUMS.txt",
@@ -128,10 +132,12 @@ async function loadRelease() {
   if (release.html_url.startsWith(REPO_URL)) $("rel-link").href = release.html_url;
   for (const [key, matches] of Object.entries(ASSETS)) {
     const asset = release.assets.find((a) => matches(a.name));
-    if (asset?.browser_download_url.startsWith(REPO_URL)) {
-      const link = document.querySelector(`[data-asset="${key}"]`);
+    const link = document.querySelector(`[data-asset="${key}"]`);
+    if (link && asset?.browser_download_url.startsWith(REPO_URL)) {
       link.href = asset.browser_download_url;
       if (asset.size > 0) link.querySelector(".size").dataset.bytes = asset.size;
+      const item = link.closest("li");
+      if (item) item.hidden = false;
     }
   }
   formatSizes();

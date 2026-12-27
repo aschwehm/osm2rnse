@@ -8,29 +8,116 @@ on:
 
 jobs:
   test:
-    name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    name: Test (${{ matrix.label }}, Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - label: linux-x64
+            os: ubuntu-latest
+            arch: x64
             python-version: "3.11"
-          - os: ubuntu-latest
+          - label: linux-x64
+            os: ubuntu-latest
+            arch: x64
             python-version: "3.13"
-          - os: windows-latest
+          - label: windows-x64
+            os: windows-latest
+            arch: x64
+            python-version: "3.12"
+          - label: windows-arm64
+            os: windows-11-arm
+            arch: arm64
+            python-version: "3.12"
+          - label: macos-arm64
+            os: macos-15
+            arch: arm64
+            python-version: "3.12"
+          - label: macos-x86_64
+            os: macos-15-intel
+            arch: x64
             python-version: "3.12"
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python ${{ matrix.python-version }}
+      - name: Set up Python ${{ matrix.python-version }} (${{ matrix.arch }})
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+          architecture: ${{ matrix.arch }}
 
       - name: Install package and test dependencies
         run: python -m pip install --upgrade pip && python -m pip install -e . pytest
 
-      - name: Run unit tests
-        run: pytest -q
+      - name: Verify architecture and run unit tests
+        run: |
+          python -c "import platform, sys; print(sys.platform, platform.machine(), platform.python_version())"
+          pytest -q
+
+  package-smoke:
+    name: Package smoke (${{ matrix.label }})
+    needs: test
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64-appimage
+            os: ubuntu-latest
+            arch: x64
+            kind: linux
+          - label: windows-x64-exe
+            os: windows-latest
+            arch: x64
+            kind: windows
+            expected_pe: "0x8664"
+          - label: windows-arm64-exe
+            os: windows-11-arm
+            arch: arm64
+            kind: windows
+            expected_pe: "0xaa64"
+          - label: macos-arm64-app
+            os: macos-15
+            arch: arm64
+            kind: macos
+            expected_mach: arm64
+          - label: macos-x86_64-app
+            os: macos-15-intel
+            arch: x64
+            kind: macos
+            expected_mach: x86_64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12 (${{ matrix.arch }})
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: ${{ matrix.arch }}
+
+      - name: Build and smoke-check Windows .exe
+        if: matrix.kind == 'windows'
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip pyinstaller
+          .\scripts\build_windows_exe.ps1
+          python -c "import struct; b=open('dist/osm2rnse-gui.exe','rb').read(); off=struct.unpack_from('<I',b,0x3c)[0]; m=struct.unpack_from('<H',b,off+4)[0]; print(hex(m)); assert hex(m)=='${{ matrix.expected_pe }}'"
+
+      - name: Build and smoke-check macOS .app
+        if: matrix.kind == 'macos'
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip pyinstaller
+          ./scripts/build_macos_app.sh
+          file dist/osm2rnse.app/Contents/MacOS/osm2rnse | grep -q "${{ matrix.expected_mach }}"
+
+      - name: Build and smoke-check Linux AppImage
+        if: matrix.kind == 'linux'
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip pyinstaller
+          ./scripts/build_linux_appimage.sh
+          test -x dist/osm2rnse-gui-linux-x86_64.AppImage

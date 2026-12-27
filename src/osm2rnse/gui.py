@@ -1,4 +1,4 @@
-"""Cross-platform zero-dependency browser GUI for osm2rnse (Linux & Windows)."""
+"""Cross-platform zero-dependency browser GUI for osm2rnse (Linux, macOS & Windows)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,9 @@ import multiprocessing
 import os
 import re
 import shutil
+import signal
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -220,6 +222,11 @@ _POWERSHELL_DIALOG = (
 )
 
 
+def _macos_dialog_script(title: str) -> str:
+    safe_title = title.replace("\\", "\\\\").replace('"', '\\"')
+    return f'POSIX path of (choose file with prompt "{safe_title}" of type {{"pbf", "gpkg"}})'
+
+
 def pick_local_file(title: str = "osm2rnse: .osm.pbf / .gpkg") -> str:
     """Let the user pick a file in a native dialog; return its path, or "" if the dialog was closed."""
     attempts: list[Callable[[], str]] = [lambda: _run_tk_dialog(title)]
@@ -227,6 +234,9 @@ def pick_local_file(title: str = "osm2rnse: .osm.pbf / .gpkg") -> str:
         attempts.append(
             lambda: _run_dialog_command(["powershell", "-NoProfile", "-STA", "-Command", _POWERSHELL_DIALOG], 0)
         )
+    elif sys.platform == "darwin" and shutil.which("osascript"):
+        cmd = ["osascript", "-e", _macos_dialog_script(title)]
+        attempts.insert(0, lambda: _run_dialog_command(cmd, 1))
     elif shutil.which("zenity"):
         cmd = ["zenity", "--file-selection", f"--title={title}", "--file-filter=OpenStreetMap | *.pbf *.gpkg"]
         attempts.insert(0, lambda: _run_dialog_command(cmd, 1))
@@ -638,8 +648,8 @@ def _make_handler(state: GuiState) -> type[BaseHTTPRequestHandler]:
                 if not re.fullmatch(r"[A-Za-z0-9._-]+\.woff2", font_name):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid font asset name"})
                     return
-                font_path = Path(__file__).resolve().parent / "assets" / "fonts" / font_name
-                if not font_path.is_file():
+                font_path = _resolve_font_asset(font_name)
+                if font_path is None:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "Font asset not found"})
                     return
                 data = font_path.read_bytes()
@@ -987,6 +997,15 @@ def _make_handler(state: GuiState) -> type[BaseHTTPRequestHandler]:
     return Osm2RnseHandler
 
 
+def _resolve_font_asset(font_name: str) -> Path | None:
+    """Locate a bundled .woff2 font both in editable/wheel installs and frozen bundles."""
+    candidates = [Path(__file__).resolve().parent / "assets" / "fonts" / font_name]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "osm2rnse" / "assets" / "fonts" / font_name)
+    return next((p for p in candidates if p.is_file()), None)
+
+
 def create_server(
     host: str = "127.0.0.1",
     port: int = 8765,
@@ -1001,10 +1020,10 @@ def create_server(
 
 
 def main(argv: list[str] | None = None) -> int:
-    multiprocessing.freeze_support()  # a frozen Windows .exe starts itself again for every worker process
+    multiprocessing.freeze_support()  # frozen builds (.exe / .app / AppImage) re-exec themselves for worker processes
     parser = argparse.ArgumentParser(
         prog="osm2rnse-gui",
-        description="Launch local browser GUI for osm2rnse (Linux & Windows).",
+        description="Launch local browser GUI for osm2rnse (Linux, macOS & Windows).",
     )
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
@@ -1018,6 +1037,14 @@ def main(argv: list[str] | None = None) -> int:
     actual_port = server.server_address[1]
     url = f"http://{args.host}:{actual_port}/"
     print(f"osm2rnse-gui listening at {url} (Ctrl+C to stop)")
+
+    if hasattr(signal, "SIGTERM"):
+        def _handle_sigterm(_signum: int, _frame: Any) -> None:
+            threading.Thread(target=server.shutdown, daemon=True).start()
+
+        with suppress(ValueError, OSError):
+            signal.signal(signal.SIGTERM, _handle_sigterm)
+
     if not args.no_browser:
         threading.Timer(0.25, lambda: webbrowser.open(url)).start()
     try:

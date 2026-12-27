@@ -206,10 +206,26 @@ def _mark_sparse(f: BinaryIO) -> None:
     import ctypes
     import msvcrt
 
-    returned = ctypes.c_ulong()
-    handle = ctypes.c_void_p(msvcrt.get_osfhandle(f.fileno()))
-    # FSCTL_SET_SPARSE; a failure (FAT32/exFAT target) only costs speed
-    ctypes.windll.kernel32.DeviceIoControl(handle, 0x900C4, None, 0, None, 0, ctypes.byref(returned), None)
+    try:
+        kernel32 = ctypes.windll.kernel32
+        fn = kernel32.DeviceIoControl
+        fn.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.c_void_p,
+        ]
+        fn.restype = ctypes.c_int
+        returned = ctypes.c_ulong()
+        handle = ctypes.c_void_p(msvcrt.get_osfhandle(f.fileno()))
+        # FSCTL_SET_SPARSE; a failure (FAT32/exFAT target) only costs speed
+        fn(handle, 0x900C4, None, 0, None, 0, ctypes.byref(returned), None)
+    except (OSError, AttributeError):
+        return
 
 
 def build_sd_image(

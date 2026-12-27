@@ -36,4 +36,8 @@ $fonts = Join-Path $src 'osm2rnse\assets\fonts'
     $entry
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed with exit code $LASTEXITCODE" }
 
-Write-Host "Built $(Join-Path $root 'dist\osm2rnse-gui.exe')"
+$exe = Join-Path $root 'dist\osm2rnse-gui.exe'
+& $exe --help | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "Smoke check failed for $exe" }
+
+Write-Host "Built $exe"
