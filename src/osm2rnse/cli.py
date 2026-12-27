@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import multiprocessing
+import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
-from osm2rnse import voice_tts
+from osm2rnse import geofabrik, sd_updater, voice_tts
 from osm2rnse.countries import COUNTRIES
 from osm2rnse.iso_builder import MIN_DVD_SECTORS, build_iso, compress_disc_files
 from osm2rnse.kiwi_geo import tile_dataset
@@ -15,6 +17,7 @@ from osm2rnse.kiwi_writer import build_kiwi_disc_files
 from osm2rnse.osm_reader import BBox, read_osm
 from osm2rnse.parallel import WorkerPool
 from osm2rnse.sd_builder import CARD_GB_CHOICES, build_sd_image, check_sd_options
+from osm2rnse.tmc_writer import read_location_list
 from osm2rnse.workdir import work_dir
 
 
@@ -96,6 +99,18 @@ def main(argv: list[str] | None = None) -> int:
         help="Disable VERPARA.KWI road shields and POI search indices (ARGSR/ARSSR/POIDT)",
     )
     parser.add_argument(
+        "--no-tmc",
+        action="store_true",
+        help="Disable the clean-room RDS-TMC traffic database in ALLDATA.KWI",
+    )
+    parser.add_argument(
+        "--tmc-lcl",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="Optional TMC Location Code List (ISO 14819-3 folder/ZIP or delimited CSV/TSV) merged with OSM TMC tags",
+    )
+    parser.add_argument(
         "--compress",
         action="store_true",
         help="Enable 05.CMP EXPBPE block compression for ALLDATA.KWI, REGION.KWI, INDEXDAT.KWI, and IDX/*.IDX",
@@ -114,6 +129,26 @@ def main(argv: list[str] | None = None) -> int:
         help="Number of worker processes, 1 = none (default: one per CPU thread, at most 16; 1 for small files)",
     )
     parser.add_argument("--keep-dir", type=Path, default=None, help="Optional directory to keep staging files")
+    geo = parser.add_argument_group("Geofabrik download (OpenStreetMap extracts)")
+    geo.add_argument(
+        "--list-regions", nargs="?", const="", metavar="QUERY", help="List all or the matching regions, and exit"
+    )
+    geo.add_argument(
+        "--download",
+        metavar="REGION",
+        help="Download a region (e.g. rheinland-pfalz) or reuse the verified copy; with -o it is also built",
+    )
+    geo.add_argument("--download-dir", type=Path, metavar="DIR", help="Folder for downloads (default: user cache)")
+    card = parser.add_argument_group("update an existing SD card (partition 1 with your music stays untouched)")
+    card.add_argument("--list-sd-devices", action="store_true", help="List removable SD cards and USB sticks, and exit")
+    card.add_argument(
+        "--update-sd",
+        metavar="TARGET",
+        help="Replace only the map partition (0x96) of an SD card device or .img file with --iso or with the new build",
+    )
+    card.add_argument("--iso", type=Path, help="Existing .iso for --update-sd instead of a new build")
+    card.add_argument("--dry-run", action="store_true", help="With --update-sd: check and show the plan, write nothing")
+    card.add_argument("--yes", action="store_true", help="With --update-sd: write without asking")
     voice = parser.add_argument_group("voice guidance (VOICEDAT.KWI)")
     source = voice.add_mutually_exclusive_group()
     source.add_argument("--voice-pack", metavar="PATH", help="Use an existing or cached VOICEDAT.KWI")
@@ -139,14 +174,56 @@ def main(argv: list[str] | None = None) -> int:
         except voice_tts.VoiceError as exc:
             parser.exit(1, f"osm2rnse: voice setup failed: {exc}\n")
         return 0
-    if args.input is None or args.output is None:
+    if args.list_regions is not None:
+        return _list_regions(args.list_regions)
+    if args.list_sd_devices:
+        try:
+            return _list_sd_devices()
+        except sd_updater.SdUpdateError as exc:
+            parser.exit(1, f"osm2rnse: {exc}\n")
+    if args.update_sd is None and (args.iso or args.dry_run or args.yes):
+        parser.error("--iso, --dry-run and --yes need --update-sd")
+    if args.input is not None and args.download is not None:
+        parser.error("give either an input file or --download, not both")
+    if args.iso is not None:
+        if args.input is not None or args.download is not None or args.output is not None:
+            parser.error("--iso updates the card from an existing ISO; drop the input, --download and -o")
+        card_info = _card_ready(args)
+        return _update_sd(args, args.iso, card_info.mbr_fingerprint) if card_info is not None else 1
+    build = args.output is not None or args.update_sd is not None
+    if (args.input is None and args.download is None) or (args.input is not None and not build):
         parser.error("the following arguments are required: input, -o/--output")
+    if args.update_sd is not None:
+        if args.format == "sd" or (args.output is not None and args.output.suffix.lower() == ".img"):
+            parser.error("--update-sd writes to the existing card; -o can only keep the .iso next to it")
+        if args.sd_image is not None and args.output is None:
+            parser.error("--sd-image needs -o")
     if args.workers is not None and args.workers < 1:
         parser.error("--workers must be at least 1")
+    if args.tmc_lcl is not None and args.no_tmc:
+        parser.error("--tmc-lcl cannot be combined with --no-tmc")
+    if args.tmc_lcl is not None:
+        try:
+            read_location_list(args.tmc_lcl)
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            parser.exit(1, f"osm2rnse: invalid --tmc-lcl: {exc}\n")
     try:
         check_sd_options(args.sd_fat_mb, args.sd_fs, args.sd_card_gb)
     except ValueError as exc:
         parser.error(str(exc))
+
+    card_info: sd_updater.SdTargetInfo | None = None
+    if args.update_sd is not None:  # before the long part, not after it
+        card_info = _card_ready(args)
+        if card_info is None:
+            return 1
+    if args.download is not None:
+        try:
+            args.input = _download(args.download, args.download_dir)
+        except geofabrik.GeofabrikError as exc:
+            parser.exit(1, f"osm2rnse: {exc}\n")
+        if not build:
+            return 0
 
     voicedat: bytes | None = None
     engine = args.voice_tts or ("wav-dir" if args.voice_dir else "prebuilt" if args.voice_pack else None)
@@ -171,11 +248,117 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[voice] {pack.path.name}: {pack.info['phrase_count']} clips, {len(voicedat):,} B")
 
     input_bytes = args.input.stat().st_size if args.input.is_file() else None
-    with WorkerPool(args.workers, input_bytes) as pool:
-        return _build(args, pool, voicedat)
+    if args.update_sd is None:
+        with WorkerPool(args.workers, input_bytes) as pool:
+            return _build(args, pool, voicedat)
+    with work_dir((args.output or args.input).parent) as tmpdir:
+        card_iso = tmpdir / "map.iso" if args.output is None or args.sd_fit_data else args.output
+        with WorkerPool(args.workers, input_bytes) as pool:
+            _build(args, pool, voicedat, card_iso)
+        return _update_sd(args, card_iso, card_info.mbr_fingerprint if card_info else None)
 
 
-def _build(args: argparse.Namespace, pool: WorkerPool, voicedat: bytes | None) -> int:
+def _list_regions(query: str) -> int:
+    catalog = geofabrik.load_catalog()
+    if catalog.source == "builtin":
+        print("Geofabrik is not reachable, showing the built-in list.", file=sys.stderr)
+    regions = geofabrik.find_regions(catalog.regions.values(), query)
+    if not regions:
+        print(f"No region matches {query!r}.", file=sys.stderr)
+        return 1
+    rows = [("ID", "NAME", "PARENT", "URL"), *((r.id, r.name, r.parent or "-", r.url) for r in regions)]
+    widths = [max(len(row[col]) for row in rows) for col in range(3)]
+    for row in rows:
+        print("  ".join(cell.ljust(width) for cell, width in zip(row, widths)), row[3], sep="  ")
+    return 0
+
+
+def _show_progress(label: str) -> Callable[[int, int], None] | None:
+    """Progress on one terminal line; nothing when the output goes to a file."""
+    if not sys.stdout.isatty():
+        return None
+    t0 = time.perf_counter()
+
+    def show(done: int, total: int) -> None:
+        speed = done / max(time.perf_counter() - t0, 0.001) / 1e6
+        percent = f"{100 * done / total:5.1f}%" if total else ""
+        line = f"\r{label}: {percent} {done / 1e6:,.1f} MB, {speed:.1f} MB/s "
+        print(line, end="\n" if done == total else "", flush=True)
+
+    return show
+
+
+def _download(region: str, dest_dir: Path | None) -> Path:
+    try:
+        result = geofabrik.download_region(region, dest_dir, progress=_show_progress(f"[download] {region}"))
+    except KeyboardInterrupt:
+        raise geofabrik.DownloadCancelled("Download stopped. Start it again to resume.") from None
+    check = f"MD5 {result.md5} verified" if result.verified else "no MD5 published, not verified"
+    print(f"[download] {'Reusing' if result.reused else 'Saved'} {result.path} ({result.size_bytes:,} B, {check})")
+    return result.path
+
+
+def _list_sd_devices() -> int:
+    devices = sd_updater.list_sd_devices()
+    if not devices:
+        print("No removable SD card or USB stick found.")
+    for device in devices:
+        layout = {True: "RNS-E card (FAT + 0x96)", False: "not an RNS-E card", None: "needs administrator rights"}
+        mounted = ", ".join(device.mountpoints) or "not mounted"
+        size = f"{device.size_bytes / 1e9:.1f} GB"
+        print(f"{device.path}  {size}  {device.model}  [{layout[device.rnse_layout]}]  {mounted}")
+    return 0
+
+
+def _card_ready(args: argparse.Namespace) -> sd_updater.SdTargetInfo | None:
+    """Show the card and get the confirmation once, before anything is built or written."""
+    try:
+        info = sd_updater.inspect_sd_target(args.update_sd)
+    except (sd_updater.SdUpdateError, OSError) as exc:
+        print(f"osm2rnse: {exc}", file=sys.stderr)
+        return None
+    print(f"[card] {info.target} ({info.size_bytes:,} B)")
+    print(f"[card] Partition 1: FAT{info.fat_bits}, {info.part1_sectors * 512:,} B: UNTOUCHED, your music stays")
+    print(
+        f"[card] Partition 2: 0x96 at sector {info.part2_start_lba}, {info.part2_sectors * 512:,} B now, "
+        f"{info.max_part2_sectors * 512:,} B possible: will be REPLACED"
+    )
+    if args.dry_run or args.yes:
+        return info
+    if not sys.stdin.isatty():
+        print("osm2rnse: writing needs --yes when there is no terminal to ask (or use --dry-run)", file=sys.stderr)
+        return None
+    return info if input('Replace the map in partition 2? Type "yes": ').strip().lower() == "yes" else None
+
+
+def _update_sd(args: argparse.Namespace, iso: Path, expected_fingerprint: str | None = None) -> int:
+    try:
+        result = sd_updater.update_sd_partition2(
+            args.update_sd,
+            iso,
+            dry_run=args.dry_run,
+            progress_cb=_show_progress("[card] Writing"),
+            expected_fingerprint=expected_fingerprint,
+        )
+    except (sd_updater.SdUpdateError, OSError) as exc:
+        print(f"osm2rnse: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print(
+            "\nosm2rnse: stopped. Partition 1 was not touched, but the map is incomplete: run the update again.",
+            file=sys.stderr,
+        )
+        return 130
+    if result.dry_run:
+        print(f"[card] Dry run: the ISO fits ({result.iso_bytes:,} B). Nothing was written.")
+    else:
+        print(f"[card] Wrote and verified {result.bytes_written:,} B in partition 2. Partition 1 is unchanged.")
+    return 0
+
+
+def _build(
+    args: argparse.Namespace, pool: WorkerPool, voicedat: bytes | None, card_iso: Path | None = None
+) -> int:
     t0 = time.perf_counter()
     dataset = read_osm(args.input, bbox=args.bbox, pool=pool)
     t1 = time.perf_counter()
@@ -187,6 +370,7 @@ def _build(args: argparse.Namespace, pool: WorkerPool, voicedat: bytes | None) -
 
     routing = not args.no_routing
     pois = not args.no_pois
+    enable_tmc = not args.no_tmc
     tiled = tile_dataset(dataset, split_junctions=routing, pool=pool)
     dataset.bg_lines, dataset.polygons = [], []  # the parcels have their own copies
     t2 = time.perf_counter()
@@ -199,9 +383,11 @@ def _build(args: argparse.Namespace, pool: WorkerPool, voicedat: bytes | None) -
         bbox=dataset.bbox,
         routing=routing,
         country=args.country,
-        dataset=dataset if routing else None,
+        dataset=dataset if (routing or enable_tmc) else None,
         pois=pois,
         pool=pool,
+        enable_tmc=enable_tmc,
+        tmc_lcl_path=args.tmc_lcl,
     )
     t3 = time.perf_counter()
     reg_info = ""
@@ -218,6 +404,9 @@ def _build(args: argparse.Namespace, pool: WorkerPool, voicedat: bytes | None) -
     if stats.poi_stats is not None:
         ps = stats.poi_stats
         reg_info += f", pois={ps.pois}/{ps.meshes} meshes"
+    if stats.tmc_stats is not None and stats.tmc_stats.bytes:
+        ts = stats.tmc_stats
+        reg_info += f", tmc={ts.locations} locs ({ts.bytes:,} B)"
     print(
         f"[3/4] Built KIWI binaries in {t3 - t2:.2f}s: "
         f"ALLDATA.KWI={stats.alldata_bytes:,} B across {stats.total_parcels} parcels "
@@ -251,7 +440,7 @@ def _build(args: argparse.Namespace, pool: WorkerPool, voicedat: bytes | None) -
 
     out_fmt = args.format
     if out_fmt == "auto":
-        out_fmt = "sd" if args.output.suffix.lower() == ".img" else "iso"
+        out_fmt = "sd" if args.output is not None and args.output.suffix.lower() == ".img" else "iso"
 
     sd_min_sectors = 0 if args.sd_fit_data else MIN_DVD_SECTORS
     if out_fmt == "sd":
@@ -279,6 +468,19 @@ def _build(args: argparse.Namespace, pool: WorkerPool, voicedat: bytes | None) -
                 f"in {t5 - t4:.2f}s (total {t5 - t0:.2f}s)"
             )
     else:
+        if card_iso is not None and card_iso != args.output:
+            build_iso(
+                alldata,
+                card_iso,
+                keep_dir=args.keep_dir if args.output is None else None,
+                extra_files=extra_files or None,
+                backend=args.iso_backend,
+                voicedat_bytes=voicedat,
+                min_sectors=sd_min_sectors,
+            )
+            print(f"[4/4] Built the map for the card ({card_iso.stat().st_size:,} B)")
+            if args.output is None:
+                return 0
         iso_path = build_iso(
             alldata,
             args.output,

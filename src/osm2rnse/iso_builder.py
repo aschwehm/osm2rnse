@@ -16,7 +16,7 @@ from osm2rnse.compress_bpe import (
 from osm2rnse.iso_pure import build_pure_iso
 from osm2rnse.parallel import WorkerPool
 from osm2rnse.voice_writer import link_voicedat
-from osm2rnse.workdir import work_dir
+from osm2rnse.workdir import clean_subprocess_env, work_dir
 
 IsoBackend = Literal["auto", "xorriso", "pure"]
 
@@ -212,7 +212,7 @@ def build_iso(
             str(out_path),
             str(work_dir),
         ])
-        subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=clean_subprocess_env())
 
     if keep_dir is not None:
         kd = Path(keep_dir)

@@ -19,14 +19,14 @@ import webbrowser
 from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from osm2rnse import voice_tts
+from osm2rnse import geofabrik, sd_updater, voice_tts
 from osm2rnse.countries import COUNTRIES
 from osm2rnse.cli import parse_bbox
 from osm2rnse.iso_builder import MIN_DVD_SECTORS, build_iso, compress_disc_files, resolve_iso_backend
@@ -35,7 +35,8 @@ from osm2rnse.kiwi_writer import build_kiwi_disc_files
 from osm2rnse.osm_reader import BBox, read_osm
 from osm2rnse.parallel import WorkerPool
 from osm2rnse.sd_builder import build_sd_image, check_sd_options
-from osm2rnse.workdir import WorkDir, remove_stale, work_dir
+from osm2rnse.tmc_writer import read_location_list
+from osm2rnse.workdir import WorkDir, clean_subprocess_env, remove_stale, user_data_dir, work_dir
 
 
 class BuildCancelled(Exception):
@@ -58,7 +59,7 @@ class BuildJob:
     cancel_event: threading.Event = field(default_factory=threading.Event)
     cond: threading.Condition = field(default_factory=threading.Condition)
     created_at: float = field(default_factory=time.time)
-    kind: str = "build"  # build | setup
+    kind: str = "build"  # build | setup | sd
 
     def log(self, msg: str) -> None:
         ts = time.strftime("%H:%M:%S")
@@ -108,9 +109,12 @@ class GuiState:
 
     def __init__(self, project_root: Path | None = None, workers: int | None = None) -> None:
         if project_root is None:
-            # Resolve repo root when running from source, or cwd otherwise
-            cand = Path(__file__).resolve().parent.parent.parent
-            project_root = cand if (cand / "src" / "osm2rnse").is_dir() else Path.cwd()
+            if getattr(sys, "frozen", False):
+                project_root = user_data_dir()
+            else:
+                # Resolve repo root when running from source, or cwd otherwise
+                cand = Path(__file__).resolve().parent.parent.parent
+                project_root = cand if (cand / "src" / "osm2rnse").is_dir() else Path.cwd()
         self.project_root = project_root
         self.workers = workers
         self.lock = threading.Lock()
@@ -120,6 +124,9 @@ class GuiState:
         self.voice_packs_dir = project_root / "out" / "voice-packs"
         self.browse_lock = threading.Lock()
         self.work_dirs: dict[Path, WorkDir] = {}  # by output directory
+        self.geo_status: dict[str, Any] = {"status": "idle"}  # the one Geofabrik download
+        self.geo_cancel = threading.Event()
+        self.sd_lock = threading.Lock()  # one card at a time
         remove_stale(self.default_output_dir())
 
     def default_output_dir(self) -> Path:
@@ -179,36 +186,66 @@ class GuiState:
         with self.lock:
             return self.jobs.get(jid)
 
+    def last_iso(self) -> str:
+        """Newest finished ISO of this session that still exists."""
+        with self.lock:
+            paths = [job.artifacts["iso"] for job in self.jobs.values() if "iso" in job.artifacts]
+        return next((p for p in reversed(paths) if Path(p).is_file()), "")
+
+    def start_geo_download(self, region_id: str, dest_dir: Path | None) -> None:
+        with self.lock:
+            if self.geo_status["status"] == "running":
+                raise geofabrik.GeofabrikError("A download is already running")
+            self.geo_cancel.clear()
+            self.geo_status = {"status": "running", "region_id": region_id, "done": 0, "total": 0, "speed_bps": 0}
+        threading.Thread(target=_run_geo_download, args=(self, region_id, dest_dir), daemon=True).start()
+
+    def update_geo(self, **values: Any) -> None:
+        with self.lock:
+            self.geo_status = {**self.geo_status, **values}
+
     def cleanup(self) -> None:
+        self.geo_cancel.set()
         with self.lock:
             self.uploads.clear()
             while self.work_dirs:
                 self.work_dirs.popitem()[1].close()
 
 
-def _tk_open_dialog(title: str) -> str:
+_FILE_KINDS = {
+    "osm": ("OpenStreetMap", ("pbf", "gpkg")),
+    "iso": ("ISO-9660", ("iso",)),
+    "img": ("SD image", ("img",)),
+    "tmc": ("TMC Location List", ("zip", "csv", "tsv", "txt", "dat")),
+}
+
+
+def _tk_open_dialog(title: str, kind: str) -> str:
     import tkinter
     from tkinter import filedialog
 
+    label, extensions = _FILE_KINDS[kind]
     root = tkinter.Tk()
     root.withdraw()
     root.attributes("-topmost", True)
     try:
         return filedialog.askopenfilename(
-            parent=root, title=title, filetypes=[("OpenStreetMap", "*.pbf *.gpkg"), ("*", "*")]
+            parent=root, title=title, filetypes=[(label, " ".join(f"*.{e}" for e in extensions)), ("*", "*")]
         )
     finally:
         root.destroy()
 
 
-def _run_tk_dialog(title: str) -> str:
+def _run_tk_dialog(title: str, kind: str) -> str:
     # Tk must not run in a server thread, so the dialog gets its own process
     with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as pool:
-        return pool.submit(_tk_open_dialog, title).result()
+        return pool.submit(_tk_open_dialog, title, kind).result()
 
 
 def _run_dialog_command(cmd: list[str], cancelled: int) -> str:
-    done = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    done = subprocess.run(
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=clean_subprocess_env()
+    )
     if done.returncode not in (0, cancelled):
         raise OSError(done.stderr.strip() or f"{cmd[0]} failed")
     return done.stdout.strip("\r\n")
@@ -216,29 +253,32 @@ def _run_dialog_command(cmd: list[str], cancelled: int) -> str:
 
 _POWERSHELL_DIALOG = (
     "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; "
-    "$d=New-Object System.Windows.Forms.OpenFileDialog; $d.Filter='OpenStreetMap|*.pbf;*.gpkg'; "
+    "$d=New-Object System.Windows.Forms.OpenFileDialog; $d.Filter='@FILTER@'; "
     "$o=New-Object System.Windows.Forms.Form -Property @{TopMost=$true}; "
     "if($d.ShowDialog($o) -eq 'OK'){$d.FileName}"
 )
 
 
-def _macos_dialog_script(title: str) -> str:
+def _macos_dialog_script(title: str, kind: str) -> str:
     safe_title = title.replace("\\", "\\\\").replace('"', '\\"')
-    return f'POSIX path of (choose file with prompt "{safe_title}" of type {{"pbf", "gpkg"}})'
+    types = ", ".join(f'"{e}"' for e in _FILE_KINDS[kind][1])
+    return f'POSIX path of (choose file with prompt "{safe_title}" of type {{{types}}})'
 
 
-def pick_local_file(title: str = "osm2rnse: .osm.pbf / .gpkg") -> str:
+def pick_local_file(title: str = "", kind: str = "osm") -> str:
     """Let the user pick a file in a native dialog; return its path, or "" if the dialog was closed."""
-    attempts: list[Callable[[], str]] = [lambda: _run_tk_dialog(title)]
+    label, extensions = _FILE_KINDS[kind]
+    title = title or "osm2rnse: " + " / ".join(f".{e}" for e in extensions)
+    patterns = [f"*.{e}" for e in extensions]
+    attempts: list[Callable[[], str]] = [lambda: _run_tk_dialog(title, kind)]
     if os.name == "nt":
-        attempts.append(
-            lambda: _run_dialog_command(["powershell", "-NoProfile", "-STA", "-Command", _POWERSHELL_DIALOG], 0)
-        )
+        script = _POWERSHELL_DIALOG.replace("@FILTER@", f"{label}|{';'.join(patterns)}")
+        attempts.append(lambda: _run_dialog_command(["powershell", "-NoProfile", "-STA", "-Command", script], 0))
     elif sys.platform == "darwin" and shutil.which("osascript"):
-        cmd = ["osascript", "-e", _macos_dialog_script(title)]
+        cmd = ["osascript", "-e", _macos_dialog_script(title, kind)]
         attempts.insert(0, lambda: _run_dialog_command(cmd, 1))
     elif shutil.which("zenity"):
-        cmd = ["zenity", "--file-selection", f"--title={title}", "--file-filter=OpenStreetMap | *.pbf *.gpkg"]
+        cmd = ["zenity", "--file-selection", f"--title={title}", f"--file-filter={label} | {' '.join(patterns)}"]
         attempts.insert(0, lambda: _run_dialog_command(cmd, 1))
     for attempt in attempts:
         try:
@@ -316,6 +356,55 @@ def _run_setup_job(job: BuildJob, state: GuiState) -> None:
         job.cond.notify_all()
 
 
+def _run_geo_download(state: GuiState, region_id: str, dest_dir: Path | None) -> None:
+    first: tuple[float, int] | None = None
+
+    def progress(done: int, total: int) -> None:
+        nonlocal first
+        now = time.monotonic()
+        first = first or (now, done)
+        speed = (done - first[1]) / (now - first[0]) if now > first[0] else 0
+        state.update_geo(done=done, total=total, speed_bps=round(speed))
+
+    try:
+        result = geofabrik.download_region(region_id, dest_dir, progress=progress, cancel=state.geo_cancel.is_set)
+        state.update_geo(status="completed", **{**asdict(result), "path": str(result.path)})
+    except geofabrik.DownloadCancelled:
+        state.update_geo(status="cancelled")
+    except Exception as exc:
+        state.update_geo(status="failed", error=str(exc))
+
+
+def _run_sd_job(job: BuildJob, state: GuiState) -> None:
+    """Update partition 2 of a card; the caller has taken state.sd_lock."""
+    target, iso_path = job.config["target"], job.config["iso_path"]
+    expected_fp = job.config.get("mbr_fingerprint") or None
+    stage = "Writing Partition 2 (0x96)"
+    with job.cond:
+        job.status = "running"
+    job.set_progress(stage, 4, 4, 0)
+    job.log(f"Updating partition 2 of {target} from {Path(iso_path).name}; partition 1 stays untouched")
+    try:
+        result = sd_updater.update_sd_partition2(
+            target,
+            iso_path,
+            progress_cb=lambda done, total: job.set_progress(stage, 4, 4, 99 * done // total),
+            expected_fingerprint=expected_fp,
+        )
+        job.log(f"Wrote and verified {result.bytes_written:,} B. Eject the card before you remove it.")
+        status, stage, error = "completed", "Completed", None
+    except Exception as exc:
+        status, stage, error = "failed", "Failed", str(exc)
+        job.log(f"ERROR: {exc}")
+    finally:
+        state.sd_lock.release()
+    job.set_progress(stage, 4, 4, 100 if status == "completed" else job.progress_pct)
+    with job.cond:
+        job.error = error
+        job.status = status
+        job.cond.notify_all()
+
+
 def _run_build_job(job: BuildJob, state: GuiState) -> None:
     cfg = job.config
     t0 = time.perf_counter()
@@ -336,6 +425,8 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
         routing: bool = cfg["routing"]
         address_search: bool = cfg["address_search"] and routing
         pois: bool = bool(cfg.get("pois", True))
+        tmc: bool = bool(cfg.get("tmc", True))
+        tmc_lcl_path: str | None = str(cfg.get("tmc_lcl_path") or "").strip() or None
         compress: bool = cfg["compress"]
         iso_backend = cfg["iso_backend"]
         sd_opts = {"fat_mb": cfg["sd_fat_mb"], "fs": cfg["sd_fs"], "card_gb": cfg["sd_card_gb"]}
@@ -351,7 +442,7 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
         resolved_backend = resolve_iso_backend(iso_backend)
         job.log(
             f"Starting build: input={input_path.name}, format={out_fmt}, "
-            f"routing={routing}, search={address_search}, pois={pois}, compress={compress}, "
+            f"routing={routing}, search={address_search}, pois={pois}, tmc={tmc}, compress={compress}, "
             f"iso_backend={resolved_backend}"
         )
 
@@ -390,9 +481,12 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
             bbox=dataset.bbox,
             routing=routing,
             country=country,
-            dataset=dataset if (address_search or pois) else None,
+            dataset=dataset if (address_search or pois or tmc) else None,
             pois=pois,
             pool=pool,
+            enable_tmc=tmc,
+            tmc_lcl_path=tmc_lcl_path,
+            address_search=address_search,
         )
         te3 = time.perf_counter()
         reg_msg = ""
@@ -406,6 +500,9 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
             reg_msg += f", cities={stats.address_stats.cities:,}, streets={stats.address_stats.streets:,}"
         if stats.poi_stats is not None:
             reg_msg += f", pois={stats.poi_stats.pois:,}/{stats.poi_stats.meshes} meshes"
+        if stats.tmc_stats is not None and stats.tmc_stats.bytes:
+            ts = stats.tmc_stats
+            reg_msg += f", tmc={ts.locations:,} locs ({ts.bytes:,} B)"
         job.log(
             f"[3/{total_stages}] Built KIWI binaries in {te3 - ts3:.2f}s: "
             f"ALLDATA.KWI={stats.alldata_bytes:,} B across {stats.total_parcels} parcels"
@@ -565,6 +662,18 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
             "streets": stats.address_stats.streets if stats.address_stats else 0,
             "pois": stats.poi_stats.pois if stats.poi_stats else 0,
             "poi_meshes": stats.poi_stats.meshes if stats.poi_stats else 0,
+            "tmc": (
+                {
+                    "locations": stats.tmc_stats.locations,
+                    "points": stats.tmc_stats.points,
+                    "linears": stats.tmc_stats.linears,
+                    "areas": stats.tmc_stats.areas,
+                    "from_list": stats.tmc_stats.from_list,
+                    "bytes": stats.tmc_stats.bytes,
+                }
+                if stats.tmc_stats
+                else None
+            ),
             "compression": comp_stats_dict,
             "voice": voice_stats,
         }
@@ -635,7 +744,76 @@ def _make_handler(state: GuiState) -> type[BaseHTTPRequestHandler]:
                 raise ValueError("Expected JSON object")
             return data
 
+        def _is_allowed_host(self) -> bool:
+            """Reject DNS-rebinding Host headers from external origins."""
+            raw_host = (self.headers.get("Host") or "").strip().lower()
+            if not raw_host:
+                return True
+            if raw_host.startswith("["):
+                host_only = raw_host.split("]", 1)[0] + "]"
+            else:
+                host_only = raw_host.split(":", 1)[0]
+            bound = str(self.server.server_address[0]).lower()
+            allowed = {"127.0.0.1", "localhost", "[::1]", "::1", bound, f"[{bound}]"}
+            if host_only in allowed:
+                return True
+            self.close_connection = True
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": f"Forbidden Host header: {raw_host}"})
+            return False
+
+        def _is_json_request(self) -> bool:
+            # A JSON content type forces a CORS preflight, so other sites cannot trigger anything here.
+            if self.headers.get("Content-Type", "").startswith("application/json"):
+                return True
+            self.close_connection = True
+            self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "Expected application/json"})
+            return False
+
+        def _post_geofabrik(self, path: str) -> None:
+            body = self._read_json_body()
+            if path == "/api/geofabrik/cancel":
+                state.geo_cancel.set()
+                self._send_json(HTTPStatus.OK, {"cancel_requested": True})
+                return
+            region = geofabrik.get_region(str(body.get("region_id") or ""), geofabrik.load_catalog())
+            dest_dir = str(body.get("download_dir") or "").strip()
+            state.start_geo_download(region.id, Path(dest_dir) if dest_dir else None)
+            self._send_json(HTTPStatus.ACCEPTED, {"status": "running", "region_id": region.id})
+
+        def _post_sd(self, path: str) -> None:
+            body = self._read_json_body()
+            target = str(body.get("target") or "").strip()
+            raw_iso = str(body.get("iso_path") or "").strip()
+            iso_path = str(Path(raw_iso).expanduser()) if raw_iso else ""
+            if not target:
+                raise sd_updater.SdUpdateError("Select an SD card or an .img file")
+            if path == "/api/sd/inspect" and not iso_path:
+                self._send_json(HTTPStatus.OK, {"info": sd_updater.inspect_sd_target(target).to_dict()})
+                return
+            if not iso_path:
+                raise sd_updater.SdUpdateError("Select an ISO file")
+            plan = sd_updater.update_sd_partition2(target, iso_path, dry_run=True)
+            if path == "/api/sd/inspect":
+                self._send_json(HTTPStatus.OK, plan.to_dict())
+                return
+            if body.get("confirm") is not True:
+                raise sd_updater.SdUpdateError("Confirm that partition 2 may be replaced")
+            if not state.sd_lock.acquire(blocking=False):
+                raise sd_updater.SdUpdateError("Another card update is still running")
+            job = state.create_job(
+                {
+                    "target": plan.info.target,
+                    "iso_path": iso_path,
+                    "mbr_fingerprint": plan.info.mbr_fingerprint,
+                }
+            )
+            job.kind = "sd"
+            threading.Thread(target=_run_sd_job, args=(job, state), daemon=True).start()
+            self._send_json(HTTPStatus.ACCEPTED, {"job_id": job.job_id, "status": job.status})
+
         def do_GET(self) -> None:
+            if not self._is_allowed_host():
+                return
             parsed = urlparse(self.path)
             path = parsed.path
 
@@ -677,6 +855,33 @@ def _make_handler(state: GuiState) -> type[BaseHTTPRequestHandler]:
                         ],
                     },
                 )
+                return
+
+            if path == "/api/geofabrik/regions":
+                catalog = geofabrik.load_catalog()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "source": catalog.source,
+                        "default_dir": str(geofabrik.default_cache_dir()),
+                        "regions": [asdict(r) for r in catalog.regions.values()],
+                    },
+                )
+                return
+
+            if path == "/api/geofabrik/status":
+                with state.lock:
+                    snapshot = state.geo_status
+                self._send_json(HTTPStatus.OK, snapshot)
+                return
+
+            if path == "/api/sd/devices":
+                try:
+                    devices = [d.to_dict() for d in sd_updater.list_sd_devices()]
+                except (sd_updater.SdUpdateError, OSError, ValueError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, {"devices": devices, "last_iso": state.last_iso()})
                 return
 
             if path == "/api/voice/status":
@@ -770,14 +975,30 @@ def _make_handler(state: GuiState) -> type[BaseHTTPRequestHandler]:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
         def do_POST(self) -> None:
+            if not self._is_allowed_host():
+                return
             parsed = urlparse(self.path)
             path = parsed.path
 
+            posts = {
+                "/api/geofabrik/download": self._post_geofabrik,
+                "/api/geofabrik/cancel": self._post_geofabrik,
+                "/api/sd/inspect": self._post_sd,
+                "/api/sd/update": self._post_sd,
+            }
+            if path in posts:
+                if not self._is_json_request():
+                    return
+                try:
+                    posts[path](path)
+                except sd_updater.SdPermissionError as exc:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc), "needs_elevation": True})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
             if path in ("/api/voice/setup", "/api/voice/preview"):
-                # A JSON content type forces a CORS preflight, so other sites cannot trigger installs.
-                if not self.headers.get("Content-Type", "").startswith("application/json"):
-                    self.close_connection = True
-                    self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "Expected application/json"})
+                if not self._is_json_request():
                     return
                 try:
                     body = self._read_json_body()
@@ -863,18 +1084,17 @@ def _make_handler(state: GuiState) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/api/browse":
-                # As above: only our own page may open a dialog
-                if not self.headers.get("Content-Type", "").startswith("application/json"):
-                    self.close_connection = True
-                    self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "Expected application/json"})
+                if not self._is_json_request():
                     return
                 try:
-                    self._read_json_body()
+                    kind = str(self._read_json_body().get("kind") or "osm")
+                    if kind not in _FILE_KINDS:
+                        raise ValueError(f"Invalid file kind: {kind}")
                     if not state.browse_lock.acquire(blocking=False):
                         self._send_json(HTTPStatus.CONFLICT, {"error": "The file dialog is already open"})
                         return
                     try:
-                        picked = pick_local_file()
+                        picked = pick_local_file() if kind == "osm" else pick_local_file(kind=kind)
                     finally:
                         state.browse_lock.release()
                     size = Path(picked).stat().st_size if picked else 0
@@ -936,7 +1156,11 @@ def _make_handler(state: GuiState) -> type[BaseHTTPRequestHandler]:
                     routing = bool(body.get("routing", True))
                     address_search = bool(body.get("address_search", True))
                     pois = bool(body.get("pois", True))
+                    tmc = bool(body.get("tmc", True))
+                    tmc_lcl_path = str(body.get("tmc_lcl_path") or "").strip()
                     compress = bool(body.get("compress", False))
+                    if tmc and tmc_lcl_path:
+                        read_location_list(tmc_lcl_path)
                     iso_backend = str(body.get("iso_backend") or "auto").lower()
                     if iso_backend not in ("auto", "xorriso", "pure"):
                         raise ValueError(f"Invalid iso_backend: {iso_backend}")
@@ -965,6 +1189,8 @@ def _make_handler(state: GuiState) -> type[BaseHTTPRequestHandler]:
                             "routing": routing,
                             "address_search": address_search,
                             "pois": pois,
+                            "tmc": tmc,
+                            "tmc_lcl_path": tmc_lcl_path,
                             "compress": compress,
                             "iso_backend": iso_backend,
                             "sd_fat_mb": sd_fat_mb,
@@ -1053,6 +1279,10 @@ def main(argv: list[str] | None = None) -> int:
         print("\nShutting down osm2rnse-gui...")
     finally:
         server.server_close()
+        if state.sd_lock.locked():
+            print("Waiting for running SD card update to finish...")
+            with state.sd_lock:
+                pass
         state.cleanup()
     return 0
 
@@ -2241,6 +2471,33 @@ _INDEX_HTML = r"""<!DOCTYPE html>
   .voice-studio audio { width: 100%; height: 36px; margin-top: 10px; color-scheme: dark; }
   .voice-note { font-size: 11.5px; color: var(--ink-dim); margin-top: 8px; overflow-wrap: anywhere; }
 
+  /* ── Geofabrik Downloader & SD Card Updater ── */
+  .geo-zone { padding-bottom: 14px; margin-bottom: 14px; border-bottom: 1px dotted var(--dotted); }
+  .geo-zone select[size] { height: 126px; padding: 4px 6px; margin: 6px 0; }
+  /* A gradient, because Chromium replaces a plain background color of the selected row */
+  .geo-zone option:checked { background: linear-gradient(180deg, #353a44 0%, #353a44 100%); color: #ffffff; }
+  .geo-zone optgroup { color: var(--ink-muted); font-style: normal; font-weight: 600; }
+  .geo-zone .path-row, .sd-panel .path-row { min-height: 33px; }
+  .geo-zone .btn-cancel, .sd-panel .btn-cancel { flex: none; padding: 0 14px; font-size: 12px; }
+  .job-line { margin-top: 9px; }
+  .job-line .scrubber-wrap { margin-top: 0; }
+  .job-note { font-size: 11.5px; color: var(--ink-muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .sd-panel { margin-top: 16px; padding-top: 12px; border-top: 1px dotted var(--dotted); }
+  .sd-panel > summary {
+    cursor: pointer;
+    font-family: var(--tech);
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--ink);
+  }
+  .sd-panel > summary:hover { color: #ffffff; }
+  .sd-panel > summary:focus-visible { outline: 1.5px solid #e2e6ec; outline-offset: 2px; }
+  .sd-panel > div { margin-top: 11px; }
+  .sd-plan { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 6px 14px; font-size: 12px; }
+  .sd-plan dt { color: var(--ink-muted); }
+  .sd-plan dd { margin: 0; color: var(--ink); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .sd-panel .error-box { overflow-wrap: anywhere; }
+
   /* ── Inline Help Badges & Dark-Chrome Popover ── */
   .field-head {
     display: flex;
@@ -2446,6 +2703,29 @@ _INDEX_HTML = r"""<!DOCTYPE html>
 
     <main class="deck-body">
       <section class="col-left" aria-label="Build Configuration">
+        <div class="geo-zone" role="group" aria-labelledby="geo-title">
+          <div class="source-top">
+            <span class="label-left">
+              <span class="group-label" id="geo-title" style="margin:0;" data-i18n="geo_title">Geofabrik Region Downloader</span>
+              <button type="button" class="help-tip" data-tip="tip_geo" aria-label="Help: Geofabrik Region Downloader">?</button>
+            </span>
+            <span class="job-note" id="geo-source" aria-live="polite"></span>
+          </div>
+          <input type="text" id="geo-search" data-i18n-ph="geo_search" data-i18n-aria="geo_search" placeholder="Search region, e.g. Bayern" aria-label="Search region, e.g. Bayern" autocomplete="off">
+          <select id="geo-region" size="6" data-i18n-aria="geo_list" aria-label="Regions"></select>
+          <div class="path-row">
+            <input type="text" id="geo-dir" class="mono" data-i18n-aria="geo_dir" aria-label="Download folder">
+            <button type="button" class="btn-browse" id="geo-download" disabled data-i18n="geo_download">Download</button>
+            <button type="button" class="btn-cancel hidden" id="geo-cancel" data-i18n="btn_cancel">Cancel</button>
+          </div>
+          <div class="job-line hidden" id="geo-progress">
+            <div class="scrubber-wrap" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="geo-bar" aria-labelledby="geo-title">
+              <div class="scrubber-track"><div class="scrubber-fill" id="geo-fill"><span class="scrubber-pip"></span></div></div>
+            </div>
+          </div>
+          <div class="job-note" id="geo-note" aria-live="polite"></div>
+        </div>
+
         <div class="source-zone" id="dropzone">
           <input type="file" id="file-input" accept=".pbf,.gpkg" class="hidden">
           <div class="source-top">
@@ -2587,6 +2867,24 @@ _INDEX_HTML = r"""<!DOCTYPE html>
           </div>
           <div class="toggle-row">
             <label class="dot-toggle">
+              <input type="checkbox" id="opt-tmc" checked aria-controls="tmc-lcl-wrap">
+              <span class="dot-toggle-label" data-i18n="tog_tmc">TMC Traffic Database</span>
+              <span class="dot-toggle-sub">(RDS-TMC Info)</span>
+            </label>
+            <button type="button" class="help-tip" data-tip="tip_tmc" aria-label="Help: TMC Traffic Database">?</button>
+          </div>
+          <div id="tmc-lcl-wrap" style="margin:2px 0 8px 26px;">
+            <div class="field-head">
+              <label class="group-label" for="tmc-lcl-path" data-i18n="tmc_lcl_label">TMC Location List (optional)</label>
+              <button type="button" class="help-tip" data-tip="tip_tmc_lcl" aria-label="Help: TMC Location List">?</button>
+            </div>
+            <div class="path-row">
+              <input type="text" id="tmc-lcl-path" class="mono" data-i18n-ph="tmc_lcl_ph" placeholder="Optional LCL folder, ZIP, or CSV">
+              <button type="button" class="btn-browse" id="tmc-lcl-browse" data-i18n="browse">Browse…</button>
+            </div>
+          </div>
+          <div class="toggle-row">
+            <label class="dot-toggle">
               <input type="checkbox" id="opt-compress">
               <span class="dot-toggle-label" data-i18n="tog_compress">05.CMP EXPBPE Compression</span>
               <span class="dot-toggle-sub">(~50% smaller)</span>
@@ -2719,6 +3017,53 @@ _INDEX_HTML = r"""<!DOCTYPE html>
           </span>
           <button type="button" class="btn-cancel" id="cancel-btn" disabled data-i18n="btn_cancel">Cancel</button>
         </div>
+
+        <details class="sd-panel" id="sd-panel">
+          <summary data-i18n="sdu_title">Update Existing SD Card (Keep MP3s)</summary>
+          <div>
+            <div class="field-head">
+              <label class="group-label" for="sdu-device" data-i18n="sdu_target">SD Card</label>
+              <button type="button" class="help-tip" data-tip="tip_sdu" aria-label="Help: Update Existing SD Card">?</button>
+            </div>
+            <div class="path-row">
+              <select id="sdu-device"></select>
+              <button type="button" class="btn-cancel" id="sdu-refresh" data-i18n="sdu_refresh">Refresh</button>
+            </div>
+            <div class="path-row hidden" id="sdu-img-row" style="margin-top:6px;">
+              <input type="text" id="sdu-img" class="mono" placeholder="card.img" data-i18n-aria="sdu_img" aria-label="Path of the .img file">
+              <button type="button" class="btn-browse" id="sdu-img-browse" data-i18n="browse">Browse…</button>
+            </div>
+          </div>
+          <div>
+            <div class="field-head">
+              <label class="group-label" for="sdu-iso" data-i18n="sdu_iso">New Map (.iso)</label>
+            </div>
+            <div class="path-row">
+              <input type="text" id="sdu-iso" class="mono" placeholder="map.iso">
+              <button type="button" class="btn-browse" id="sdu-iso-browse" data-i18n="browse">Browse…</button>
+            </div>
+          </div>
+          <div>
+            <button type="button" class="btn-cancel" id="sdu-check" style="height:33px;" data-i18n="sdu_check">Check Card (writes nothing)</button>
+          </div>
+          <div class="hidden" id="sdu-plan-wrap">
+            <dl class="sd-plan" id="sdu-plan" aria-live="polite"></dl>
+            <label class="dot-toggle" style="margin:11px 0;">
+              <input type="checkbox" id="sdu-confirm">
+              <span class="dot-toggle-label" data-i18n="sdu_confirm">Replace the map in partition 2 of this card</span>
+            </label>
+            <div>
+              <button type="button" class="btn-browse" id="sdu-write" style="height:33px;" disabled data-i18n="sdu_write">Update SD Card</button>
+            </div>
+          </div>
+          <div class="job-line hidden" id="sdu-progress">
+            <div class="scrubber-wrap" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="sdu-bar" data-i18n-aria="sdu_write" aria-label="Update SD Card">
+              <div class="scrubber-track"><div class="scrubber-fill" id="sdu-fill"><span class="scrubber-pip"></span></div></div>
+            </div>
+          </div>
+          <div class="job-note" id="sdu-note" aria-live="polite"></div>
+          <div class="error-box" id="sdu-error" role="alert"></div>
+        </details>
       </section>
 
       <section class="col-right" aria-label="Build Summary and Live Log">
@@ -2847,6 +3192,46 @@ const I18N = {
     upload_anyway: "Copy it anyway",
     upload_done: "The uploaded copy has been deleted. Choose the file again for another build.",
     big_file: "{name} is {size}. Use Browse… or paste its path, then nothing is copied.",
+    geo_title: "Geofabrik Region Downloader",
+    geo_search: "Search region, e.g. Bayern",
+    geo_list: "Regions",
+    geo_dir: "Download folder",
+    geo_download: "Download",
+    geo_live: "{n} regions",
+    geo_offline: "Offline: built-in list",
+    geo_none: "No region matches.",
+    geo_dach: "DACH",
+    geo_states: "German states",
+    geo_europe: "Europe",
+    geo_other: "More regions",
+    geo_starting: "Connecting to Geofabrik...",
+    geo_done: "{name} is selected as the source ({size}).",
+    geo_reused: "{name} was already up to date and is selected as the source ({size}).",
+    geo_unverified: "Geofabrik has no checksum for this file, so it was not verified.",
+    geo_cancelled: "Cancelled. Download again to continue where it stopped.",
+    sdu_title: "Update Existing SD Card (Keep MP3s)",
+    sdu_target: "SD Card",
+    sdu_refresh: "Refresh",
+    sdu_img: "Path of the .img file",
+    sdu_img_option: "Image file (.img)",
+    sdu_searching: "Looking for cards...",
+    sdu_layout_yes: "RNS-E card",
+    sdu_layout_no: "not an RNS-E card",
+    sdu_layout_unknown: "needs administrator rights",
+    sdu_iso: "New Map (.iso)",
+    sdu_need_iso: "Select the .iso with the new map.",
+    sdu_check: "Check Card (writes nothing)",
+    sdu_confirm: "Replace the map in partition 2 of this card",
+    sdu_write: "Update SD Card",
+    sdu_p1: "Partition 1",
+    sdu_p1_text: "FAT{bits}, {size}. UNTOUCHED: your MP3s stay safe.",
+    sdu_p2: "Partition 2",
+    sdu_p2_text: "Map 0x96, now {old}, new {next} (up to {max} possible).",
+    sdu_mounted: "Mounted",
+    sdu_mounted_text: "{paths}. Unmount the card before the update, but leave it in.",
+    sdu_done: "Map updated and verified. Eject the card before you remove it.",
+    tip_geo: "Downloads a ready-made OpenStreetMap extract from download.geofabrik.de, checks its MD5 and selects it as the source. An interrupted download continues, and a file that is still current is not loaded again. Start with a German state or a small country: big files take long to build.",
+    tip_sdu: "Writes only the hidden map partition (type 0x96) of a card that already works in the RNS-E. The music partition is never written, moved or resized. Only removable cards and sticks are listed, never disks of this computer. Writing to a card needs administrator rights on most systems.",
     disc_title: "Disc Title",
     country_label: "Country",
     bbox_label: "Crop Area",
@@ -2866,6 +3251,9 @@ const I18N = {
     tog_routing: "Routing Graph",
     tog_search: "Address Search",
     tog_pois: "POIs & Road Shields",
+    tog_tmc: "TMC Traffic Database",
+    tmc_lcl_label: "TMC Location List (optional)",
+    tmc_lcl_ph: "Browse ZIP/CSV/DAT or paste LCL folder path",
     tog_compress: "05.CMP EXPBPE Compression",
     btn_start: "Start Conversion",
     btn_cancel: "Cancel",
@@ -2906,6 +3294,8 @@ const I18N = {
     tip_routing: "Generates the multi-level routing graph (REGION.KWI) with speed limits, one-ways, and roundabouts. Uncheck for a map-only view.",
     tip_search: "Builds city, street, and house-number search indexes (IDX) for the RNS-E destination entry menu. Requires Routing Graph.",
     tip_pois: "Adds highway/federal road shields (e.g. A61, B41) and Special Destinations (fuel, parking, hospitals, restaurants, hotels, etc.).",
+    tip_tmc: "Builds a clean-room RDS-TMC traffic database in ALLDATA.KWI from OSM TMC tags (and an optional Location Code List) so your car's FM RDS-TMC tuner displays traffic alerts in the RNS-E Info list and detail screen. Note: OSM tags alone cover ~2% of German TMC codes — supply an ISO 14819-3 LCL for full coverage.",
+    tip_tmc_lcl: "Optional ISO 14819-3 Location Code List (use Browse… for a ZIP/CSV/DAT file, or paste an unpacked folder path) merged with OSM TMC tags. No official LCL is bundled due to redistribution restrictions.",
     tip_compress: "Compresses KIWI files with 05.CMP EXPBPE (~50% smaller image). Recommended for large states/countries or single-layer DVDs; adds a little build time.",
     tip_voice: "Generates open-source spoken turn-by-turn navigation prompts (VOICEDAT.KWI). Optional: without it, map, routing, and guidance arrows still work normally (silent).",
     tip_voice_engine: "Piper CPU runs fast on any CPU (~1 min). Qwen3 GPU uses CUDA/ROCm for natural neural voices or 3-second voice cloning. Custom WAV packs your own numbered .wav files. Cached Pack reuses a previously built voice pack.",
@@ -2954,6 +3344,46 @@ const I18N = {
     upload_anyway: "Trotzdem kopieren",
     upload_done: "Die hochgeladene Kopie wurde gelöscht. Für einen weiteren Bau die Datei neu wählen.",
     big_file: "{name} ist {size} groß. Mit Durchsuchen… oder eingefügtem Pfad wird nichts kopiert.",
+    geo_title: "Geofabrik-Regionen herunterladen",
+    geo_search: "Region suchen, z. B. Bayern",
+    geo_list: "Regionen",
+    geo_dir: "Download-Ordner",
+    geo_download: "Herunterladen",
+    geo_live: "{n} Regionen",
+    geo_offline: "Offline: eingebaute Liste",
+    geo_none: "Keine passende Region.",
+    geo_dach: "DACH",
+    geo_states: "Bundesländer",
+    geo_europe: "Europa",
+    geo_other: "Weitere Regionen",
+    geo_starting: "Verbinde mit Geofabrik...",
+    geo_done: "{name} ist als Quelle gewählt ({size}).",
+    geo_reused: "{name} war schon aktuell und ist als Quelle gewählt ({size}).",
+    geo_unverified: "Geofabrik bietet für diese Datei keine Prüfsumme an, sie ist ungeprüft.",
+    geo_cancelled: "Abgebrochen. Erneutes Herunterladen macht an dieser Stelle weiter.",
+    sdu_title: "Vorhandene SD-Karte aktualisieren (MP3s bleiben)",
+    sdu_target: "SD-Karte",
+    sdu_refresh: "Neu suchen",
+    sdu_img: "Pfad der .img-Datei",
+    sdu_img_option: "Image-Datei (.img)",
+    sdu_searching: "Suche Karten...",
+    sdu_layout_yes: "RNS-E-Karte",
+    sdu_layout_no: "keine RNS-E-Karte",
+    sdu_layout_unknown: "braucht Administratorrechte",
+    sdu_iso: "Neue Karte (.iso)",
+    sdu_need_iso: "Wähle die .iso mit der neuen Karte.",
+    sdu_check: "SD-Karte prüfen (schreibt nichts)",
+    sdu_confirm: "Karte in Partition 2 dieser SD-Karte ersetzen",
+    sdu_write: "SD-Karte aktualisieren",
+    sdu_p1: "Partition 1",
+    sdu_p1_text: "FAT{bits}, {size}. UNBERÜHRT: deine MP3s bleiben erhalten.",
+    sdu_p2: "Partition 2",
+    sdu_p2_text: "Karte 0x96, jetzt {old}, neu {next} (bis {max} möglich).",
+    sdu_mounted: "Eingehängt",
+    sdu_mounted_text: "{paths}. Vor dem Aktualisieren aushängen, die Karte aber stecken lassen.",
+    sdu_done: "Karte aktualisiert und geprüft. Vor dem Herausnehmen auswerfen.",
+    tip_geo: "Lädt einen fertigen OpenStreetMap-Ausschnitt von download.geofabrik.de, prüft die MD5-Summe und wählt ihn als Quelle. Ein abgebrochener Download geht weiter, eine noch aktuelle Datei wird nicht neu geladen. Am besten mit einem Bundesland oder kleinen Land anfangen: Große Dateien brauchen beim Bauen lange.",
+    tip_sdu: "Schreibt nur die versteckte Kartenpartition (Typ 0x96) einer SD-Karte, die im RNS-E schon läuft. Die Musikpartition wird weder verschoben noch verkleinert oder beschrieben. Zur Auswahl stehen nur Wechselmedien, nie Festplatten dieses Rechners. Zum Schreiben sind meist Administratorrechte nötig.",
     disc_title: "Disc-Titel",
     country_label: "Land",
     bbox_label: "Ausschnitt",
@@ -2973,6 +3403,9 @@ const I18N = {
     tog_routing: "Routing-Graph",
     tog_search: "Adresssuche",
     tog_pois: "POIs & Stra\u00dfenschilder",
+    tog_tmc: "TMC-Verkehrsdatenbank",
+    tmc_lcl_label: "TMC-Location-Code-Liste (optional)",
+    tmc_lcl_ph: "ZIP/CSV/DAT wählen oder LCL-Ordnerpfad einfügen",
     tog_compress: "05.CMP EXPBPE-Kompression",
     btn_start: "Konvertierung starten",
     btn_cancel: "Abbrechen",
@@ -3013,6 +3446,8 @@ const I18N = {
     tip_routing: "Erzeugt den mehrstufigen Routing-Graphen (REGION.KWI) inkl. Tempolimits, Einbahnstraßen und Kreisverkehren. Ohne Haken entsteht eine reine Anzeigekarte.",
     tip_search: "Erstellt Orts-, Straßen- und Hausnummern-Suchindizes (IDX) für die RNS-E-Zieleingabe. Benötigt den Routing-Graph.",
     tip_pois: "Fügt Autobahn-/Bundesstraßenschilder (z. B. A61, B41) sowie Sonderziele (Tankstellen, Parkplätze, Kliniken, Restaurants, Hotels usw.) hinzu.",
+    tip_tmc: "Erstellt eine Clean-Room RDS-TMC-Datenbank in ALLDATA.KWI aus OSM-TMC-Tags (und optional einer Location-Code-Liste), damit der FM-TMC-Tuner im Auto Verkehrsmeldungen in der RNS-E-Info-Liste und Detailansicht zeigt. Hinweis: Reine OSM-Tags decken in DE nur ~2 % der TMC-Codes ab — für volle Abdeckung eine ISO-14819-3-LCL angeben.",
+    tip_tmc_lcl: "Optionale ISO-14819-3 Location-Code-Liste (per Durchsuchen… als ZIP/CSV/DAT wählen oder entpackten Ordnerpfad einfügen). Aus Lizenzgründen wird keine offizielle LCL mitgeliefert.",
     tip_compress: "Komprimiert die KIWI-Dateien per 05.CMP EXPBPE (~50 % kleineres Image). Empfohlen für große Bundesländer/Länder oder Single-Layer-DVDs; dauert beim Bauen etwas länger.",
     tip_voice: "Erzeugt lizenzfreie gesprochene Navigationsansagen (VOICEDAT.KWI). Optional: ohne Haken funktionieren Karte, Routing und Pfeile trotzdem normal (stumm).",
     tip_voice_engine: "Piper CPU läuft schnell auf jeder CPU (~1 Min). Qwen3 GPU nutzt CUDA/ROCm für sehr natürliche Stimmen oder 3-Sekunden-Stimmklonen. Eigene WAVs packt eigene nummerierte .wav-Dateien. Cache-Paket nutzt ein bereits gebautes Paket sofort wieder.",
@@ -3058,6 +3493,7 @@ function updateReadyPreview() {
   if ($("opt-routing").checked) mods.push("Routing");
   if ($("opt-search").checked && $("opt-routing").checked) mods.push("Search + House Nr.");
   if ($("opt-pois").checked) mods.push("POIs & Shields");
+  if ($("opt-tmc").checked) mods.push("TMC");
   if ($("opt-voice").checked) mods.push("Voice");
   $("ready-modules").textContent = mods.length ? mods.join(" · ") : "Basemap only";
   $("ready-compress").textContent = $("opt-compress").checked ? "05.CMP EXPBPE (~50%)" : "Off (uncompressed)";
@@ -3089,6 +3525,8 @@ function applyLang(lang) {
     const k = el.getAttribute("data-i18n");
     if (dict[k]) el.textContent = dict[k];
   });
+  document.querySelectorAll("[data-i18n-ph]").forEach((el) => { el.placeholder = dict[el.dataset.i18nPh]; });
+  document.querySelectorAll("[data-i18n-aria]").forEach((el) => el.setAttribute("aria-label", dict[el.dataset.i18nAria]));
   $("bbox-input").placeholder = dict.bbox_placeholder;
   $("output-name").placeholder = dict.output_name_placeholder;
   $("sd-fat-mb").setAttribute("aria-label", dict.sd_mib_aria);
@@ -3098,6 +3536,9 @@ function applyLang(lang) {
   refreshOpenHelpTip();
   renderPresets();
   renderVoice();
+  renderRegions();
+  renderDevices();
+  renderPlan();
 }
 
 let activeTipBtn = null;
@@ -3740,23 +4181,295 @@ function offerUpload(file) {
   $("upload-status").textContent = I18N[currentLang].big_file.replace("{name}", file.name).replace("{size}", fmtBytes(file.size));
 }
 
+async function api(url, body) {
+  const res = await fetch(url, body && { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || "Request failed");
+  return data;
+}
+
+const fillIn = (text, values) => text.replace(/\{(\w+)\}/g, (_, key) => values[key]);
+
+function selectLocalSource(path, size) {
+  uploadedFile = null;
+  bigFile = null;
+  const name = path.split(/[\\/]/).pop();
+  $("upload-anyway").classList.add("hidden");
+  $("input-path").value = path;
+  $("output-name").placeholder = name.replace(/\.(osm\.pbf|pbf|gpkg)$/i, "");
+  $("upload-status").textContent = name + " (" + fmtBytes(size) + ")";
+  document.querySelectorAll("#fixtures-list .fx-chip").forEach((b) => b.classList.remove("active"));
+  updateReadyPreview();
+}
+
+function setBar(prefix, pct, state) {
+  $(prefix + "-progress").classList.remove("hidden");
+  $(prefix + "-fill").style.width = pct + "%";
+  $(prefix + "-fill").className = "scrubber-fill " + state;
+  $(prefix + "-bar").setAttribute("aria-valuenow", String(Math.round(pct)));
+}
+
+const GEO_DACH = ["germany", "austria", "switzerland", "liechtenstein", "dach"];
+let geoCatalog = null;
+let geoNote = null;
+let geoRunning = false;
+
+function renderRegions() {
+  if (!geoCatalog) return;
+  const t = I18N[currentLang];
+  const words = $("geo-search").value.toLowerCase().split(/\s+/).filter(Boolean);
+  const groups = [[t.geo_dach, []], [t.geo_states, []], [t.geo_europe, []], [t.geo_other, []]];
+  geoCatalog.regions.forEach((r) => {
+    const text = `${r.id} ${r.name} ${r.parent || ""}`.toLowerCase();
+    if (!words.every((w) => text.includes(w))) return;
+    const idx = GEO_DACH.includes(r.id) ? 0 : r.parent === "germany" ? 1 : r.parent === "europe" ? 2 : 3;
+    groups[idx][1].push(r);
+  });
+  const sel = $("geo-region");
+  const prev = sel.value;
+  const filled = groups.filter(([, regions]) => regions.length);
+  sel.replaceChildren(...filled.map(([label, regions]) => {
+    const group = document.createElement("optgroup");
+    group.label = label;
+    regions.sort((a, b) => a.name.localeCompare(b.name, currentLang));
+    group.append(...regions.map((r) => {
+      // There are two Georgias, so regions outside the first groups show their parent
+      return new Option(r.name + (label === t.geo_other && r.parent ? ` (${r.parent})` : ""), r.id);
+    }));
+    return group;
+  }));
+  sel.value = prev;
+  if (sel.selectedIndex < 0 && words.length && sel.options.length) sel.selectedIndex = 0;
+  $("geo-source").textContent = geoCatalog.source === "builtin" ? t.geo_offline : fillIn(t.geo_live, { n: geoCatalog.regions.length });
+  if (!filled.length) $("geo-note").textContent = t.geo_none;
+  else renderGeoNote();
+  updateGeoButton();
+}
+
+
+function updateGeoButton() {
+  $("geo-download").disabled = geoRunning || !$("geo-region").value;
+  $("geo-cancel").classList.toggle("hidden", !geoRunning);
+}
+
+function renderGeoNote() {
+  $("geo-note").textContent = geoNote ? geoNote(I18N[currentLang]) : "";
+}
+
+function showGeoStatus(st) {
+  geoRunning = st.status === "running";
+  updateGeoButton();
+  if (st.status === "idle") return;
+  const pct = st.status === "completed" ? 100 : st.total ? 100 * st.done / st.total : 0;
+  setBar("geo", pct, { running: "active", completed: "done", failed: "fail" }[st.status] || "");
+  geoNote = (t) => {
+    if (st.status === "running") {
+      return st.done ? `${pct.toFixed(0)}% \u00b7 ${fmtBytes(st.done)} / ${fmtBytes(st.total)} \u00b7 ${(st.speed_bps / 1e6).toFixed(1)} MB/s` : t.geo_starting;
+    }
+    if (st.status === "completed") {
+      const text = fillIn(st.reused ? t.geo_reused : t.geo_done, { name: st.path.split(/[\\/]/).pop(), size: fmtBytes(st.size_bytes) });
+      return st.verified ? text : text + " " + t.geo_unverified;
+    }
+    return st.status === "cancelled" ? t.geo_cancelled : st.error;
+  };
+  renderGeoNote();
+}
+
+async function pollGeo() {
+  try {
+    const st = await api("/api/geofabrik/status");
+    showGeoStatus(st);
+    if (st.status === "completed") selectLocalSource(st.path, st.size_bytes);
+  } catch (err) {
+    // the next poll tries again
+  }
+  if (geoRunning) setTimeout(pollGeo, 300);
+}
+
+async function startGeoDownload() {
+  showGeoStatus({ status: "running", done: 0, total: 0 });
+  try {
+    await api("/api/geofabrik/download", { region_id: $("geo-region").value, download_dir: $("geo-dir").value.trim() });
+    pollGeo();
+  } catch (err) {
+    showGeoStatus({ status: "failed", error: err.message });
+  }
+}
+
+async function initGeofabrik() {
+  $("geo-search").addEventListener("input", renderRegions);
+  $("geo-search").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !$("geo-download").disabled) startGeoDownload();
+  });
+  $("geo-region").addEventListener("change", updateGeoButton);
+  $("geo-download").addEventListener("click", startGeoDownload);
+  $("geo-cancel").addEventListener("click", () => api("/api/geofabrik/cancel", {}).catch(() => {}));
+  try {
+    geoCatalog = await api("/api/geofabrik/regions");
+    $("geo-dir").value = geoCatalog.default_dir;
+    renderRegions();
+    const st = await api("/api/geofabrik/status");
+    if (st.status === "running") pollGeo();
+  } catch (err) {
+    $("geo-note").textContent = err.message;
+  }
+}
+
+let sdDevices = [];
+let sdPlan = null;
+let sdBusy = false;
+
+function sdTarget() {
+  return $("sdu-device").value || $("sdu-img").value.trim();
+}
+
+function sdError(message) {
+  $("sdu-error").style.display = message ? "block" : "none";
+  $("sdu-error").textContent = message;
+}
+
+function updateSdButtons() {
+  $("sdu-write").disabled = sdBusy || !sdPlan || !$("sdu-confirm").checked || $("start-btn").disabled;
+  ["sdu-device", "sdu-refresh", "sdu-img", "sdu-iso", "sdu-check", "sdu-confirm"].forEach((id) => { $(id).disabled = sdBusy; });
+}
+
+// Any change of card or map needs a new check before writing.
+function resetPlan() {
+  sdPlan = null;
+  $("sdu-confirm").checked = false;
+  $("sdu-note").textContent = "";
+  $("sdu-progress").classList.add("hidden");
+  sdError("");
+  $("sdu-img-row").classList.toggle("hidden", $("sdu-device").value !== "");
+  renderPlan();
+}
+
+function renderDevices() {
+  const t = I18N[currentLang];
+  const layout = (d) => d.rnse_layout === null ? t.sdu_layout_unknown : d.rnse_layout ? t.sdu_layout_yes : t.sdu_layout_no;
+  fillSelect($("sdu-device"), [
+    ...sdDevices.map((d) => [d.path, `${d.model || d.path} \u00b7 ${(d.size_bytes / 1e9).toFixed(1)} GB \u00b7 ${d.path} \u00b7 ${layout(d)}`]),
+    ["", t.sdu_img_option]
+  ]);
+}
+
+function renderPlan() {
+  $("sdu-plan-wrap").classList.toggle("hidden", !sdPlan);
+  updateSdButtons();
+  if (!sdPlan) return;
+  const t = I18N[currentLang];
+  const info = sdPlan.info;
+  const rows = [
+    [t.sdu_p1, fillIn(t.sdu_p1_text, { bits: info.fat_bits, size: fmtBytes(info.part1_sectors * 512) })],
+    [t.sdu_p2, fillIn(t.sdu_p2_text, {
+      old: fmtBytes(info.part2_sectors * 512), next: fmtBytes(sdPlan.new_part2_sectors * 512), max: fmtBytes(info.max_part2_sectors * 512)
+    })]
+  ];
+  if (info.mountpoints.length) rows.push([t.sdu_mounted, fillIn(t.sdu_mounted_text, { paths: info.mountpoints.join(", ") })]);
+  $("sdu-plan").replaceChildren(...rows.flatMap(([key, value]) => {
+    const dt = document.createElement("dt");
+    const dd = document.createElement("dd");
+    dt.textContent = key;
+    dd.textContent = value;
+    return [dt, dd];
+  }));
+}
+
+async function loadSdDevices() {
+  resetPlan();
+  $("sdu-note").textContent = I18N[currentLang].sdu_searching;
+  $("sdu-refresh").disabled = true;
+  try {
+    const data = await api("/api/sd/devices");
+    sdDevices = data.devices;
+    if (!$("sdu-iso").value) $("sdu-iso").value = data.last_iso;
+  } catch (err) {
+    sdDevices = [];
+    sdError(err.message);
+  }
+  const before = $("sdu-device").value;
+  renderDevices();
+  // An RNS-E card that was just plugged in is what the user came for
+  if (!before) $("sdu-device").value = (sdDevices.find((d) => d.rnse_layout) || sdDevices[0] || { path: "" }).path;
+  $("sdu-img-row").classList.toggle("hidden", $("sdu-device").value !== "");
+  $("sdu-note").textContent = "";
+  $("sdu-refresh").disabled = false;
+}
+
+async function checkSd() {
+  resetPlan();
+  $("sdu-check").disabled = true;
+  try {
+    const plan = await api("/api/sd/inspect", { target: sdTarget(), iso_path: $("sdu-iso").value.trim() });
+    if (plan.new_part2_sectors === undefined) throw new Error(I18N[currentLang].sdu_need_iso);
+    sdPlan = plan;
+  } catch (err) {
+    sdError(err.message);
+  }
+  renderPlan();
+}
+
+async function writeSd() {
+  sdError("");
+  sdBusy = true;
+  updateSdButtons();
+  try {
+    const job = await api("/api/sd/update", { target: sdTarget(), iso_path: $("sdu-iso").value.trim(), confirm: $("sdu-confirm").checked });
+    activeJobId = job.job_id;
+    pollJob(activeJobId);
+  } catch (err) {
+    sdBusy = false;
+    sdError(err.message);
+    updateSdButtons();
+  }
+}
+
+function showSdJob(snap, running) {
+  $("cancel-btn").disabled = true;  // a half-written map is of no use to anyone
+  setBar("sdu", snap.progress_pct, running ? "active" : snap.status === "completed" ? "done" : "fail");
+  if (running) {
+    $("sdu-note").textContent = snap.progress_pct + "%";
+    return;
+  }
+  sdBusy = false;
+  sdPlan = null;
+  $("sdu-confirm").checked = false;
+  renderPlan();
+  $("sdu-note").textContent = snap.status === "completed" ? I18N[currentLang].sdu_done : "";
+  sdError(snap.error || "");
+}
+
+async function browseInto(input, kind) {
+  try {
+    const data = await api("/api/browse", { kind });
+    if (!data.path) return;
+    input.value = data.path;
+    resetPlan();
+  } catch (err) {
+    sdError(err.message);
+  }
+}
+
+function initSdUpdater() {
+  $("sd-panel").addEventListener("toggle", () => { if ($("sd-panel").open && !sdBusy) loadSdDevices(); });
+  $("sdu-refresh").addEventListener("click", loadSdDevices);
+  $("sdu-device").addEventListener("change", resetPlan);
+  $("sdu-img").addEventListener("input", resetPlan);
+  $("sdu-iso").addEventListener("input", resetPlan);
+  $("sdu-img-browse").addEventListener("click", () => browseInto($("sdu-img"), "img"));
+  $("sdu-iso-browse").addEventListener("click", () => browseInto($("sdu-iso"), "iso"));
+  $("sdu-check").addEventListener("click", checkSd);
+  $("sdu-confirm").addEventListener("change", updateSdButtons);
+  $("sdu-write").addEventListener("click", writeSd);
+}
+
 async function browseLocalFile() {
   $("browse-btn").disabled = true;
   $("upload-status").textContent = I18N[currentLang].browse_wait;
   try {
-    const res = await fetch("/api/browse", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || "Browse failed");
-    if (data.path) {
-      uploadedFile = null;
-      bigFile = null;
-      $("upload-anyway").classList.add("hidden");
-      $("input-path").value = data.path;
-      $("output-name").placeholder = data.path.split(/[\\/]/).pop().replace(/\.(osm\.pbf|pbf|gpkg)$/i, "");
-      document.querySelectorAll("#fixtures-list .fx-chip").forEach((b) => b.classList.remove("active"));
-      updateReadyPreview();
-    }
-    $("upload-status").textContent = data.path ? data.path.split(/[\\/]/).pop() + " (" + fmtBytes(data.size_bytes) + ")" : I18N[currentLang].drop_hint;
+    const data = await api("/api/browse", {});
+    if (data.path) selectLocalSource(data.path, data.size_bytes);
+    else $("upload-status").textContent = I18N[currentLang].drop_hint;
   } catch (err) {
     $("upload-status").textContent = err.message;
   } finally {
@@ -3836,6 +4549,12 @@ function updateJobUI(snap) {
   $("start-btn").disabled = running;
   $("cancel-btn").disabled = !running;
 
+  if (snap.kind === "sd") {
+    showSdJob(snap, running);
+    return;
+  }
+  updateSdButtons();
+
   if (!running && snap.kind !== "setup" && uploadedFile) {
     uploadedFile = null;
     $("input-path").value = "";
@@ -3849,6 +4568,10 @@ function updateJobUI(snap) {
 
   if (snap.status === "completed" && snap.stats) {
     if (snap.stats.voice) loadVoiceStatus();
+    if (snap.artifacts.iso) {
+      $("sdu-iso").value = snap.artifacts.iso.path;
+      resetPlan();
+    }
     const firstComplete = !hasCompletedResult;
     hasCompletedResult = true;
     const st = snap.stats;
@@ -3858,6 +4581,7 @@ function updateJobUI(snap) {
       ["Routing", st.regions ? `${st.regions} Regions / ${st.nodes.toLocaleString()} Nodes` : "Disabled"],
       ["Address Search", (st.cities || st.streets) ? `${st.cities} Cities / ${st.streets.toLocaleString()} Streets` : "Disabled"],
       ["POIs & Shields", st.pois ? `${st.pois.toLocaleString()} POIs / ${st.poi_meshes || 0} Meshes` : "Disabled"],
+      ["TMC Traffic", st.tmc && st.tmc.bytes ? `${st.tmc.locations.toLocaleString()} Locations (${fmtBytes(st.tmc.bytes)})` : (st.tmc ? "0 OSM TMC tags" : "Disabled")],
       ["05.CMP EXPBPE", st.compression ? `${st.compression.ratio_pct}% (${fmtBytes(st.compression.after_bytes)})` : `Uncompressed (${st.iso_backend})`]
     ];
     if (st.voice) rows.push(["VOICEDAT.KWI", `${fmtBytes(st.voice.bytes)} / ${st.voice.clips} clips (${st.voice.engine})`]);
@@ -3950,6 +4674,8 @@ async function startBuild() {
     routing: $("opt-routing").checked,
     address_search: $("opt-search").checked,
     pois: $("opt-pois").checked,
+    tmc: $("opt-tmc").checked,
+    tmc_lcl_path: $("opt-tmc").checked ? $("tmc-lcl-path").value.trim() : "",
     compress: $("opt-compress").checked,
     iso_backend: $("iso-backend").value,
     ...sdPayload(),
@@ -3995,6 +4721,8 @@ document.addEventListener("DOMContentLoaded", () => {
   loadDefaults();
   initMap();
   initVoice();
+  initGeofabrik();
+  initSdUpdater();
   initHelpTips();
   $("lang-toggle").addEventListener("click", () => applyLang(currentLang === "en" ? "de" : "en"));
 
@@ -4027,6 +4755,19 @@ document.addEventListener("DOMContentLoaded", () => {
   });
   $("opt-search").addEventListener("change", updateReadyPreview);
   $("opt-pois").addEventListener("change", updateReadyPreview);
+  $("opt-tmc").addEventListener("change", () => {
+    $("tmc-lcl-wrap").classList.toggle("hidden", !$("opt-tmc").checked);
+    updateReadyPreview();
+  });
+  $("tmc-lcl-browse").addEventListener("click", async () => {
+    try {
+      const data = await api("/api/browse", { kind: "tmc" });
+      if (data.path) $("tmc-lcl-path").value = data.path;
+    } catch (err) {
+      $("error-box").style.display = "block";
+      $("error-box").textContent = err.message;
+    }
+  });
   $("opt-compress").addEventListener("change", updateReadyPreview);
   $("iso-backend").addEventListener("change", updateReadyPreview);
 

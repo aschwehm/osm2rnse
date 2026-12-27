@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
@@ -11,6 +12,30 @@ from pathlib import Path
 from typing import IO
 
 WORK_DIR_NAME = ".osm2rnse_tmp"
+
+
+def user_data_dir(app: str = "osm2rnse") -> Path:
+    """Writable per-user data directory for frozen (.app / .exe / AppImage) builds."""
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / app
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA")
+        return (Path(base) if base else Path.home() / "AppData" / "Local") / app
+    xdg = os.environ.get("XDG_DATA_HOME")
+    return (Path(xdg) if xdg else Path.home() / ".local" / "share") / app
+
+
+def clean_subprocess_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Environment for external child tools without PyInstaller's bundled LD_LIBRARY_PATH."""
+    env = dict(os.environ)
+    if getattr(sys, "frozen", False):
+        if "LD_LIBRARY_PATH_ORIG" in env:
+            env["LD_LIBRARY_PATH"] = env["LD_LIBRARY_PATH_ORIG"]
+        else:
+            env.pop("LD_LIBRARY_PATH", None)
+    if extra:
+        env.update(extra)
+    return env
 
 
 def _lock(file: IO[bytes]) -> bool:

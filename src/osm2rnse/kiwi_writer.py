@@ -13,6 +13,7 @@ from array import array
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any
 
 from osm2rnse.kiwi_geo import (
@@ -60,6 +61,7 @@ from osm2rnse.index_writer import (
 )
 from osm2rnse.osm_reader import OsmDataset
 from osm2rnse.poi_writer import PoiIndexStats, build_poi_index_files, build_poi_indexdat_kwi
+from osm2rnse.tmc_writer import MHR_INDEX, WINDOW_BYTES, TmcBuildStats, build_tmc_database, read_location_list
 from osm2rnse.verpara_writer import MID_BYTES, build_pct2mng_kwi, build_verpara_kwi, shield_code
 
 SECTOR_SIZE = 2048
@@ -131,6 +133,7 @@ class BuildStats:
     region_stats: RegionBuildStats | None = None
     address_stats: AddressIndexStats | None = None
     poi_stats: PoiIndexStats | None = None
+    tmc_stats: TmcBuildStats | None = None  # None: built without TMC
 
 
 def detect_country_code(lon: float, lat: float, country: str = "auto") -> int:
@@ -1766,8 +1769,12 @@ def _assemble_alldata_internal(
     countries: tuple[str, ...] = ("DE",),
     pois: bool = True,
     pool: WorkerPool | None = None,
+    tmc: bytes = b"",
 ) -> tuple[bytes, BuildStats, list[Level], list[RegionPartition]]:
-    """Build ALLDATA.KWI; also return the routing graph (Level 2 first) and the regions for REGION.KWI."""
+    """Build ALLDATA.KWI; also return the routing graph (Level 2 first) and the regions for REGION.KWI.
+
+    ``tmc`` is the database of build_tmc_database(), in whole sectors.
+    """
     pool = pool or WorkerPool(1)
     stats = BuildStats(parcels_by_level={})
     l0_parcels = tiled_parcels.get(0, {})
@@ -1897,12 +1904,15 @@ def _assemble_alldata_internal(
     if routing:
         struct.pack_into(">IH12s", mhr, 1 * 18, 0, 5, b"REGION.KWI\x00\x00")
         struct.pack_into(">IH12s", mhr, 2 * 18, 0, 4, b"INDEXDAT.KWI")
+    if tmc:  # the record only covers the window that the unit loads at once
+        window = encode_dsa(cur_sec * SECTOR_SIZE), WINDOW_BYTES // LOG_SIZE
+        struct.pack_into(">IH12s", mhr, MHR_INDEX * 18, *window, b"")
     struct.pack_into(">IH12s", mhr, 29 * 18, 2 << 8, 34, b"\x00" * 12)
     if pois:
         struct.pack_into(">IH12s", mhr, 30 * 18, 0, 1, b"PCT2MNG.KWI\x00")
 
     del all_parcel_blobs
-    body = [mhr, meta_bytes, pdmdh_bytes, *parcel_stream, parman_stream]
+    body = [mhr, meta_bytes, pdmdh_bytes, *parcel_stream, parman_stream, tmc]
     out = b"".join([build_datavol(title=title, bbox=bbox, data_version=content_version(body)), *body])
     stats.alldata_bytes = len(out)
     return out, stats, hierarchy, partitions
@@ -1947,10 +1957,21 @@ def build_kiwi_disc_files(
     dataset: OsmDataset | None = None,
     pois: bool = True,
     pool: WorkerPool | None = None,
+    enable_tmc: bool = True,
+    tmc_lcl_path: str | Path | None = None,
+    address_search: bool = True,
 ) -> tuple[bytes, dict[str, bytes], BuildStats]:
-    """Build ALLDATA.KWI plus routing/index/VERPARA sidecar files (REGION.KWI, INDEXDAT.KWI, IDX/*.IDX, VERPARA.KWI)."""
+    """Build ALLDATA.KWI plus routing/index/VERPARA sidecar files (REGION.KWI, INDEXDAT.KWI, IDX/*.IDX, VERPARA.KWI).
+
+    ``enable_tmc`` adds the texts and places for RDS-TMC messages, from the tags of ``dataset`` and from the location
+    code list ``tmc_lcl_path``, see read_location_list().
+    """
     overall_bbox = _overall_parcel_bbox(tiled_parcels, bbox)
     countries = map_countries(dataset, overall_bbox, country)
+    tmc, tmc_stats = b"", None
+    if enable_tmc:
+        listed = read_location_list(tmc_lcl_path) if tmc_lcl_path else []
+        tmc, tmc_stats = build_tmc_database(dataset, listed)
     alldata, stats, hierarchy, partitions = _assemble_alldata_internal(
         tiled_parcels,
         title=title,
@@ -1959,7 +1980,9 @@ def build_kiwi_disc_files(
         countries=countries,
         pois=pois,
         pool=pool,
+        tmc=tmc,
     )
+    stats.tmc_stats = tmc_stats
     extra_files: dict[str, bytes] = {}
     if routing:
         extra_files["SPW.CFG"] = build_spw_cfg([COUNTRIES[iso].code for iso in countries])
@@ -1977,13 +2000,16 @@ def build_kiwi_disc_files(
         extra_files["REGION.KWI"] = region_bytes
         extra_files["IDX/ZONESEL.IDX"] = build_zonesel_idx([COUNTRIES[iso] for iso in countries])
         include_poi_idx = bool(pois and dataset is not None)
-        if dataset is not None:
+        include_addr_idx = bool(address_search and dataset is not None)
+        itsdt_paths: tuple[str, ...] = ()
+        if include_addr_idx or include_poi_idx:
             region_links = main_network([lnk for lst in links_by_region.values() for lnk in lst])
-            addr_files, addr_stats = build_address_index_files(dataset, countries, links=region_links)
-            extra_files.update(addr_files)
-            stats.address_stats = addr_stats
-            itsdt_paths = tuple(f.replace("/", "\\") for f in addr_files if f.startswith("IDX/ITSDT"))
-            if pois:
+            if include_addr_idx:
+                addr_files, addr_stats = build_address_index_files(dataset, countries, links=region_links)
+                extra_files.update(addr_files)
+                stats.address_stats = addr_stats
+                itsdt_paths = tuple(f.replace("/", "\\") for f in addr_files if f.startswith("IDX/ITSDT"))
+            if include_poi_idx:
                 poi_files, poi_stats = build_poi_index_files(
                     dataset, links=region_links, countries=countries, poig=len(itsdt_paths) + 1
                 )
@@ -1995,7 +2021,7 @@ def build_kiwi_disc_files(
                 poidt_paths=("IDX\\POIDT001.IDX",) if include_poi_idx else (),
                 itsdt_paths=itsdt_paths,
             )
-            if dataset is not None
+            if (include_addr_idx or include_poi_idx)
             else build_indexdat_kwi(overall_bbox)
         )
     return alldata, extra_files, stats

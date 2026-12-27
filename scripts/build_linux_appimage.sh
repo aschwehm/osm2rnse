@@ -63,16 +63,21 @@ cat > "$APPDIR/osm2rnse.svg" <<'SVG'
 SVG
 cp "$APPDIR/osm2rnse.svg" "$APPDIR/.DirIcon"
 
-# Locate or download appimagetool
+# Locate or download pinned appimagetool release with SHA-256 verification
+APPIMAGETOOL_VERSION="1.9.1"
+APPIMAGETOOL_SHA256_X86_64="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
 TOOL="${APPIMAGETOOL:-}"
 if [ -z "$TOOL" ]; then
     if command -v appimagetool >/dev/null 2>&1; then
         TOOL="$(command -v appimagetool)"
     else
-        TOOL="$WORK/appimagetool-${ARCH}.AppImage"
+        TOOL="$WORK/appimagetool-${APPIMAGETOOL_VERSION}-${ARCH}.AppImage"
         if [ ! -x "$TOOL" ]; then
             curl -fsSL -o "$TOOL" \
-                "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${ARCH}.AppImage"
+                "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-${ARCH}.AppImage"
+            if [ "$ARCH" = "x86_64" ]; then
+                echo "${APPIMAGETOOL_SHA256_X86_64}  ${TOOL}" | sha256sum -c -
+            fi
             chmod +x "$TOOL"
         fi
     fi

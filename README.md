@@ -2,7 +2,7 @@
 
 [English](README.md) | [Deutsch](README.de.md)
 
-![Version 0.0.6a (Alpha)](https://img.shields.io/badge/version-0.0.6a%20(Alpha)-red)
+![Version 0.0.7a (Alpha)](https://img.shields.io/badge/version-0.0.7a%20(Alpha)-red)
 [![CI](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml)
 [![Release](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
@@ -10,7 +10,7 @@
 
 **Build your own navigation maps for the Audi RNS-E 193 / 193PU from OpenStreetMap.**
 osm2rnse turns an `.osm.pbf` or `.gpkg` extract into a routable DVD-ISO or SD card image: pure Python,
-no runtime dependencies, Linux and Windows, command line or local browser GUI.
+no runtime dependencies, Linux, macOS (Apple Silicon & Intel), and Windows (x64 & ARM64), command line or local browser GUI.
 
 **[Project website](https://aschwehm.github.io/osm2rnse/)** · **[Releases](https://github.com/aschwehm/osm2rnse/releases)**
 
@@ -26,13 +26,13 @@ On-screen menus and controls belong to that firmware and its rights holders.*
 > `v0.0.3b` passed a **live real-car road test on an Audi RNS-E 193** (`pcbbc 0310` firmware, SD Slot 2 `0x96`):
 > 2D/3D maps, search, routing, roundabout exit announcements, one-way icons, 3–4 s rerouting, clean zoomed-out
 > overview labels, and **spoken `VOICEDAT.KWI` voice guidance over car speakers** all worked.
-> **`v0.0.6a` (Alpha)** completes a full ground-truth QA audit (40 bidirectional routes & 20 city pairs
-> cross-checked against live OSRM and the emulator, 249 unit/regression tests): fixes accented/umlaut names in
-> every `LISTE` view (0 blank rows), restores all towns without POIs to city search (+2,127 towns in RLP), adds
-> statewide street-search city disambiguation (`SRAL`), eliminates long-distance "route not found" rejections &
-> +65% L8 detours, restores federal roads/shields/city labels at 7–15 km zoom, sharpens house-number accuracy,
-> keeps street names in dense-city turn boxes, and adds a deterministic Windows-safe MBR disk signature — on top
-> of on-screen speed-limit signs and content-hashed `DATA VERSION` for saved address-book destinations.
+> **`v0.0.7a` (Alpha)** adds **standalone binaries for all 5 platforms** (Windows x64 & ARM64 `.exe`,
+> macOS Apple Silicon & Intel `.app`, Linux `x86_64` `.AppImage`), a built-in **one-click Geofabrik region
+> downloader** (resumable HTTPS with MD5 check), a **non-destructive SD card Partition 2 (`0x96`) updater**
+> that replaces only the map while keeping your FAT16/FAT32 MP3 music bit-identical (with full SHA-256 read-back
+> verification), and a **clean-room RDS-TMC traffic database** (`ALLDATA.KWI` record `27`, `0xaf50`) displaying
+> traffic messages with road shields, directions, and hazard icons in the RNS-E `Info` list and detail screen
+> (emulator-verified; map overlay / dynamic rerouting via parcel frame 3 is specified as follow-up).
 > Use at your own risk and do **not** modify the unit's firmware.
 
 If you own an RNS-E 193 and want to try a disc, please
@@ -67,14 +67,17 @@ Failures are as useful as successes. Read [hardware testing](docs/HARDWARE_TESTI
 | Quality-filtered POIs: nearby, in a city, by name | ✅ |
 | 8 European countries: DE/AT/CH/LI verified; FR/NL/BE/LU codes derived | ✅ |
 | `05.CMP` `EXPBPE` compression (about 50% smaller) | ✅ |
-| Pure-Python ISO 9660 and `0x96` SD card images (FAT16 + FAT32, 4/8/16/32 GB presets, optional `--sd-fit-data`) | ✅ |
-| Browser GUI (Linux, Windows `.bat` / `.exe`) with map bounding box selection & Voice Studio | ✅ |
+| Pure-Python ISO 9660, `0x96` SD images (FAT16 + FAT32, 4/8/16/32 GB presets, `--sd-fit-data`) & non-destructive Partition 2 updater (`--update-sd`, keeps MP3s bit-identical; verified on `.img`, real physical card writes need testing) | ✅ |
+| Built-in Geofabrik region downloader (`--list-regions`, `--download`, resumable HTTPS + MD5 check) in CLI & GUI | ✅ |
+| Clean-room RDS-TMC traffic database (`ALLDATA.KWI` record `27` from OSM `TMC:*` tags + optional `--tmc-lcl`): `Info` list, detail view, road shields & hazard icons (emulator-verified; OSM-only covers ~2% of DE codes — supply an ISO 14819-3 LCL for full coverage) | ✅ |
+| Standalone GUI & CLI across Linux (`x86_64` AppImage), macOS (`arm64` & `x86_64` `.app`), and Windows (`x64` & `arm64` `.exe`) with map area selector & Voice Studio | ✅ |
 | Spoken voice guidance (`VOICEDAT.KWI`: WAV folder, Piper CPU, Qwen3-TTS GPU) — verified in real car | ✅ |
 
 | Not yet / untested | |
 |---|---|
 | Physical DVD-R / DVD+R burn test & stock firmware test | 🚧 |
-| TMC / dynamic traffic | 🚧 |
+| TMC map overlay ("Show on map") & dynamic traffic detours (parcel frame 3 documented in `docs/formats/TMC.md`, planned next) + live car FM RDS-TMC reception test | 🚧 |
+| Physical SD card raw-device `--update-sd` tests on Windows & macOS (verified on `.img` + mocked device enumeration) | 🚧 |
 | Cross-border multi-country PBF builds | 🚧 |
 | RNS-E 192 (non-193PU) | 🚧 |
 
@@ -82,10 +85,11 @@ Failures are as useful as successes. Read [hardware testing](docs/HARDWARE_TESTI
 
 | Page | Content |
 |---|---|
-| [Quickstart](docs/QUICKSTART.md) | Install on Linux / Windows, browser GUI, Windows `.exe`, command line |
-| [Gallery](docs/GALLERY.md) | Twelve screenshots of OpenStreetMap-built maps, speed signs, and the GUI |
+| [Quickstart](docs/QUICKSTART.md) | Standalone downloads (Windows/macOS/Linux), Geofabrik download, SD Partition 2 updater, TMC & Voice Studio |
+| [Gallery](docs/GALLERY.md) | Thirteen screenshots of OpenStreetMap-built maps, speed signs, TMC traffic info, and the GUI |
 | [Architecture](docs/ARCHITECTURE.md) | Pipeline, disc files, emulator verification and upstream patches |
 | [Hardware testing](docs/HARDWARE_TESTING.md) | Safety notes and the test report checklist |
+| [AGENTS.md](AGENTS.md) | Contributor guide and KIWI/RNS-E invariants for AI coding agents |
 
 ## Reversed file formats
 
@@ -94,6 +98,7 @@ Byte layouts of every file, starting at the [format overview](docs/formats/READM
 [Disc and SD layout](docs/formats/DISC_AND_SD_LAYOUT.md) ·
 [05.CMP](docs/formats/05_CMP.md) ·
 [ALLDATA.KWI](docs/formats/ALLDATA_KWI.md) ·
+[RDS-TMC traffic](docs/formats/TMC.md) ·
 [REGION.KWI](docs/formats/REGION_KWI.md) ·
 [Address and intersection search](docs/formats/ADDRESS_AND_INTERSECTION_IDX.md) ·
 [POI search](docs/formats/POI_IDX.md) ·

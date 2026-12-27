@@ -2,7 +2,7 @@
 
 [English](README.md) | [Deutsch](README.de.md)
 
-![Version 0.0.6a (Alpha)](https://img.shields.io/badge/version-0.0.6a%20(Alpha)-red)
+![Version 0.0.7a (Alpha)](https://img.shields.io/badge/version-0.0.7a%20(Alpha)-red)
 [![CI](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml)
 [![Release](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
@@ -10,7 +10,7 @@
 
 **Eigene Navigationskarten für das Audi RNS-E 193 / 193PU aus OpenStreetMap.**
 osm2rnse macht aus einem `.osm.pbf`- oder `.gpkg`-Auszug ein routingfähiges DVD-ISO oder SD-Karten-Image:
-reines Python ohne Laufzeitabhängigkeiten, Linux und Windows, Kommandozeile oder lokale Browser-Oberfläche.
+reines Python ohne Laufzeitabhängigkeiten, Linux, macOS (Apple Silicon & Intel) und Windows (x64 & ARM64), Kommandozeile oder lokale Browser-Oberfläche.
 
 **[Projekt-Website](https://aschwehm.github.io/osm2rnse/)** · **[Releases](https://github.com/aschwehm/osm2rnse/releases)**
 
@@ -26,12 +26,13 @@ Menüs und Bedienelemente gehören zu dieser Firmware und ihren Rechteinhabern.*
 > `v0.0.3b` hat die **Live-Testfahrt auf einem echten Audi RNS-E 193** (`pcbbc 0310`, SD-Slot 2 `0x96`) bestanden:
 > 2D/3D-Karte, Zielsuche, Routing, Kreisverkehr-Ausfahrtsansagen, Einbahn-Symbole, 3–4-s-Rerouting, saubere
 > Übersichtskarte und **gesprochene `VOICEDAT.KWI`-Sprachausgabe über die Autolautsprecher** liefen stabil.
-> **`v0.0.6a` (Alpha)** schließt ein komplettes Ground-Truth-QA-Audit ab (40 bidirektionale Strecken & 20
-> Städtepaare gegen Live-OSRM und Emulator geprüft, 249 Tests): behebt Umlaute/Akzente/ß in allen `LISTE`-Ansichten
-> (0 Leerzeilen), macht alle Orte ohne POI wieder suchbar (+2.127 Orte in RLP), ergänzt landesweite Ortsauswahl bei
-> Straßensuche (`SRAL`), beseitigt „Route nicht gefunden“ & +65-%-Umwege auf Langstrecken, bringt Bundesstraßen,
-> Schilder und Ortsnamen ab 7–15 km zurück, verbessert Hausnummern & Straßennamen in dichten Innenstädten und setzt
-> eine eindeutige MBR-Signatur — zusätzlich zu Tempolimit-Schildern und inhaltsbasierter `DATA VERSION` für das Adressbuch.
+> **`v0.0.7a` (Alpha)** ergänzt **Standalone-Builds für alle 5 Plattformen** (Windows x64 & ARM64 `.exe`,
+> macOS Apple Silicon & Intel `.app`, Linux `x86_64` `.AppImage`), einen eingebauten **One-Click-Geofabrik-Downloader**
+> (HTTPS mit Resume & MD5-Prüfung), einen **nicht-destruktiven SD-Partition-2-Updater (`0x96`)**, der nur die Karte
+> tauscht und deine FAT16/FAT32-MP3s bit-identisch unangetastet lässt (inkl. vollständigem SHA-256-Readback), sowie
+> eine **Clean-Room RDS-TMC-Verkehrsdatenbank** (`ALLDATA.KWI` Record `27`, `0xaf50`) für Verkehrsmeldungen mit
+> Straßenschildern, Richtungen und Warnsymbolen in der RNS-E-`Info`-Liste und Detailansicht (im Emulator geprüft;
+> Kartensymbole / dynamische Umleitung über Parcel-Frame 3 sind als nächster Schritt dokumentiert).
 > Nutzung auf eigenes Risiko, die Gerätefirmware **nicht** verändern.
 
 Du hast ein RNS-E 193 und willst eine Disc ausprobieren? Dann
@@ -67,14 +68,17 @@ oder kopiere diese Tabelle:
 | Qualitätsgefilterte Sonderziele: Nähe, im Ort, per Name | ✅ |
 | 8 europäische Länder: DE/AT/CH/LI geprüft; Codes für FR/NL/BE/LU abgeleitet | ✅ |
 | `05.CMP`-`EXPBPE`-Kompression (etwa 50 % kleiner) | ✅ |
-| ISO 9660 in reinem Python und `0x96`-SD-Images (FAT16 + FAT32, 4/8/16/32-GB-Presets, optional `--sd-fit-data`) | ✅ |
-| Browser-GUI (Linux, Windows `.bat` / `.exe`) mit Ausschnittwahl & Voice Studio | ✅ |
+| ISO 9660 in reinem Python, `0x96`-SD-Images (FAT16 + FAT32, 4/8/16/32-GB-Presets, `--sd-fit-data`) & nicht-destruktiver Partition-2-Updater (`--update-sd`, MP3s bleiben bit-identisch; auf `.img` geprüft, echte Rohkarten-Tests gesucht) | ✅ |
+| Eingebauter Geofabrik-Regions-Downloader (`--list-regions`, `--download`, HTTPS mit Resume & MD5-Prüfung) in CLI & GUI | ✅ |
+| Clean-Room RDS-TMC-Datenbank (`ALLDATA.KWI` Record `27` aus OSM-`TMC:*`-Tags + optional `--tmc-lcl`): `Info`-Liste, Detailansicht, Straßenschilder & Warnsymbole (im Emulator geprüft; reine OSM-Tags decken in DE nur ~2 % ab — für volle Abdeckung eigene ISO-14819-3-LCL einbinden) | ✅ |
+| Standalone-GUI & CLI für Linux (`x86_64` AppImage), macOS (`arm64` & `x86_64` `.app`) und Windows (`x64` & `arm64` `.exe`) mit Ausschnittwahl & Voice Studio | ✅ |
 | Sprachausgabe (`VOICEDAT.KWI`: WAV-Ordner, Piper CPU, Qwen3-TTS GPU) — im echten Auto geprüft | ✅ |
 
 | Noch nicht / ungetestet | |
 |---|---|
 | Physischer DVD-R/DVD+R-Brenntest & Stock-Firmware | 🚧 |
-| TMC / dynamische Verkehrsdaten | 🚧 |
+| TMC-Kartenanzeige („Meldung auf der Karte zeigen“) & dynamische Stauumfahrung (Parcel-Frame 3 in `docs/formats/TMC.md` dokumentiert, nächster Schritt) + Live-FM-TMC-Empfang im Auto | 🚧 |
+| Physische SD-Karten-Direktschreibtests (`--update-sd`) unter Windows & macOS (auf `.img` und mit gemockter Geräteerkennung geprüft) | 🚧 |
 | Grenzüberschreitende Builds aus Mehrländer-PBF | 🚧 |
 | RNS-E 192 (nicht 193PU) | 🚧 |
 
@@ -82,10 +86,11 @@ oder kopiere diese Tabelle:
 
 | Seite | Inhalt |
 |---|---|
-| [Schnellstart](docs/QUICKSTART.md) | Installation unter Linux / Windows, Browser-GUI, Windows-`.exe`, Kommandozeile |
-| [Galerie](docs/GALLERY.md) | Zwölf Screenshots der OpenStreetMap-Karten, Tempolimits und der GUI |
+| [Schnellstart](docs/QUICKSTART.md) | Standalone-Downloads (Windows/macOS/Linux), Geofabrik-Download, SD-Partition-2-Updater, TMC & Voice Studio |
+| [Galerie](docs/GALLERY.md) | Dreizehn Screenshots der OpenStreetMap-Karten, Tempolimits, TMC-Meldungen und der GUI |
 | [Architektur](docs/ARCHITECTURE.md) | Pipeline, Dateien der Disc, Emulator-Prüfung und Upstream-Patches |
 | [Hardwaretest](docs/HARDWARE_TESTING.md) | Sicherheitshinweise und Checkliste für den Testbericht |
+| [AGENTS.md](AGENTS.md) | Leitfaden und KIWI/RNS-E-Invarianten für KI-Coding-Agenten |
 
 ## Dokumentierte Dateiformate (Englisch)
 
@@ -94,6 +99,7 @@ Byte-Aufbau aller Dateien, Einstieg über die [Format-Übersicht](docs/formats/R
 [Disc- und SD-Aufbau](docs/formats/DISC_AND_SD_LAYOUT.md) ·
 [05.CMP](docs/formats/05_CMP.md) ·
 [ALLDATA.KWI](docs/formats/ALLDATA_KWI.md) ·
+[RDS-TMC-Verkehrsdaten](docs/formats/TMC.md) ·
 [REGION.KWI](docs/formats/REGION_KWI.md) ·
 [Adress- und Kreuzungssuche](docs/formats/ADDRESS_AND_INTERSECTION_IDX.md) ·
 [Sonderzielsuche](docs/formats/POI_IDX.md) ·

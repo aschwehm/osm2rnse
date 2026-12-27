@@ -7,9 +7,11 @@
 osm2rnse has passed **live real-car road tests** on a physical Audi RNS-E 193 (`pcbbc 0310` firmware,
 SD Slot 2 `0x96` image): boot, 2D/3D maps, city/street/house-number search, POIs, routing, roundabout
 exit announcements, one-way icons, 3–4 s rerouting, and **spoken `VOICEDAT.KWI` voice guidance** over the
-car speakers all worked. `v0.0.4a` fixes the remaining road-test findings (straight-on maneuver spam,
-long regional detours, non-car access/driveway filtering, snapping, and 1 km village labels); physical
-DVD-R/DVD+R burns and stock firmware remain untested so far.
+car speakers all worked. `v0.0.4a`–`v0.0.7a` add straight-on maneuver fixes, on-screen speed-limit signs,
+content-hashed `DATA VERSION` for saved address-book destinations, full OSRM/emulator QA fixes, 5-platform
+standalone apps, one-click Geofabrik downloads, a non-destructive SD Partition 2 (`0x96`) updater, and a
+clean-room RDS-TMC traffic database (`Info` list + detail view). Physical DVD-R/DVD+R burns, stock firmware,
+physical Windows/macOS SD raw writes, and live car FM RDS-TMC reception remain untested so far.
 
 ### Why a pure map disc or SD card cannot brick an RNS-E 193
 
@@ -79,8 +81,10 @@ or copy this:
 | Routing | | |
 | Search (city, street, house number, intersection) | | |
 | POIs | | |
-| Road shields | | |
+| Road shields & speed-limit signs | | |
 | Voice guidance (`VOICEDAT.KWI`, if enabled) | | |
+| SD Partition 2 updater (`--update-sd`, MP3s preserved) | | |
+| RDS-TMC `Info` list / live FM reception | | |
 
 **Observations / photos:**
 ```

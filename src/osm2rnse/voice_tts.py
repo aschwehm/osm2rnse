@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from osm2rnse import voice_phrases, voice_writer
+from osm2rnse.workdir import clean_subprocess_env, user_data_dir
 
 LogCb = Callable[[str], None]
 CancelCb = Callable[[], bool]
@@ -134,7 +135,9 @@ class VoicePack:
 
 
 def default_root() -> Path:
-    """The source checkout when running from one, else the current directory."""
+    """The source checkout when running from one, per-user data dir when frozen, else cwd."""
+    if getattr(sys, "frozen", False):
+        return user_data_dir()
     repo = Path(__file__).resolve().parents[2]
     return repo if (repo / "src" / "osm2rnse").is_dir() else Path.cwd()
 
@@ -174,7 +177,7 @@ def engine_installed(engine: str) -> bool:
 
 def _command_output(cmd: list[str]) -> str:
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False, env=clean_subprocess_env())
     except (OSError, subprocess.SubprocessError):
         return ""
     return res.stdout if res.returncode == 0 else ""
@@ -223,7 +226,7 @@ def detect_voice_environment(packs_dir: Path | None = None) -> dict[str, Any]:
 
 def _stream(cmd: list[str], log: LogCb, cancel: CancelCb | None = None, cwd: Path | None = None) -> None:
     """Run cmd, hand every output line to log, kill it when cancel() turns true."""
-    env = {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
+    env = clean_subprocess_env({"PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"})
     try:
         proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",

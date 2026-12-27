@@ -18,6 +18,10 @@ on-screen menus and controls belong to that firmware and its rights holders. The
 
 ![On-screen speed-limit signs](images/guidance-speed-limits.png)
 
+## Clean-room RDS-TMC traffic list and detail view
+
+![Clean-room RDS-TMC traffic list and detail view](images/tmc-traffic-info.png)
+
 ## Automatic 50 m junction zoom
 
 ![Automatic 50 m junction zoom](images/guidance-junction-zoom.png)

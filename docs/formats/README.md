@@ -7,9 +7,10 @@ so you can read the table and then jump to working code in [`src/osm2rnse`](../.
 
 | Page | Files | Writer |
 |---|---|---|
-| [Disc and SD layout](DISC_AND_SD_LAYOUT.md) | ISO 9660 tree, `PAD.BIN`, `0x96` SD image | `iso_builder.py`, `iso_pure.py`, `sd_builder.py` |
+| [Disc and SD layout](DISC_AND_SD_LAYOUT.md) | ISO 9660 tree, `PAD.BIN`, `0x96` SD image & Partition 2 updater | `iso_builder.py`, `iso_pure.py`, `sd_builder.py`, `sd_updater.py` |
 | [05.CMP](05_CMP.md) | `05.CMP` block table and `EXPBPE` compression | `compress_bpe.py` |
 | [ALLDATA.KWI](ALLDATA_KWI.md) | Map parcels: roads, background, names | `kiwi_geo.py`, `kiwi_writer.py` |
+| [RDS-TMC traffic database](TMC.md) | `ALLDATA.KWI` record 27 (`0xaf50`) Alert-C locations, events, texts & parcel frame 3 | `tmc_writer.py` |
 | [REGION.KWI](REGION_KWI.md) | Routing graph | `region_writer.py` |
 | [Address and intersection search](ADDRESS_AND_INTERSECTION_IDX.md) | `INDEXDAT.KWI`, `ZONESEL`, `ZN*SRC`, `FMCDT`, `SADSR`, `ITSSR`, `ITSDT` | `index_writer.py`, `countries.py` |
 | [POI search](POI_IDX.md) | `ARGSR`, `ARSSR`, `POIDT`, `POISR`, `ZNPOISRC` | `poi_writer.py` |

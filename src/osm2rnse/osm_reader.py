@@ -110,6 +110,30 @@ class PoiFeature:
     phone: str | None = None
 
 
+@dataclass(slots=True)
+class TmcLocation:
+    """One RDS-TMC location code (ISO 14819-3), from OSM tags or from a location code list."""
+
+    cid: int  # country ID of the location table, e.g. 58 = Germany
+    table: int
+    code: int
+    kind: str  # "P" point, "L" road or segment, "A" area
+    lon: float | None = None
+    lat: float | None = None
+    name: str | None = None  # point: junction; road: its negative end; area: its name
+    second: str | None = None  # road: its positive end
+    ref: str | None = None  # road number
+    exit_ref: str | None = None
+    street: str | None = None  # road name or crossing road
+    negative: int = 0  # codes of the neighbours and of the road and area this location belongs to
+    positive: int = 0
+    linear: int = 0
+    area: int = 0
+    type: int = 0  # 0 = not known
+    subtype: int = 0
+    urban: bool = False
+
+
 @dataclass
 class OsmDataset:
     roads: list[RoadFeature] = field(default_factory=list)
@@ -119,6 +143,7 @@ class OsmDataset:
     addresses: list[AddressPoint] = field(default_factory=list)
     pois: list[PoiFeature] = field(default_factory=list)
     barriers: list[tuple[float, float]] = field(default_factory=list)  # points that no car can pass
+    tmc: list[TmcLocation] = field(default_factory=list)  # a code may occur more than once
     bbox: BBox | None = None
 
 
@@ -512,6 +537,60 @@ def is_car_barrier(tags: dict[str, str]) -> bool:
     return kind in _CAR_BARRIERS if access is None else not access
 
 
+MAX_TMC_CODE = 63487  # higher numbers have other uses in ISO 14819-3
+_TMC_KEY = re.compile(r"TMC:cid_(\d{1,3}):tabcd_(\d{1,2}):(\w+)$")
+_TMC_KINDS = {"point": "P", "segment": "L", "road": "L", "area": "A"}
+_TMC_ENDS = re.compile(r"^(?:[A-Z]+ ?\d+\w*:? )?(\S.*?) +[-\u2013] +(\S.*?)(?: +\[\w+\])?$")
+
+
+def _tmc_code(text: str | None) -> int:
+    """Return a location code of a tag value, 0 if it is none; mappers append signs such as '12345+'."""
+    found = re.match(r"\s*(\d+)", text or "")
+    return int(found[1]) if found and 0 < int(found[1]) <= MAX_TMC_CODE else 0
+
+
+def parse_tmc_tags(tags: dict[str, str], relation: bool = False) -> list[TmcLocation]:
+    """Return the TMC locations an OSM object is tagged with, without their position.
+
+    Knows ``TMC:cid_<c>:tabcd_<t>:LocationCode`` and, on relations, the newer ``table=<c>:<t>`` + ``lcd=*``.
+    """
+    tables: dict[tuple[int, int], dict[str, str]] = {}
+    for key, value in tags.items():
+        if key.startswith("TMC:cid_") and (found := _TMC_KEY.match(key)):
+            tables.setdefault((int(found[1]), int(found[2])), {})[found[3]] = value
+    if relation and "lcd" in tags and (found := re.fullmatch(r"(\d{1,3}):(\d{1,2})", tags.get("table", ""))):
+        kind = {"P": "Point", "L": "Road", "A": "Area"}.get(tags.get("class", "")[:1])
+        kind = kind or tags.get("type", "").removeprefix("tmc:").capitalize()
+        tables.setdefault((int(found[1]), int(found[2])), {"LocationCode": tags["lcd"], "Class": kind})
+    out = []
+    for (cid, table), tmc in tables.items():
+        kind = _TMC_KINDS.get(tmc.get("Class", "").lower())
+        if kind is None and "Class" not in tmc:
+            boundary = tags.get("type") == "boundary" or "boundary" in tags
+            kind = "P" if not relation else "A" if boundary else "L" if tags.get("route") == "road" else "P"
+        if kind is None or cid > 63 or not 0 < table < 64:  # ferries and other classes no message refers to
+            continue
+        for value in tmc.get("LocationCode", "").split(";"):
+            if not (code := _tmc_code(value)):
+                continue
+            loc = TmcLocation(cid, table, code, kind)
+            loc.negative, loc.positive = _tmc_code(tmc.get("PrevLocationCode")), _tmc_code(tmc.get("NextLocationCode"))
+            name = tags.get("name")
+            if kind == "L":
+                loc.ref = tags.get("ref")
+                unwrapped = re.sub(r"^TMC \d+ \((.*)\)$", r"\1", name or "")
+                if ends := _TMC_ENDS.match(unwrapped):
+                    loc.name, loc.second = ends[1], ends[2]
+            elif kind == "A":
+                loc.name = re.sub(r"\s*[\[(][^\])]*\d+[^\])]*[\])]$", "", name) if name else None
+            elif tags.get("highway") == "motorway_junction":
+                loc.name, loc.exit_ref, loc.type, loc.subtype = name, tags.get("ref"), 1, 3
+            elif not relation and not tags.get("highway", "").endswith("way"):
+                loc.name = name
+            out.append(loc)
+    return out
+
+
 def _compute_dataset_bbox(ds: OsmDataset) -> BBox:
     min_lon = 180.0
     min_lat = 90.0
@@ -803,14 +882,16 @@ def read_gpkg(path: Path, bbox: BBox | None = None) -> OsmDataset:
                         "other_tags LIKE '%tourism%'",
                         "other_tags LIKE '%shop%'",
                         "other_tags LIKE '%railway%'",
+                        "other_tags LIKE '%TMC:cid%'",
                     ]
                 )
             if "barrier" in cols:
                 where_parts.append("barrier IS NOT NULL")
             elif has_other:
                 where_parts.append("other_tags LIKE '%barrier%'")
-            sql_cols = ", ".join(c if c in cols else "NULL" for c in (geom_col, "name", "place", "barrier", "other_tags"))
-            for blob, name, place, barrier, other_tags in cur.execute(
+            wanted = (geom_col, "name", "place", "barrier", "highway", "ref", "other_tags")
+            sql_cols = ", ".join(c if c in cols else "NULL" for c in wanted)
+            for blob, name, place, barrier, highway, ref, other_tags in cur.execute(
                 f'SELECT {sql_cols} FROM "points" WHERE {" OR ".join(where_parts)}'
             ):
                 decoded = decode_gpkg_geom(blob)
@@ -822,6 +903,11 @@ def read_gpkg(path: Path, bbox: BBox | None = None) -> OsmDataset:
                     ds.barriers.append((lon, lat))
                 if bbox and not (bbox[0] <= lon <= bbox[2] and bbox[1] <= lat <= bbox[3]):
                     continue
+                # shortcut: only TMC codes on points, the relations of a GeoPackage carry no member list
+                columns = {"name": name, "highway": highway, "ref": ref}
+                for loc in parse_tmc_tags({**tags, **{k: v for k, v in columns.items() if v}}):
+                    loc.lon, loc.lat = lon, lat
+                    ds.tmc.append(loc)
                 if place in SUPPORTED_PLACES and name:
                     ds.places.append(
                         PlaceFeature(
@@ -1187,9 +1273,12 @@ def _inside(lon: float, lat: float, bbox: BBox | None) -> bool:
     return bbox is None or (bbox[0] <= lon <= bbox[2] and bbox[1] <= lat <= bbox[3])
 
 
-def _parse_relations(groups: list[memoryview], st: list[str]) -> list[tuple[str, str | None, list[int]]]:
-    """Return (kind, name, outer way IDs) of the multipolygons that the map shows."""
+def _parse_relations(
+    groups: list[memoryview], st: list[str]
+) -> tuple[list[tuple[str, str | None, list[int]]], list[tuple[TmcLocation, list[int], list[int]]]]:
+    """Return (kind, name, outer way IDs) of the shown multipolygons and (location, node IDs, way IDs) for TMC."""
     out: list[tuple[str, str | None, list[int]]] = []
+    tmc: list[tuple[TmcLocation, list[int], list[int]]] = []
     for grp in groups:
         for gf, gw, gv in _iter_pb_fields(grp):
             if gf != 4 or gw != 2:
@@ -1201,6 +1290,13 @@ def _parse_relations(groups: list[memoryview], st: list[str]) -> list[tuple[str,
                 elif rw == 2 and rf == 9:
                     lists[rf] = list(accumulate(_unpack_svarints(rv)))  # type: ignore[arg-type]
             tags = {st[k]: st[v] for k, v in zip(lists.get(2, ()), lists.get(3, ())) if k < len(st) and v < len(st)}
+            for loc in parse_tmc_tags(tags, relation=True):
+                nodes, ways = (
+                    [mid for mid, mt in zip(lists.get(9, ()), lists.get(10, ())) if mt == wanted] for wanted in (0, 1)
+                )
+                # A segment only needs its ways to find its points, and a whole road has too many of them
+                whole = loc.kind == "A" or (loc.kind == "L" and "route" in tags)
+                tmc.append((loc, [] if loc.kind != "P" else nodes, [] if whole else ways))
             if tags.get("type") != "multipolygon" or not (kind := _classify_polygon(tags)):
                 continue
             outer = [
@@ -1210,16 +1306,17 @@ def _parse_relations(groups: list[memoryview], st: list[str]) -> list[tuple[str,
             ]
             if outer:
                 out.append((kind, tags.get("name"), outer))
-    return out
+    return out, tmc
 
 
 def _scan_blob(task: tuple[str, int, int, BBox | None]) -> tuple[Any, ...]:
-    """First pass over one blob: node ID range, tagged nodes, IDs near the bbox, ways present, multipolygons."""
+    """First pass over one blob: node ID range, tagged nodes, IDs near the bbox, ways present, multipolygons, TMC."""
     path, offset, size, bbox = task
     st_mv, groups, granularity, lat_offset, lon_offset = _parse_pbf_block_header(_read_blob(path, offset, size))
     kinds = {gf for grp in groups for gf, gw, _gv in _iter_pb_fields(grp) if gw == 2}
     st = _parse_stringtable(st_mv) if st_mv is not None and kinds & {1, 2, 4} else []
-    relations = _parse_relations(groups, st) if 4 in kinds else []
+    relations, tmc_relations = _parse_relations(groups, st) if 4 in kinds else ([], [])
+    tmc_nodes: list[tuple[int, TmcLocation]] = []
     id_range = None
     near = array("q")
     places: list[tuple] = []
@@ -1228,7 +1325,11 @@ def _scan_blob(task: tuple[str, int, int, BBox | None]) -> tuple[Any, ...]:
     barriers: list[tuple[float, float]] = []
     if kinds & {1, 2}:
         keys = {sid: k for sid, k in enumerate(st) if k in _NODE_KV_KEYS or _POI_TAG_RE.match(k)}
-        want_tags = not {"place", "addr:housenumber", "amenity", "tourism", "railway", "shop", "barrier"}.isdisjoint(st)
+        has_tmc = b"TMC:cid_" in bytes(st_mv or b"")
+        if has_tmc:
+            keys.update((sid, k) for sid, k in enumerate(st) if k in ("highway", "ref") or k.startswith("TMC:cid_"))
+        poi_keys = {"place", "addr:housenumber", "amenity", "tourism", "railway", "shop", "barrier"}
+        want_tags = has_tmc or not poi_keys.isdisjoint(st)
         if bbox is not None:
             pad = 0.05
             lon0 = math.floor(((bbox[0] - pad) * 1e9 - lon_offset) / granularity) - 1
@@ -1246,7 +1347,7 @@ def _scan_blob(task: tuple[str, int, int, BBox | None]) -> tuple[Any, ...]:
                     [n for n, y, x in zip(ids, lats, lons) if lon0 <= x <= lon1 and lat0 <= y <= lat1]
                 )
             pos, end = 0, len(kvs)
-            for y, x in zip(lats, lons):
+            for nid, y, x in zip(ids, lats, lons):
                 if pos >= end:
                     break
                 if kvs[pos] == 0:
@@ -1267,6 +1368,10 @@ def _scan_blob(task: tuple[str, int, int, BBox | None]) -> tuple[Any, ...]:
                     barriers.append((lon, lat))
                 if not _inside(lon, lat, bbox):
                     continue
+                if has_tmc:
+                    for loc in parse_tmc_tags(tags):
+                        loc.lon, loc.lat = lon, lat
+                        tmc_nodes.append((nid, loc))
                 name, place = tags.get("name"), tags.get("place")
                 if place in SUPPORTED_PLACES and name:
                     places.append((lon, lat, name, place, _parse_population(tags.get("population"))))
@@ -1277,7 +1382,7 @@ def _scan_blob(task: tuple[str, int, int, BBox | None]) -> tuple[Any, ...]:
                     ctgy, pname, address, phone = poi
                     pois.append((lon, lat, pname, ctgy, address, phone))
         id_range = (min(lo), max(hi)) if lo else None
-    return id_range, 3 in kinds, near.tobytes(), places, addresses, pois, barriers, relations
+    return id_range, 3 in kinds, near.tobytes(), places, addresses, pois, barriers, relations, tmc_nodes, tmc_relations
 
 
 def _contains(ids: Any, value: int) -> bool:
@@ -1285,8 +1390,10 @@ def _contains(ids: Any, value: int) -> bool:
     return pos < len(ids) and ids[pos] == value
 
 
-def _scan_ways(task: tuple[str, int, int, Any, Any]) -> tuple[bytes, bytes, list[tuple[int, bytes, bool]]]:
-    """Second pass over one blob: (marshalled map features with node IDs, node IDs they need, relation members).
+def _scan_ways(
+    task: tuple[str, int, int, Any, Any],
+) -> tuple[bytes, bytes, list[tuple[int, bytes, bool]], list[tuple[TmcLocation, int]]]:
+    """Second pass over one blob: (marshalled map features with node IDs, node IDs they need, relation members, TMC).
 
     ``near`` holds the sorted node IDs around the bbox (None = whole file), ``members`` the ways of multipolygons.
     """
@@ -1295,7 +1402,8 @@ def _scan_ways(task: tuple[str, int, int, Any, Any]) -> tuple[bytes, bytes, list
     members = shared_view(members_handle)
     st_mv, groups, _g, _lao, _loo = _parse_pbf_block_header(_read_blob(path, offset, size))
     st = _parse_stringtable(st_mv) if st_mv is not None else []
-    relevant = {i for i, s in enumerate(st) if s in _WAY_FILTER_KEYS}
+    relevant = {i for i, s in enumerate(st) if s in _WAY_FILTER_KEYS or s.startswith("TMC:cid_")}
+    tmc_ways: list[tuple[TmcLocation, int]] = []
     roads: list[tuple] = []
     bg_lines: list[tuple] = []
     polygons: list[tuple] = []
@@ -1331,6 +1439,7 @@ def _scan_ways(task: tuple[str, int, int, Any, Any]) -> tuple[bytes, bytes, list
             elif not touches:
                 continue
             tags = {st[k]: st[v] for k, v in zip(keys, vals) if k < len(st) and v < len(st)}
+            tmc_ways.extend((loc, refs[len(refs) // 2]) for loc in parse_tmc_tags(tags) if loc.kind == "P")
             name = tags.get("name")
             before = len(roads) + len(bg_lines) + len(polygons) + len(addresses) + len(pois)
             hw = tags.get("highway")
@@ -1365,7 +1474,7 @@ def _scan_ways(task: tuple[str, int, int, Any, Any]) -> tuple[bytes, bytes, list
             if len(roads) + len(bg_lines) + len(polygons) + len(addresses) + len(pois) > before:
                 needed.update(refs)
     features = marshal.dumps((roads, bg_lines, polygons, addresses, pois))
-    return features, array("q", sorted(needed)).tobytes(), rel_ways
+    return features, array("q", sorted(needed)).tobytes(), rel_ways, tmc_ways
 
 
 _ID_BUCKET = 1 << 22  # node IDs per bucket; one bucket is sorted at a time
@@ -1492,9 +1601,11 @@ def read_pbf(path: Path, bbox: BBox | None = None, pool: WorkerPool | None = Non
     node_blobs: list[tuple[int, int, int, int]] = []
     way_blobs: list[tuple[int, int]] = []
     near = array("q")
+    tmc_nodes: dict[int, list[TmcLocation]] = {}
+    tmc_relations: list[tuple[TmcLocation, list[int], list[int]]] = []
     scans = pool.map(_scan_blob, ((file, offset, size, bbox) for offset, size in data_blobs))
     for (offset, size), scan in zip(data_blobs, scans):
-        id_range, has_ways, near_raw, places, addresses, pois, barriers, rels = scan
+        id_range, has_ways, near_raw, places, addresses, pois, barriers, rels, tmc_points, tmc_rels = scan
         if id_range:
             node_blobs.append((offset, size, *id_range))
         if has_ways:
@@ -1505,21 +1616,27 @@ def read_pbf(path: Path, bbox: BBox | None = None, pool: WorkerPool | None = Non
         ds.pois.extend(PoiFeature(*p) for p in pois)
         ds.barriers.extend(barriers)
         relations.extend(rels)
+        tmc_relations.extend(tmc_rels)
+        for nid, loc in tmc_points:
+            tmc_nodes.setdefault(nid, []).append(loc)
+            ds.tmc.append(loc)
     if any(a[3] >= b[2] for a, b in zip(node_blobs, node_blobs[1:])):  # file is not sorted by ID
         near = array("q", sorted(near))
 
     try:
-        members = pool.share(array("q", sorted({wid for _k, _n, wids in relations for wid in wids})))
+        members = pool.share(array("q", sorted({wid for _a, _b, wids in (*relations, *tmc_relations) for wid in wids})))
         near_handle = None if bbox is None else pool.share(near)
         features: list[bytes] = []
         member_refs: dict[int, tuple[bytes, bool]] = {}
         buckets: dict[int, bytearray] = {}
-        for raw, needed_raw, rel_ways in pool.map(
+        tmc_places: list[tuple[TmcLocation, int]] = []  # locations that lie where a node is
+        for raw, needed_raw, rel_ways, tmc_ways in pool.map(
             _scan_ways, ((file, offset, size, near_handle, members) for offset, size in way_blobs)
         ):
             features.append(raw)
             _bucket_ids(buckets, memoryview(needed_raw).cast("q"))
             member_refs.update((wid, (refs, touches)) for wid, refs, touches in rel_ways)
+            tmc_places.extend(tmc_ways)
         pool.free_shared()
         del near, near_handle, members
 
@@ -1528,7 +1645,20 @@ def read_pbf(path: Path, bbox: BBox | None = None, pool: WorkerPool | None = Non
             ways = [member_refs[wid] for wid in wids if wid in member_refs]
             if any(touches for _refs, touches in ways):
                 shapes.append((kind, name, [refs for refs, _t in ways]))
-        del relations, member_refs
+        for loc, nodes, wids in tmc_relations:
+            refs = [memoryview(member_refs[wid][0]).cast("q") for wid in wids if wid in member_refs]
+            if loc.kind == "L":
+                for nid in {n for way in refs for n in way if n in tmc_nodes}:
+                    for point in tmc_nodes[nid]:
+                        if point.kind == "P" and (point.cid, point.table) == (loc.cid, loc.table):
+                            point.linear = loc.code
+                ds.tmc.append(loc)
+            elif loc.kind == "A":
+                ds.tmc.append(loc)
+            elif nodes or refs:
+                tmc_places.append((loc, nodes[0] if nodes else refs[0][len(refs[0]) // 2]))
+        _bucket_ids(buckets, memoryview(array("q", sorted({n for _loc, n in tmc_places}))))
+        del relations, tmc_relations, tmc_nodes, member_refs
         for group in chunked(shapes, 500):
             rel_ids = {r for _k, _n, ways in group for refs in ways for r in memoryview(refs).cast("q")}
             _bucket_ids(buckets, memoryview(array("q", sorted(rel_ids))))
@@ -1554,6 +1684,13 @@ def read_pbf(path: Path, bbox: BBox | None = None, pool: WorkerPool | None = Non
             for i, (x, y) in enumerate(zip(got_lon, got_lat), a):
                 if x != MISSING:
                     lons[i], lats[i] = x, y
+
+        for loc, nid in tmc_places:
+            pos = bisect_left(node_ids, nid)
+            if pos < len(node_ids) and node_ids[pos] == nid and lons[pos] != MISSING:
+                loc.lon, loc.lat = lons[pos] * 1e-7, lats[pos] * 1e-7
+                if _inside(loc.lon, loc.lat, bbox):
+                    ds.tmc.append(loc)
 
         table = tuple(pool.share(arr) for arr in (node_ids, lons, lats))
         if pool.workers > 1:

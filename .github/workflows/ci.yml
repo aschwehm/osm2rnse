@@ -65,7 +65,7 @@ jobs:
       matrix:
         include:
           - label: linux-x86_64-appimage
-            os: ubuntu-latest
+            os: ubuntu-22.04
             arch: x64
             kind: linux
           - label: windows-x64-exe

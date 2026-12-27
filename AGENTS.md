@@ -29,8 +29,10 @@ Read [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`docs/formats/README.md`](docs/fo
 | `src/osm2rnse/verpara_writer.py` | `VERPARA.KWI` road shields / POI icons and `PCT2MNG.KWI` management table |
 | `src/osm2rnse/compress_bpe.py` | Pure-Python `EXPBPE` / `BCMP` block compressor and `05.CMP` table |
 | `src/osm2rnse/voice_writer.py`, `voice_tts.py`, `voice_phrases.py` | `VOICEDAT.KWI` spoken guidance synthesis (WAV folder, Piper CPU, Qwen3-TTS) |
-| `src/osm2rnse/iso_builder.py`, `iso_pure.py`, `sd_builder.py` | Pure-Python ISO 9660 Level 1 + `xorriso` backend, MBR + FAT16/FAT32 + `0x96` SD card images |
-| `src/osm2rnse/cli.py`, `gui.py`, `parallel.py`, `workdir.py`, `countries.py` | CLI, local browser GUI, `WorkerPool`, temp-dir locking, country & `ZONESEL` definitions |
+| `src/osm2rnse/tmc_writer.py` | Clean-room RDS-TMC database (`ALLDATA.KWI` record `27`, `0xaf50`) from OSM `TMC:*` tags and optional ISO 14819-3 location lists |
+| `src/osm2rnse/iso_builder.py`, `iso_pure.py`, `sd_builder.py`, `sd_updater.py` | Pure-Python ISO 9660 Level 1 + `xorriso` backend, MBR + FAT16/FAT32 + `0x96` SD images, and non-destructive Partition 2 updater (keeps Partition 1 MP3s bit-identical) |
+| `src/osm2rnse/geofabrik.py` | Pure-Python Geofabrik catalog, HTTPS-allowlisted resumable `.osm.pbf` downloader with `.md5` check |
+| `src/osm2rnse/cli.py`, `gui.py`, `parallel.py`, `workdir.py`, `countries.py` | CLI, local browser GUI, `WorkerPool`, temp-dir locking, per-user frozen data dir, country & `ZONESEL` definitions |
 | `docs/formats/` | Public byte-level specs for every generated file |
 | `scripts/` | Launchers and standalone packagers (`build_windows_exe.ps1`, `build_macos_app.sh`, `build_linux_appimage.sh`) |
 | `site/` | Vanilla HTML/CSS/JS GitHub Pages site (no build toolchain) |
@@ -48,6 +50,8 @@ Breaking any of these causes real-hardware crashes, silent routing failures, or 
 - **`SPW.CFG`, `PCT2MNG.KWI`, `EXPCTVGA.KWI`, `PCTVGA.KWI`, `VERPARA.KWI`** stay **uncompressed** alongside `05.CMP`.
 - **DVD threshold vs `--sd-fit-data`:** Optical drives / emulators require `> 450,000` sectors (~879 MiB via `PAD.BIN`) to detect a DVD; `--sd-fit-data` omits `PAD.BIN` for SD Partition 2 (`0x96`) only.
 - **MBR disk signature:** Write a deterministic non-zero 32-bit disk ID at MBR offset `0x1B8` so Windows does not collide multiple SD images.
+- **Non-destructive SD Partition 2 updater (`sd_updater.py`):** Never bypass removable-device checks, never write any byte below `part2_start_lba * 512` except MBR bytes `462..478` (last, after `fsync`), verify card MBR fingerprint against swap, and perform full SHA-256 read-back across the whole ISO range.
+- **Clean-room RDS-TMC (`tmc_writer.py`, `docs/formats/TMC.md`):** Never embed OEM location tables or vendor text blobs; generate `ALLDATA.KWI` record `27` (`0xaf50`) strictly from OSM `TMC:*` tags and/or user-supplied open ISO 14819-3 location lists.
 
 ### `ALLDATA.KWI` & Guidance (`docs/formats/ALLDATA_KWI.md`)
 - **Content-hashed `DATA VERSION` (Sector 0 `+0xE0`):** Always derive `DATA VERSION NN/NN/NN/NN` from the map body (`content_version()`). A constant version prevents the RNS-E from re-snapping saved address-book / NVRAM destinations after a map update.

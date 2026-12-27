@@ -2,16 +2,21 @@
 
 [README](../README.md) · [Gallery](GALLERY.md) · [Architecture](ARCHITECTURE.md) · [Hardware testing](HARDWARE_TESTING.md)
 
-Read the [emulator-only safety note](HARDWARE_TESTING.md) before putting a disc into a car.
+Read the [hardware testing & safety notes](HARDWARE_TESTING.md) before putting a disc or SD card into a car.
 
-## Windows: standalone `.exe`
+## Standalone downloads (no Python needed)
 
-Download `osm2rnse-gui-windows-x64.exe` from [Releases](https://github.com/aschwehm/osm2rnse/releases) and run it.
-No Python installation is needed. `SHA256SUMS.txt` in the same release lets you verify the download:
+Download the pre-built GUI bundle for your platform from [Releases](https://github.com/aschwehm/osm2rnse/releases)
+and verify it against `SHA256SUMS.txt` in the same release:
 
-```powershell
-Get-FileHash .\osm2rnse-gui-windows-x64.exe -Algorithm SHA256
-```
+- **Windows (x64 & ARM64):** `osm2rnse-gui-windows-x64.exe` or `osm2rnse-gui-windows-arm64.exe`
+  ```powershell
+  Get-FileHash .\osm2rnse-gui-windows-x64.exe -Algorithm SHA256
+  ```
+- **macOS (Apple Silicon & Intel):** `osm2rnse-gui-macos-arm64.zip` or `osm2rnse-gui-macos-x86_64.zip`. Unzip to get
+  `osm2rnse.app`. Because the app is ad-hoc signed (not notarized with an Apple Developer ID), open it on first launch
+  via **Right-click → Open** (or run `xattr -dr com.apple.quarantine osm2rnse.app` in Terminal).
+- **Linux (`x86_64`):** `osm2rnse-gui-linux-x86_64.AppImage` (`chmod +x osm2rnse-gui-linux-x86_64.AppImage && ./osm2rnse-gui-linux-x86_64.AppImage`, or run with `--appimage-extract-and-run` if FUSE is unavailable).
 
 ## Install from source
 
@@ -46,33 +51,61 @@ The GUI listens on `127.0.0.1:8765` by default. `--port` and `--no-browser` are 
 scripts\osm2rnse-gui.bat
 ```
 
-To build the Windows `.exe` yourself (needs PyInstaller):
+To build standalone binaries yourself (needs PyInstaller):
 
 ```powershell
+# Windows (x64 or ARM64)
 powershell -ExecutionPolicy Bypass -File scripts\build_windows_exe.ps1
+```
+
+```bash
+# macOS (arm64 or x86_64)
+./scripts/build_macos_app.sh
+
+# Linux (x86_64 AppImage)
+./scripts/build_linux_appimage.sh
 ```
 
 ## Command line
 
-Get an extract from [Geofabrik](https://download.geofabrik.de/). On Windows use `.venv\Scripts\osm2rnse`.
+Download a region directly from [Geofabrik](https://download.geofabrik.de/) or pass your own `.osm.pbf` / `.gpkg`.
+On Windows use `.venv\Scripts\osm2rnse`.
 
 ```bash
-# PBF to compressed DVD-ISO
-.venv/bin/osm2rnse liechtenstein.osm.pbf -o out/li.iso --compress --iso-backend pure
+# 1) Built-in Geofabrik region downloader (resumable HTTPS + MD5 check)
+.venv/bin/osm2rnse --list-regions bayern
+.venv/bin/osm2rnse --download rheinland-pfalz -o out/rlp.iso --compress --iso-backend pure
 
-# One country, one bounding box (min_lon,min_lat,max_lon,max_lat)
+# 2) One country, one bounding box (min_lon,min_lat,max_lon,max_lat)
 .venv/bin/osm2rnse region.osm.pbf -o out/bk.iso --country DE --bbox 7.747,49.755,8.045,49.928
 
-# SD card image (0x96): compact 16 MiB FAT16, or full FAT32 card preset (4/8/16/32 GB)
+# 3) SD card image (0x96): compact 16 MiB FAT16, or full FAT32 card preset (4/8/16/32 GB)
 .venv/bin/osm2rnse region.osm.pbf -o out/bk.img
 .venv/bin/osm2rnse region.osm.pbf -o out/bk_32gb.img --sd-card-gb 32
 
 # Auto-size Partition 2 strictly to the generated nav data (omit ~883 MiB DVD PAD.BIN)
 .venv/bin/osm2rnse region.osm.pbf -o out/bk_32gb.img --sd-card-gb 32 --sd-fit-data
 
+# 4) Non-destructive SD Partition 2 (0x96) updater (keeps FAT16/FAT32 MP3s bit-identical!)
+#    Note: verified on .img files; physical card writes on Linux/macOS/Windows need admin rights and real-hardware testing.
+.venv/bin/osm2rnse --list-sd-devices
+.venv/bin/osm2rnse --update-sd out/bk_32gb.img --iso out/new_map.iso --dry-run
+.venv/bin/osm2rnse --update-sd out/bk_32gb.img --iso out/new_map.iso --yes
+
+# 5) Clean-room RDS-TMC traffic database (ON by default from OSM TMC:* tags)
+.venv/bin/osm2rnse region.osm.pbf -o out/bk.iso --tmc-lcl /path/to/lcl_dir_or_zip_or_csv
+.venv/bin/osm2rnse region.osm.pbf -o out/bk.iso --no-tmc
+
 # DVD-ISO plus SD card image in one run
 .venv/bin/osm2rnse region.osm.pbf -o out/bk.iso --sd-image out/bk.img --sd-card-gb 32
 ```
+
+**SD Partition 2 update tips:**
+- Keep a backup of important MP3s before testing raw card updates (Alpha).
+- If you originally created the card with `--sd-fit-data`, Partition 2 has no extra headroom beyond that initial map — a significantly larger future map may not fit without re-flashing the card.
+- To unmount a physical SD card **without ejecting** it: on macOS run `diskutil unmountDisk /dev/diskN` (then `sudo` for the write), on Linux run `umount /media/...` (and use `sudo` or `disk` group membership), and on Windows right-click the app/terminal and choose **Run as administrator**.
+
+**RDS-TMC coverage note:** OpenStreetMap `TMC:*` tags cover only a fraction of all broadcast TMC codes (~870 of >40,000 German codes, ~2%). Because national authorities such as BASt restrict redistribution of their official Location Code Lists, none is bundled — obtain an ISO 14819-3 LCL yourself and pass it via `--tmc-lcl` (or the GUI field) for full coverage. Map overlays ("Show on map") and dynamic traffic detours (parcel frame 3) are planned as a follow-up.
 
 `osm2rnse --help` lists all options.
 

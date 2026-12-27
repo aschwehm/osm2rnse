@@ -38,7 +38,9 @@ FONTS="$SRC/osm2rnse/assets/fonts"
 APP="$DIST/osm2rnse.app"
 BIN="$APP/Contents/MacOS/osm2rnse"
 
-# Ensure an ad-hoc signature so Apple Silicon (arm64) and Gatekeeper allow local execution
+# Ad-hoc signature so Apple Silicon (arm64) can execute the Mach-O binary locally.
+# Note: not notarized with a Developer ID certificate, so downloaded copies require
+# right-click -> Open (or `xattr -dr com.apple.quarantine osm2rnse.app`) on first launch.
 codesign --force --deep --sign - "$APP"
 
 # Verify Mach-O architecture and CLI smoke check

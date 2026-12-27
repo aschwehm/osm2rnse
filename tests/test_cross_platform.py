@@ -78,3 +78,60 @@ def test_resolve_font_asset_uses_meipass_fallback(tmp_path: Path, monkeypatch: p
 def test_mark_sparse_is_safe_noop_on_non_windows(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sys, "platform", "darwin")
     sd_builder._mark_sparse(io.BytesIO())
+
+
+def test_gui_rejects_dns_rebinding_host_header(tmp_path: Path) -> None:
+    import http.client
+    import threading
+
+    srv, _state = gui.create_server("127.0.0.1", 0, project_root=tmp_path)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/api/defaults", headers={"Host": "evil.example.com:8765"})
+        resp = conn.getresponse()
+        assert resp.status == 403
+        conn.close()
+
+        conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn2.request("GET", "/api/defaults", headers={"Host": f"127.0.0.1:{port}"})
+        resp2 = conn2.getresponse()
+        assert resp2.status == 200
+        conn2.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_frozen_user_data_dir_and_clean_subprocess_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from osm2rnse import voice_tts, workdir
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/tmp/_MEI123")
+    monkeypatch.setenv("LD_LIBRARY_PATH_ORIG", "/usr/lib")
+    env = workdir.clean_subprocess_env()
+    assert env["LD_LIBRARY_PATH"] == "/usr/lib"
+
+    monkeypatch.delenv("LD_LIBRARY_PATH_ORIG", raising=False)
+    env2 = workdir.clean_subprocess_env()
+    assert "LD_LIBRARY_PATH" not in env2
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(workdir.os, "name", "posix")
+    assert voice_tts.default_root() == tmp_path / "osm2rnse"
+
+
+def test_sd_updater_detects_swapped_card_fingerprint(tmp_path: Path) -> None:
+    from osm2rnse import sd_updater
+
+    iso1 = tmp_path / "a.iso"
+    iso1.write_bytes(b"\x00" * (16 * 2048) + b"\x01CD001" + b"\x00" * (2048 - 6) + b"\x00" * (4 * 2048))
+    img = tmp_path / "card.img"
+    sd_builder.build_sd_image(iso1, img, fat_mb=16, fs="fat16")
+    info = sd_updater.inspect_sd_target(img)
+    assert info.mbr_fingerprint
+    with pytest.raises(sd_updater.SdUpdateError, match="changed since it was checked"):
+        sd_updater.update_sd_partition2(img, iso1, expected_fingerprint="0000000000000000")

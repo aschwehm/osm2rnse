@@ -14,7 +14,7 @@
 | then | Parcels, 32-byte aligned |
 | then | Parcel management tables, sector aligned |
 
-Used management records: `0` PDMDH, `1` `REGION.KWI`, `2` `INDEXDAT.KWI`, `29` metadata, `30` `PCT2MNG.KWI`.
+Used management records: `0` PDMDH, `1` `REGION.KWI`, `2` `INDEXDAT.KWI`, `27` [RDS-TMC database](TMC.md) (when TMC locations are present), `29` metadata, `30` `PCT2MNG.KWI`.
 The rest are `FFFFFFFF, 0`.
 
 ### Volume header (selected fields)
@@ -64,7 +64,8 @@ PDMDH -> level record (LMR) -> block set record -> block table -> parcel table -
 | 40 | 6 × (u32, u16) | Frame table: word offset from parcel start, size in words |
 | 76 | 8 × (u32, u16) | Neighbour parcels, all `FFFFFFFF, 0` |
 
-Frames 0..2 are road, background and name data; 3..5 are unused. A parcel is kept below 115,000 bytes
+Frames 0..2 are road, background and name data; frame 3 is the TMC location-to-link table (documented in
+[TMC.md](TMC.md), not yet emitted by `kiwi_writer.py`); frames 4..5 are unused. A parcel is kept below 115,000 bytes
 (dense parcels are thinned: labels first, then minor roads).
 
 ## Road frame
