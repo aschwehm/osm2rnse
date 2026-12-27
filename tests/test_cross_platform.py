@@ -120,7 +120,10 @@ def test_frozen_user_data_dir_and_clean_subprocess_env(tmp_path: Path, monkeypat
 
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
     monkeypatch.setattr(sys, "platform", "linux")
-    monkeypatch.setattr(workdir.os, "name", "posix")
+    assert voice_tts.default_root() == tmp_path / "osm2rnse"
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setattr(sys, "platform", "win32")
     assert voice_tts.default_root() == tmp_path / "osm2rnse"
 
 

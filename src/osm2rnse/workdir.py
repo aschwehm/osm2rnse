@@ -18,7 +18,7 @@ def user_data_dir(app: str = "osm2rnse") -> Path:
     """Writable per-user data directory for frozen (.app / .exe / AppImage) builds."""
     if sys.platform == "darwin":
         return Path.home() / "Library" / "Application Support" / app
-    if os.name == "nt":
+    if sys.platform == "win32":
         base = os.environ.get("LOCALAPPDATA")
         return (Path(base) if base else Path.home() / "AppData" / "Local") / app
     xdg = os.environ.get("XDG_DATA_HOME")
