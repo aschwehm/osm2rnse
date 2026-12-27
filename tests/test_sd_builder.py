@@ -124,7 +124,8 @@ def test_card_size_image_fits_and_stays_sparse(iso: Path, tmp_path: Path, card_g
     assert stats.part2_start_lba % 2048 == 0
     st = img.stat()
     if hasattr(st, "st_blocks"):
-        assert st.st_blocks * 512 < 1_000_000
+        # APFS allocates larger sparse extents (~16 MiB for a 32 GB image) than ext4; < 32 MiB proves sparsity (< 1%)
+        assert st.st_blocks * 512 < 32_000_000
     _check_fat32(img, fat_mb)
     _fsck(img, fat_mb, tmp_path)
 
