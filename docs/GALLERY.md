@@ -4,11 +4,11 @@
 
 All maps are built from OpenStreetMap data (© OpenStreetMap contributors). Navigation screenshots come from the
 [jroark/rnse](https://github.com/jroark/rnse) emulator with user-supplied firmware, which is not included;
-on-screen menus and controls belong to that firmware and its rights holders. The last two show the osm2rnse GUI.
+on-screen menus and controls belong to that firmware and its rights holders. The last three show the osm2rnse GUI.
 
-## 3D birdview with calibrated street names
+## 3D birdview with active route, ETA & calibrated labels
 
-![3D birdview with calibrated street names](images/map-3d-birdview.png)
+![3D birdview with active route, ETA and calibrated labels](images/map-3d-birdview.png)
 
 ## Live turn-by-turn maneuver boxes & map-matching
 
@@ -26,17 +26,17 @@ on-screen menus and controls belong to that firmware and its rights holders. The
 
 ![Automatic 50 m junction zoom](images/guidance-junction-zoom.png)
 
-## 2D map with blue A61 motorway shield
+## 2D map with blue A60 motorway shield (Bingen / Rhine)
 
-![2D map with blue A61 motorway shield](images/map-shields-2d.png)
+![2D map with blue A60 motorway shield](images/map-shields-2d.png)
 
-## 2D map with yellow B41 federal road shield
+## 2D map of Mainz with yellow B40 federal road shield
 
-![2D map with yellow B41 federal road shield](images/map-shields-b41.png)
+![2D map of Mainz with yellow B40 federal road shield](images/map-shields-b41.png)
 
-## Route overview, 14 km and 30 km
+## Clean long-range route overview (15 km via A61)
 
-![Route overview, 14 km and 30 km](images/routing-longrange.png)
+![Clean long-range route overview (15 km via A61)](images/routing-longrange.png)
 
 ## Routing through one-way roundabouts
 
@@ -50,10 +50,14 @@ on-screen menus and controls belong to that firmware and its rights holders. The
 
 ![Points of interest in a city](images/poi-in-city.png)
 
-## Browser GUI after a finished build
+## Browser GUI with Geofabrik downloader, TMC & Build Summary
 
-![Browser GUI after a finished build](images/gui-cockpit.png)
+![Browser GUI with Geofabrik downloader, TMC and Build Summary](images/gui-cockpit.png)
 
-## Map area selection in the browser GUI
+## Non-destructive SD Partition 2 updater (keeps MP3s)
 
-![Map area selection in the browser GUI](images/gui-bbox-map.png)
+![Non-destructive SD Partition 2 updater](images/gui-sd-updater.png)
+
+## Map area selection with live OpenStreetMap tiles
+
+![Map area selection with live OpenStreetMap tiles](images/gui-bbox-map.png)

@@ -14,11 +14,16 @@ reines Python ohne Laufzeitabhängigkeiten, Linux, macOS (Apple Silicon & Intel)
 
 **[Projekt-Website](https://aschwehm.github.io/osm2rnse/)** · **[Releases](https://github.com/aschwehm/osm2rnse/releases)**
 
-![3D-Ansicht einer aus OpenStreetMap-Daten gebauten Karte](docs/images/map-3d-birdview.png)
+![3D-Ansicht mit aktiver Route, Ankunftszeit und kalibrierten Ortsnamen](docs/images/map-3d-birdview.png)
 
 *Emulator-Screenshot einer aus OpenStreetMap abgeleiteten Karte (© OpenStreetMap-Mitwirkende) in
 [jroark/rnse](https://github.com/jroark/rnse) mit selbst bereitgestellter Firmware, die nicht enthalten ist.
 Menüs und Bedienelemente gehören zu dieser Firmware und ihren Rechteinhabern.*
+
+<p>
+  <img src="docs/images/gui-cockpit.png" alt="osm2rnse Browser-GUI mit Geofabrik-Downloader, TMC und Build-Zusammenfassung" width="49%">
+  <img src="docs/images/gui-bbox-map.png" alt="Ausschnittwahl mit Live-OpenStreetMap-Kacheln" width="49%">
+</p>
 
 ## Im echten Auto straßenerprobt: weitere Tester gesucht
 
@@ -87,7 +92,7 @@ oder kopiere diese Tabelle:
 | Seite | Inhalt |
 |---|---|
 | [Schnellstart](docs/QUICKSTART.md) | Standalone-Downloads (Windows/macOS/Linux), Geofabrik-Download, SD-Partition-2-Updater, TMC & Voice Studio |
-| [Galerie](docs/GALLERY.md) | Dreizehn Screenshots der OpenStreetMap-Karten, Tempolimits, TMC-Meldungen und der GUI |
+| [Galerie](docs/GALLERY.md) | Vierzehn Screenshots der OpenStreetMap-Karten, Tempolimits, TMC-Meldungen und der GUI |
 | [Architektur](docs/ARCHITECTURE.md) | Pipeline, Dateien der Disc, Emulator-Prüfung und Upstream-Patches |
 | [Hardwaretest](docs/HARDWARE_TESTING.md) | Sicherheitshinweise und Checkliste für den Testbericht |
 | [AGENTS.md](AGENTS.md) | Leitfaden und KIWI/RNS-E-Invarianten für KI-Coding-Agenten |

@@ -14,11 +14,16 @@ no runtime dependencies, Linux, macOS (Apple Silicon & Intel), and Windows (x64 
 
 **[Project website](https://aschwehm.github.io/osm2rnse/)** · **[Releases](https://github.com/aschwehm/osm2rnse/releases)**
 
-![3D birdview of a map built from OpenStreetMap data](docs/images/map-3d-birdview.png)
+![3D birdview with active route, ETA and calibrated labels](docs/images/map-3d-birdview.png)
 
 *Emulator screenshot of an OpenStreetMap-derived map (© OpenStreetMap contributors) in
 [jroark/rnse](https://github.com/jroark/rnse) with user-supplied firmware, which is not included.
 On-screen menus and controls belong to that firmware and its rights holders.*
+
+<p>
+  <img src="docs/images/gui-cockpit.png" alt="osm2rnse browser GUI with Geofabrik downloader, TMC and Build Summary" width="49%">
+  <img src="docs/images/gui-bbox-map.png" alt="Map area selection with live OpenStreetMap tiles" width="49%">
+</p>
 
 ## Real-hardware road-tested: more testers wanted
 
@@ -86,7 +91,7 @@ Failures are as useful as successes. Read [hardware testing](docs/HARDWARE_TESTI
 | Page | Content |
 |---|---|
 | [Quickstart](docs/QUICKSTART.md) | Standalone downloads (Windows/macOS/Linux), Geofabrik download, SD Partition 2 updater, TMC & Voice Studio |
-| [Gallery](docs/GALLERY.md) | Thirteen screenshots of OpenStreetMap-built maps, speed signs, TMC traffic info, and the GUI |
+| [Gallery](docs/GALLERY.md) | Fourteen screenshots of OpenStreetMap-built maps, speed signs, TMC traffic info, and the GUI |
 | [Architecture](docs/ARCHITECTURE.md) | Pipeline, disc files, emulator verification and upstream patches |
 | [Hardware testing](docs/HARDWARE_TESTING.md) | Safety notes and the test report checklist |
 | [AGENTS.md](AGENTS.md) | Contributor guide and KIWI/RNS-E invariants for AI coding agents |
