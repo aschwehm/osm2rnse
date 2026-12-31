@@ -196,7 +196,7 @@ def load_catalog(cache_dir: Path | None = None) -> Catalog:
     with suppress(OSError, GeofabrikError):
         cached_at = cache_file.stat().st_mtime
         cached = parse_catalog(cache_file.read_bytes())
-    if cached and 0 <= now - cached_at < CATALOG_MAX_AGE_SEC:
+    if cached and -1.0 <= now - cached_at < CATALOG_MAX_AGE_SEC:
         catalog = Catalog(cached, "cache")
         _memory[cache_dir] = (cached_at, catalog)
         return catalog
