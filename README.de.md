@@ -2,7 +2,7 @@
 
 [English](README.md) | [Deutsch](README.de.md)
 
-![Version 0.0.7a (Alpha)](https://img.shields.io/badge/version-0.0.7a%20(Alpha)-red)
+![Version 0.0.8a (Alpha)](https://img.shields.io/badge/version-0.0.8a%20(Alpha)-red)
 [![CI](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml)
 [![Release](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
@@ -31,13 +31,13 @@ Menüs und Bedienelemente gehören zu dieser Firmware und ihren Rechteinhabern.*
 > `v0.0.3b` hat die **Live-Testfahrt auf einem echten Audi RNS-E 193** (`pcbbc 0310`, SD-Slot 2 `0x96`) bestanden:
 > 2D/3D-Karte, Zielsuche, Routing, Kreisverkehr-Ausfahrtsansagen, Einbahn-Symbole, 3–4-s-Rerouting, saubere
 > Übersichtskarte und **gesprochene `VOICEDAT.KWI`-Sprachausgabe über die Autolautsprecher** liefen stabil.
-> **`v0.0.7a` (Alpha)** ergänzt **Standalone-Builds für alle 5 Plattformen** (Windows x64 & ARM64 `.exe`,
-> macOS Apple Silicon & Intel `.app`, Linux `x86_64` `.AppImage`), einen eingebauten **One-Click-Geofabrik-Downloader**
-> (HTTPS mit Resume & MD5-Prüfung), einen **nicht-destruktiven SD-Partition-2-Updater (`0x96`)**, der nur die Karte
-> tauscht und deine FAT16/FAT32-MP3s bit-identisch unangetastet lässt (inkl. vollständigem SHA-256-Readback), sowie
-> eine **Clean-Room RDS-TMC-Verkehrsdatenbank** (`ALLDATA.KWI` Record `27`, `0xaf50`) für Verkehrsmeldungen mit
-> Straßenschildern, Richtungen und Warnsymbolen in der RNS-E-`Info`-Liste und Detailansicht (im Emulator geprüft;
-> Kartensymbole / dynamische Umleitung über Parcel-Frame 3 sind als nächster Schritt dokumentiert).
+> **`v0.0.8a` (Alpha)** behebt echte `v0.0.7a`-Testfahrt-Befunde europaweit: **Straßen in Stadtteilen sind
+> jetzt sowohl unter der Hauptstadt als auch im Stadtteil suchbar** (z. B. `MAINZ` → `GONSENHEIMER STRASSE`
+> ebenso wie `FINTHEN`, über OSM-`addr:city`, administrative Stadtgrenzen und Fallback europaweit),
+> **Hausnummern-Ziele sagen bei Ankunft wieder die linke/rechte Straßenseite an** („Es liegt links/rechts“ über
+> echte `SRT1`-Seitenbits, im Emulator aus beiden Richtungen geprüft) und **doppelte Autobahn-Ausfahrtsboxen**
+> (z. B. `3× KURMAINZSTRASSE 21km`) sind behoben — zusätzlich zu 5-Plattform-Builds, Geofabrik-Downloader,
+> nicht-destruktivem SD-Partition-2-Updater und Clean-Room RDS-TMC.
 > Nutzung auf eigenes Risiko, die Gerätefirmware **nicht** verändern.
 
 Du hast ein RNS-E 193 und willst eine Disc ausprobieren? Dann
@@ -69,7 +69,7 @@ oder kopiere diese Tabelle:
 | 2D und 3D (Vogelperspektive) mit kalibrierten, kollisionsgefilterten Orts- und Straßennamen | ✅ |
 | Gelbe/blaue Straßenschilder (`VERPARA`), Abbiege-/Kreisverkehr-Symbole (`EXPCTVGA` / `PCTVGA`) und Tempolimit-Schilder (`SPW.CFG` + MultiLink-Limits) | ✅ |
 | Live-Map-Matching, Kreuzungszoom, saubere Fortsetzungs-Manöver und Level-0/2/4/6/8-Routing (`maxspeed`, Einbahn, Kreisverkehre, Pkw-Zugangsfilter) | ✅ |
-| Suche: Ort, Straße, Hausnummer, Kreuzung (OEM-`ZONESEL`-IDs, Umlaute/Akzente in `LISTE`, `SRAL`-Ortsauswahl) | ✅ |
+| Suche: Ort, Straße, Hausnummer (inkl. Links-/Rechts-Seitenansage bei Ankunft), Kreuzung (europaweite Stadtteil-Zuordnung zur Hauptstadt, OEM-`ZONESEL`-IDs, Umlaute/Akzente in `LISTE`, `SRAL`-Ortsauswahl) | ✅ |
 | Qualitätsgefilterte Sonderziele: Nähe, im Ort, per Name | ✅ |
 | 8 europäische Länder: DE/AT/CH/LI geprüft; Codes für FR/NL/BE/LU abgeleitet | ✅ |
 | `05.CMP`-`EXPBPE`-Kompression (etwa 50 % kleiner) | ✅ |

@@ -2,21 +2,28 @@
 
 from __future__ import annotations
 
+import math
+import sqlite3
 import struct
 
 import pytest
+from test_osm2rnse import _pb_bytes, _pb_varint
+from test_scale import _deltas, _pbf_blob
 
 from osm2rnse.index_writer import (
+    LEFT,
+    RIGHT,
     _to_latin1_upper,
     _to_search_key,
     build_address_index_files,
     build_sadsr_idx,
     make_link_resolver,
     name_variants,
+    side_of_line,
     to_latin1,
 )
 from osm2rnse.kiwi_geo import LEVEL_BY_ID, grid_index_for_lonlat, locate_parcel, wgs84_to_parcel_local
-from osm2rnse.osm_reader import AddressPoint, OsmDataset, PlaceFeature, PoiFeature, RoadFeature
+from osm2rnse.osm_reader import AddressPoint, OsmDataset, PlaceFeature, PoiFeature, PolygonFeature, RoadFeature, read_osm
 from osm2rnse.poi_writer import build_poi_index_files
 from osm2rnse.region_writer import RoutableLink
 
@@ -391,3 +398,262 @@ def test_place_at_a_parcel_edge_gets_the_closer_road_next_door() -> None:
     next_door = RoutableLink(2, [(edge + 10, y), (edge + 10, y + 100)], 6, 0, name="Gleich nebenan")
     lon = west + spec.dlon * (4096 - 20) / 4096
     assert make_link_resolver([same, next_door])(south + spec.dlat / 2, lon)[0] == 2
+
+
+def _east(place: PlaceFeature, km: float) -> tuple[float, float]:
+    return place.lon + km / 111.32 / math.cos(math.radians(place.lat)), place.lat
+
+
+def _square(lon: float, lat: float, km: float) -> list[tuple[float, float]]:
+    dy = km / 111.32
+    dx = dy / math.cos(math.radians(lat))
+    return [(lon - dx, lat - dy), (lon + dx, lat - dy), (lon + dx, lat + dy), (lon - dx, lat + dy), (lon - dx, lat - dy)]
+
+
+def _streets_by_city(dataset: OsmDataset, links=()) -> dict[str, dict[str, tuple[int, int]]]:
+    """{city: {street: (first address record, number of records)}} as the unit lists them."""
+    d, *_ = build_sadsr_idx(dataset, links=links)
+    _all, per_city = _by_tag(d, b"SRMX")
+    out = {}
+    for city, targets in _rows(d, _by_tag(d, b"SRHA")[0], 0, _city).items():
+        for _arcd, (trie_w,) in targets:
+            rows = _rows(d, per_city, trie_w, _street)
+            out[city.decode("latin-1")] = {n.decode("latin-1"): t[0][1:] for n, t in rows.items()}
+    return out
+
+
+# City, its centre, district, distance of the district from the centre in km
+DISTRICTS = [
+    ("Mainz", 8.2736, 49.9994, "Finthen", 6.5),
+    ("Berlin", 13.3951, 52.5174, "Charlottenburg", 8.0),
+    ("Wien", 16.3725, 48.2084, "Favoriten", 6.0),
+    ("Zürich", 8.5410, 47.3744, "Oerlikon", 5.0),
+    ("Vaduz", 9.5227, 47.1393, "Ebenholz", 4.0),
+    ("Paris", 2.3483, 48.8535, "Belleville", 5.0),
+    ("Amsterdam", 4.8924, 52.3731, "Osdorp", 8.0),
+    ("Bruxelles - Brussel", 4.3517, 50.8466, "Laken - Laeken", 5.0),
+    ("Luxembourg", 6.1300, 49.6113, "Kirchberg", 4.0),
+    ("Milano", 9.1896, 45.4642, "Baggio", 7.0),
+    ("Madrid", -3.7036, 40.4167, "Carabanchel", 7.0),
+    ("Warszawa", 21.0067, 52.2319, "Ursynów", 9.0),
+    ("Praha", 14.4213, 50.0875, "Smíchov", 5.0),
+]
+
+
+@pytest.mark.parametrize("told_by", ["address", "district in the address", "area", "distance"])
+@pytest.mark.parametrize(("city", "lon", "lat", "district", "km"), DISTRICTS, ids=[d[0] for d in DISTRICTS])
+def test_street_of_a_district_is_listed_in_the_district_and_in_the_city(city, lon, lat, district, km, told_by) -> None:
+    centre = PlaceFeature(lon=lon, lat=lat, place="city", name=city)
+    x, y = _east(centre, km)
+    street = [(x, y + 0.001), (x + 0.004, y + 0.001)]
+    dataset = OsmDataset(
+        roads=[RoadFeature(coords=street, highway="residential", name="Lange Straße")],
+        # Only the tag can tell about a village that far away
+        places=[centre, PlaceFeature(lon=x, lat=y, place="suburb" if told_by == "distance" else "village", name=district)],
+        addresses=[AddressPoint(x + 0.002, y + 0.0012, "Lange Straße", "7")],
+        bbox=(lon - 1, lat - 1, lon + 1, lat + 1),
+    )
+    if told_by == "address":
+        dataset.addresses[0].city = city
+    elif told_by == "district in the address":
+        dataset.addresses[0].city = f"{city}-{district}"
+    elif told_by == "area":
+        dataset.city_areas = [PolygonFeature([_square(lon, lat, km + 3)], "city_area", city)]
+    links = [RoutableLink(0x10001, [_global(*p) for p in street], 6, 0, name="Lange Straße")]
+    found = _streets_by_city(dataset, links)
+    names = [_to_latin1_upper(n).decode("latin-1") for n in (city, district)]
+    d, *_ = build_sadsr_idx(dataset, links=links)
+    for name in names:
+        assert [r[2:] for r in _ranges(d, *found[name]["LANGE STRASSE"])] == [(0x10001, 7, 7)], name
+
+
+@pytest.mark.parametrize(
+    ("place", "km", "says", "area_km", "listed"),
+    [
+        ("village", 4.0, None, None, False),  # beyond the reach of a town over its villages
+        ("village", 3.0, None, None, True),
+        ("village", 3.0, "Nebenan", None, False),  # the addresses name the village itself
+        ("village", 3.0, None, 2.0, False),  # outside the area of the city
+        ("town", 6.0, None, None, False),
+        ("suburb", 6.0, "Drittstadt", None, False),  # district of another town
+        ("suburb", 6.0, None, 4.0, False),
+        ("suburb", 14.0, None, None, False),
+        ("suburb", 6.0, "Tippfehler", None, True),  # no such place: the distance decides
+    ],
+)
+def test_independent_neighbour_is_not_merged_into_the_city(place, km, says, area_km, listed) -> None:
+    centre = PlaceFeature(lon=8.0, lat=50.0, place="city", name="Großstadt")
+    x, y = _east(centre, km)
+    dataset = OsmDataset(
+        roads=[RoadFeature(coords=[(x, y + 0.001), (x + 0.001, y + 0.001)], highway="residential", name="Dorfweg")],
+        places=[
+            centre,
+            PlaceFeature(lon=x, lat=y, place=place, name="Nebenan"),
+            PlaceFeature(lon=x + 0.15, lat=y, place="town", name="Drittstadt"),
+        ],
+        addresses=[AddressPoint(x, y + 0.0012, "Dorfweg", "1", city=says)] if says else [],
+        city_areas=[PolygonFeature([_square(8.0, 50.0, area_km)], "city_area", "Großstadt")] if area_km else [],
+        bbox=(7.5, 49.5, 8.5, 50.5),
+    )
+    found = _streets_by_city(dataset)
+    assert "DORFWEG" in found["NEBENAN"]
+    assert ("DORFWEG" in found["GROSSSTADT"]) == listed
+
+
+def test_suburb_without_tags_belongs_to_its_small_town_and_not_to_the_city_further_away() -> None:
+    town = PlaceFeature(lon=8.0, lat=50.0, place="town", name="Kleinstadt")
+    x, y = _east(town, 1.5)
+    dataset = OsmDataset(
+        roads=[RoadFeature(coords=[(x, y), (x + 0.001, y)], highway="residential", name="Weg")],
+        places=[
+            town,
+            PlaceFeature(lon=x, lat=y, place="suburb", name="Westend"),
+            PlaceFeature(*_east(town, 11.0), place="city", name="Großstadt"),
+        ],
+        bbox=(7.5, 49.5, 8.5, 50.5),
+    )
+    found = _streets_by_city(dataset)
+    assert "WEG" in found["WESTEND"] and "WEG" in found["KLEINSTADT"] and "WEG" not in found["GROSSSTADT"]
+
+
+def test_province_named_like_its_capital_is_not_the_city() -> None:
+    """Utrecht and Milano are names of a city and of the province around it."""
+    centre = PlaceFeature(lon=5.12, lat=52.09, place="city", name="Utrecht")
+    x, y = _east(centre, 15.0)
+    dataset = OsmDataset(
+        roads=[RoadFeature(coords=[(x, y), (x + 0.001, y)], highway="residential", name="Dorpsstraat")],
+        places=[centre, PlaceFeature(lon=x, lat=y, place="village", name="Maarn")],
+        bbox=(4.5, 51.5, 5.7, 52.7),
+    )
+    for sizes in ((20.0, 5.0), (5.0, 20.0), (30.0,)):  # with its municipality in any order, and too large on its own
+        dataset.city_areas = [PolygonFeature([_square(5.12, 52.09, km)], "city_area", "Utrecht") for km in sizes]
+        found = _streets_by_city(dataset)
+        assert "DORPSSTRAAT" in found["MAARN"] and "DORPSSTRAAT" not in found["UTRECHT"]
+
+
+_AREA_TAGS = {"type": "boundary", "boundary": "administrative", "name": "Mainz"}
+
+
+def test_pbf_reader_keeps_the_city_of_an_address_and_the_areas_of_cities(tmp_path) -> None:
+    corners = _square(8.27, 50.0, 8.0)[:4]
+    nodes = {i + 1: (p, {}) for i, p in enumerate(corners)}
+    nodes[5] = ((8.27, 50.0), {"place": "city", "name": "Mainz"})
+    nodes[6] = ((8.18, 49.99), {"place": "village", "name": "Finthen"})
+    house = {"addr:street": "Poststraße", "addr:housenumber": "3", "addr:city": "Mainz"}
+    nodes[7] = ((8.181, 49.99), house)
+    strings = [""]
+
+    def sid(text: str) -> int:
+        if text not in strings:
+            strings.append(text)
+        return strings.index(text)
+
+    def tagged(tags: dict[str, str]) -> bytes:
+        return _pb_bytes(2, bytes(map(sid, tags))) + _pb_bytes(3, bytes(map(sid, tags.values())))
+
+    dense = _pb_bytes(1, _deltas(list(nodes)))
+    dense += _pb_bytes(8, _deltas([round(p[1] * 1e7) for p, _t in nodes.values()]))
+    dense += _pb_bytes(9, _deltas([round(p[0] * 1e7) for p, _t in nodes.values()]))
+    dense += _pb_bytes(10, b"".join(bytes(sid(x) for kv in t.items() for x in kv) + b"\0" for _p, t in nodes.values()))
+    ways = {10: [1, 2, 3], 11: [3, 4, 1]}  # one ring in two pieces
+    way_group = b"".join(_pb_bytes(3, _pb_varint(1, w) + _pb_bytes(8, _deltas(refs))) for w, refs in ways.items())
+    way_group += _pb_bytes(3, _pb_varint(1, 12) + tagged(house | {"addr:housenumber": "5"}) + _pb_bytes(8, _deltas([1, 2, 3, 1])))
+    relations = [
+        _AREA_TAGS | {"admin_level": "6"},
+        _AREA_TAGS | {"admin_level": "9"},  # a part of the city
+        _AREA_TAGS | {"admin_level": "8", "name": "Finthen"},  # no city or town of that name
+        _AREA_TAGS | {"admin_level": "8", "boundary": "postal_code"},
+    ]
+    outer = sid("outer")
+    rel_group = b"".join(
+        _pb_bytes(
+            4, _pb_varint(1, 20 + i) + tagged(tags) + _pb_bytes(8, bytes([outer] * 2)) + _pb_bytes(9, _deltas([10, 11])) + _pb_bytes(10, b"\1\1")
+        )
+        for i, tags in enumerate(relations)
+    )
+    path = tmp_path / "city.osm.pbf"
+    path.write_bytes(b"".join(_pbf_blob(g, strings=tuple(strings)) for g in (_pb_bytes(2, dense), way_group, rel_group)))
+    ds = read_osm(path)
+    assert [(a.housenumber, a.city) for a in ds.addresses] == [("3", "Mainz"), ("5", "Mainz")]
+    assert [a.name for a in ds.city_areas] == ["Mainz"] and not ds.polygons
+    (ring,) = ds.city_areas[0].rings
+    assert {(round(x, 6), round(y, 6)) for x, y in ring} == {(round(x, 6), round(y, 6)) for x, y in corners}
+
+
+def test_gpkg_reader_keeps_the_city_of_an_address_and_the_areas_of_cities(tmp_path) -> None:
+    path = tmp_path / "city.gpkg"
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE gpkg_contents (table_name TEXT, data_type TEXT)")
+    conn.executemany("INSERT INTO gpkg_contents VALUES (?, 'features')", [("points",), ("multipolygons",)])
+    conn.execute("CREATE TABLE points (geom BLOB, name TEXT, place TEXT, other_tags TEXT)")
+    conn.execute(
+        "CREATE TABLE multipolygons (geom BLOB, name TEXT, landuse TEXT, natural TEXT, leisure TEXT, building TEXT,"
+        " boundary TEXT, admin_level TEXT, place TEXT, other_tags TEXT)"
+    )
+    head = b"GP\x00\x01" + struct.pack("<i", 4326)
+    house = '"addr:street"=>"Poststraße","addr:housenumber"=>"3","addr:city"=>"Mainz"'
+    conn.execute("INSERT INTO points VALUES (?, NULL, NULL, ?)", (head + struct.pack("<BIdd", 1, 1, 8.18, 49.99), house))
+    ring = _square(8.27, 50.0, 8.0)
+    shape = head + struct.pack("<BIII", 1, 3, 1, len(ring)) + b"".join(struct.pack("<dd", *p) for p in ring)
+    for level in ("8", "9"):
+        conn.execute(
+            "INSERT INTO multipolygons (geom, name, boundary, admin_level) VALUES (?, 'Mainz', 'administrative', ?)", (shape, level)
+        )
+    conn.commit()
+    conn.close()
+    ds = read_osm(path)
+    assert [a.city for a in ds.addresses] == ["Mainz"]
+    assert [a.name for a in ds.city_areas] == ["Mainz"] and not ds.polygons
+
+
+NORTH, SOUTH = 49.8402, 49.8398
+
+
+@pytest.mark.parametrize(
+    ("line", "lat", "lon", "side"),
+    [
+        ([(7.86, 49.84), (7.87, 49.84)], NORTH, 7.865, LEFT),
+        ([(7.87, 49.84), (7.86, 49.84)], NORTH, 7.865, RIGHT),
+        ([(7.86, 49.84), (7.87, 49.84)], SOUTH, 7.865, RIGHT),
+        ([(7.86, 49.84), (7.87, 49.84)], 49.840005, 7.865, 0),  # half a metre
+        ([(7.86, 49.84), (7.87, 49.84)], 49.84002, 7.8705, 0),  # straight ahead at the end of a cul-de-sac
+        ([(7.86, 49.84), (7.87, 49.84)], NORTH, 7.8701, LEFT),
+        # Sharp bend, the house is outside of it and closest to the corner
+        ([(7.86, 49.84), (7.87, 49.84), (7.861, 49.841)], 49.8399, 7.8702, RIGHT),
+        ([(7.86, 49.84), (7.86, 49.84)], NORTH, 7.86, 0),
+        ([], NORTH, 7.86, 0),
+    ],
+)
+def test_side_of_line(line, lat, lon, side) -> None:
+    assert side_of_line(lat, lon, line) == side
+
+
+def _side_flags(points: list[tuple[float, float]], houses: list[tuple[str, float]]) -> dict[int, int]:
+    """{lowest number of a range: side bits} for houses (number, latitude) on an east-west street."""
+    dataset = OsmDataset(
+        roads=[RoadFeature(coords=points, highway="residential", name="Ring")],
+        places=[PlaceFeature(lon=7.865, lat=49.84, place="village", name="Hier")],
+        addresses=[AddressPoint(lon=7.865, lat=lat, street="Ring", housenumber=n) for n, lat in houses],
+        bbox=(7.85, 49.83, 7.88, 49.85),
+    )
+    d, *_ = build_sadsr_idx(dataset, links=[RoutableLink(0x10001, [_global(*p) for p in points], 6, 0, name="Ring")])
+    ((_s, first, count),) = _rows(d, _by_tag(d, b"SRMX")[0], 0, _street)[b"RING"]
+    at = d.index(struct.pack(">I", 0x10001)) - 14
+    out = {}
+    for _ in range(count):
+        out[struct.unpack_from(">I", d, at + 19)[0]] = d[at + 2] & 0x7F
+        at += 2 * d[at + 1]
+    return out
+
+
+def test_house_number_ranges_name_the_side_of_the_street() -> None:
+    street = [(7.860, 49.840), (7.870, 49.840)]
+    assert _side_flags(street, [("1", NORTH), ("2", SOUTH)]) == {1: 4, 2: 2}
+    assert _side_flags(street, [("1", SOUTH), ("2", NORTH)]) == {1: 1, 2: 8}
+    # The map stores the link the other way round
+    assert _side_flags(street[::-1], [("1", NORTH), ("2", SOUTH)]) == {1: 1, 2: 8}
+
+
+def test_range_ends_where_the_side_changes() -> None:
+    houses = [("1", NORTH), ("3", NORTH), ("5", SOUTH), ("7", SOUTH), ("8", SOUTH), ("8a", NORTH), ("8b", NORTH)]
+    assert _side_flags([(7.860, 49.840), (7.870, 49.840)], houses) == {1: 4, 5: 1, 8: 8}  # most of 8, 8a and 8b

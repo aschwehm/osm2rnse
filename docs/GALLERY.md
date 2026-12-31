@@ -10,9 +10,9 @@ on-screen menus and controls belong to that firmware and its rights holders. The
 
 ![3D birdview with active route, ETA and calibrated labels](images/map-3d-birdview.png)
 
-## Live turn-by-turn maneuver boxes & map-matching
+## Motorway turn-by-turn boxes (A60 → L419 → Kurmainzstraße) & 130 sign
 
-![Live turn-by-turn maneuver boxes and map-matching](images/guidance-turn-boxes.png)
+![Motorway turn-by-turn boxes with advisory 130 sign](images/guidance-turn-boxes.png)
 
 ## On-screen speed-limit signs (advisory 130 and 100 km/h)
 

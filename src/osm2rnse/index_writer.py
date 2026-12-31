@@ -10,14 +10,23 @@ import re
 import struct
 import unicodedata
 from dataclasses import dataclass, replace
+from typing import Any
 
 from osm2rnse.kiwi_geo import LEVEL_BY_ID, grid_index_for_lonlat, locate_parcel, wgs84_to_parcel_local
-from osm2rnse.osm_reader import OsmDataset
+from osm2rnse.osm_reader import OsmDataset, PolygonFeature
 from osm2rnse.countries import COUNTRIES, Country, country_at
 from osm2rnse.region_writer import _l0_global_to_lonlat
 
 SECTOR_SIZE = 2048
 MIN_POSTCODE_SHARE = 0.05  # of the addresses of a town, for a postcode to count as its own
+
+KM = 1 / 111.32  # in degrees of latitude
+TOWN_KM = 3.56  # a town also lists the villages this close, unless the map says that they are independent
+CITY_DISTRICT_KM = 12.0  # reach of a city, and of a town, over suburbs if the map does not say where they belong
+TOWN_DISTRICT_KM = 5.0
+SAME_CITY_KM = 30.0  # an address names the city or village of that name within this distance
+SAME_VILLAGE_KM = 10.0
+MAX_CITY_KM2 = 2000.0  # larger areas are provinces named after their capital
 
 _PLACE_RANK = {"city": 0, "town": 1, "village": 2, "suburb": 3, "hamlet": 4}
 
@@ -690,6 +699,29 @@ def _normalize_postcode(raw: str | None) -> bytes | None:
     return None
 
 
+RIGHT, LEFT = 1, 2
+_SIDE_FLAGS = {0: 0x0F, RIGHT: 0x03, LEFT: 0x0C}  # bits: odd right, even right, odd left, even left
+
+
+def side_of_line(lat: float, lon: float, line: list[tuple[float, float]]) -> int:
+    """RIGHT or LEFT of a line of (lon, lat) in its direction; 0 on the line or ahead of or behind its ends."""
+    kx, ky = math.cos(math.radians(lat)) / KM * 1000, 1000 / KM  # metres per degree
+    pts = [((x - lon) * kx, (y - lat) * ky) for x, y in line]  # the house is the origin
+    best = (math.inf, 0.0, 0.0)
+    for (ax, ay), (bx, by) in itertools.pairwise(pts):
+        dx, dy = bx - ax, by - ay
+        length = math.hypot(dx, dy)
+        if length:
+            t = min(1.0, max(0.0, -(ax * dx + ay * dy) / length**2))
+            offset = (ay * dx - ax * dy) / length  # from the endless line, positive if the house is on the right
+            # Two segments that share their closest point disagree at a sharp bend: the more sideways one is right
+            best = min(best, (round(math.hypot(ax + t * dx, ay + t * dy), 3), -abs(offset), offset))
+    distance, _abs, offset = best
+    if abs(offset) < 1.0 or abs(offset) < distance / 2:
+        return 0
+    return RIGHT if offset > 0 else LEFT
+
+
 def build_srt1_record(
     primary: bool,
     arcd: int,
@@ -699,14 +731,16 @@ def build_srt1_record(
     postcode: bytes | None = None,
     lo: int | None = None,
     hi: int | None = None,
+    side: int = LEFT,
 ) -> bytes:
     """Build one SRT1 record (20 B bare, or 28/32/34 B with STAD + optional ZIPN).
 
     BFRL and NFRL (bytes 0..1) are initialized to 0 and patched across the SRT1 table.
     A range holds the odd or the even numbers from lo to hi, never both: the unit offers no others for input.
+    Its flag also names the side of the link, RIGHT or LEFT seen along its points; 0 stands for not known.
     """
     if lo is not None and hi is not None:
-        fgsa = (0x80 if primary else 0) | (0x04 if lo % 2 else 0x02)
+        fgsa = (0x80 if primary else 0) | _SIDE_FLAGS[side] & (0x05 if lo % 2 else 0x0A)
         if postcode is not None and 4 <= len(postcode) <= 5:
             tail = (
                 struct.pack(">IBB", link_id, 0x05, len(postcode))
@@ -780,7 +814,7 @@ def _collect_sorted_cities(dataset: OsmDataset) -> list[tuple[int, bytes, bytes,
 
 
 def major_cities_of(dataset: OsmDataset, cities: list) -> list:
-    """Cities and towns; streets and places near them are listed there in addition to the nearest suburb."""
+    """Cities and towns; the streets and places of their districts are listed there as well."""
     major = {(pl.lat, pl.lon) for pl in dataset.places if _PLACE_RANK.get(pl.place, 9) <= 1}
     return [c for c in cities if (c[3], c[4]) in major]
 
@@ -815,23 +849,152 @@ class NearestPoint:
         return best[1]
 
 
+class CityArea:
+    """Outline of a municipality with a fast test whether a point lies inside."""
+
+    ROW = 0.002  # degrees of latitude
+
+    def __init__(self, area: PolygonFeature) -> None:
+        self.rows: dict[int, list[tuple[float, float, float, float]]] = {}
+        doubled = 0.0
+        for ring in area.rings:
+            pts = list(ring)
+            ring_doubled = 0.0
+            for (x0, y0), (x1, y1) in zip(pts, pts[1:] + pts[:1]):
+                ring_doubled += x0 * y1 - x1 * y0
+                if y0 != y1:
+                    for row in range(math.floor(min(y0, y1) / self.ROW), math.floor(max(y0, y1) / self.ROW) + 1):
+                        self.rows.setdefault(row, []).append((x0, y0, x1, y1))
+            doubled += abs(ring_doubled)
+        lat = min(self.rows, default=0) * self.ROW
+        self.km2 = doubled / 2 / KM**2 * math.cos(math.radians(lat))
+
+    def contains(self, lat: float, lon: float) -> bool:
+        inside = False
+        for x0, y0, x1, y1 in self.rows.get(math.floor(lat / self.ROW), ()):
+            if (y0 > lat) != (y1 > lat) and lon < x0 + (lat - y0) * (x1 - x0) / (y1 - y0):
+                inside = not inside
+        return inside
+
+    def cells(self, size: float) -> set[tuple[int, int]]:
+        """Grid cells that the outline may cover."""
+        edges = [e for row in self.rows.values() for e in row]
+        lats, lons = [y for e in edges for y in e[1::2]], [x for e in edges for x in e[::2]]
+        return set(
+            itertools.product(
+                range(math.floor(min(lats) / size), math.floor(max(lats) / size) + 1),
+                range(math.floor(min(lons) / size), math.floor(max(lons) / size) + 1),
+            )
+        )
+
+
 class CityFinder:
-    """Assigns places on the map to the cities of the index."""
+    """Assigns places on the map to the cities of the index: the nearest place, and the city it is a part of."""
 
-    def __init__(self, cities: list, major_cities: list) -> None:
-        self.cities, self.major = cities, major_cities
+    AREA_CELL = 0.05
+
+    def __init__(self, cities: list, dataset: OsmDataset) -> None:
+        self.cities = cities
+        self.major = major_cities_of(dataset, cities)
         self._all = NearestPoint([(c[3], c[4]) for c in cities])
-        self._major = NearestPoint([(c[3], c[4]) for c in major_cities]) if major_cities else None
+        self._major = NearestPoint([(c[3], c[4]) for c in self.major]) if self.major else None
+        kind_at = {(pl.lat, pl.lon): pl.place for pl in dataset.places}
+        self._kind = {c[0]: kind_at.get((c[3], c[4])) for c in cities}
+        self._named: dict[bytes, list] = collections.defaultdict(list)
+        for c in cities:
+            self._named[c[1].split(b", ")[0]].append(c)  # without the town that _with_town adds
+        self._areas: dict[int, CityArea] = {}
+        self._area_grid: dict[tuple[int, int], list[int]] = collections.defaultdict(list)
+        self._find_areas(dataset.city_areas)
+        # City index that the addresses name, per (nearest city, street) and per nearest city
+        self._told: dict[tuple[int, tuple[bytes, bytes] | None], int] = {}
+        self._ask_addresses(dataset)
 
-    def at(self, lat: float, lon: float, lon_scale: float | None = None) -> list:
-        """The nearest city plus, within ~3.5 km, the nearest town or city."""
-        scale = math.cos(math.radians(lat)) if lon_scale is None else lon_scale
-        out = [self.cities[self._all.find(lat, lon, scale)]]
-        if self._major is not None:
-            maj = self.major[self._major.find(lat, lon, scale)]
-            if maj[0] != out[0][0] and (lat - maj[3]) ** 2 + ((lon - maj[4]) * scale) ** 2 <= 0.032 * 0.032:
-                out.append(maj)
-        return out
+    def _find_areas(self, areas: list[PolygonFeature]) -> None:
+        """Give each city or town the smallest area that has its name and contains its centre."""
+        by_name: dict[bytes, list[PolygonFeature]] = collections.defaultdict(list)
+        for area in areas:
+            by_name[_to_search_key(area.name or "", max_len=48)].append(area)
+        for c in self.major:
+            shapes = [CityArea(a) for a in by_name.get(c[1].split(b", ")[0], ())]
+            shapes = [a for a in shapes if a.km2 <= MAX_CITY_KM2 and a.contains(c[3], c[4])]
+            if shapes:
+                self._areas[c[0]] = best = min(shapes, key=lambda a: a.km2)
+                for cell in best.cells(self.AREA_CELL):
+                    self._area_grid[cell].append(c[0])
+
+    def _city_named(self, name: str, lat: float, lon: float) -> int | None:
+        """Index of the city that addr:city means.
+
+        If there is no such place, the city that the name starts with: "Mainz-Finthen", "Paris 10e Arrondissement".
+        """
+        key = _to_search_key(name, max_len=48)
+        found = self._named.get(key, [])
+        while not found and (cut := re.match(rb"(.*\w)[^\w]+\w.*", key)):
+            key = cut[1]
+            found = [c for c in self._named.get(key, ()) if self._kind[c[0]] in ("city", "town")]
+        cos = math.cos(math.radians(lat))
+        near = [(math.hypot(c[3] - lat, (c[4] - lon) * cos), c[0]) for c in found]
+        # A city comes before a village or suburb of the same name
+        near = [(self._kind[i] not in ("city", "town"), d / KM, i) for d, i in near]
+        near = [n for n in near if n[1] <= (SAME_VILLAGE_KM if n[0] else SAME_CITY_KM)]
+        return min(near)[2] if near else None
+
+    def _ask_addresses(self, dataset: OsmDataset) -> None:
+        # Neighbouring houses of a street say the same, so look up each group only once
+        groups = collections.Counter(
+            (a.street, a.city, round(a.lat, 3), round(a.lon, 3)) for a in dataset.addresses if a.city
+        )
+        votes: dict[tuple[int, tuple[bytes, bytes] | None], collections.Counter[int]] = collections.defaultdict(
+            collections.Counter
+        )
+        for (street, name, lat, lon), n in groups.items():
+            city = self._city_named(name, lat, lon)
+            if city is not None:
+                here = self._all.find(lat, lon, math.cos(math.radians(lat)))
+                votes[(here, _street_name_key(street))][city] += n
+                votes[(here, None)][city] += n
+        for key, count in votes.items():
+            city, n = min(count.items(), key=lambda kv: (-kv[1], kv[0]))
+            if 2 * n > count.total():
+                self._told[key] = city
+
+    def _parent(self, here: int, lat: float, lon: float, cos: float, street: tuple[bytes, bytes] | None) -> int | None:
+        """Index of the city that a point near the centre of city ``here`` belongs to, None if to no other."""
+        told = self._told.get((here, street)) if street else None
+        if told not in (None, here):
+            return told
+        cell = math.floor(lat / self.AREA_CELL), math.floor(lon / self.AREA_CELL)
+        around = [i for i in self._area_grid.get(cell, ()) if self._areas[i].contains(lat, lon)]
+        if around:
+            return min(around, key=lambda i: self._areas[i].km2)
+        if told is None:
+            told = self._told.get((here, None))
+        if told is not None:  # also if this is the place itself: it is not a part of a town nearby
+            return told if told not in self._areas else None
+        if self._major is None:
+            return None
+
+        def km(c) -> float:
+            return math.hypot(lat - c[3], (lon - c[4]) * cos) / KM
+
+        if self._kind[here] == "suburb":
+            # shortcut: linear in the number of cities, a grid pays off if many suburbs lack both tags and areas
+            reach = [
+                (km(c) / (CITY_DISTRICT_KM if self._kind[c[0]] == "city" else TOWN_DISTRICT_KM), c[0]) for c in self.major
+            ]
+        else:
+            c = self.major[self._major.find(lat, lon, cos)]
+            reach = [(km(c) / TOWN_KM, c[0])]
+        near = min(reach)
+        return near[1] if near[0] <= 1 and near[1] not in self._areas else None
+
+    def at(self, lat: float, lon: float, street: tuple[bytes, bytes] | None = None) -> list:
+        """The nearest city plus the one it is a part of; the addresses of the street know the latter best."""
+        cos = math.cos(math.radians(lat))
+        here = self._all.find(lat, lon, cos)
+        parent = self._parent(here, lat, lon, cos, street)
+        return [self.cities[i] for i in ((here,) if parent in (None, here) else (here, parent))]
 
 
 def collect_streets(dataset: OsmDataset, finder: CityFinder):
@@ -843,19 +1006,19 @@ def collect_streets(dataset: OsmDataset, finder: CityFinder):
         if not street or not road.coords:
             continue
         rlon, rlat = road.coords[len(road.coords) // 2][:2]
-        for i, c in enumerate(finder.at(rlat, rlon)):
+        for i, c in enumerate(finder.at(rlat, rlon, street)):
             if i == 0:
                 global_streets.setdefault(street, (rlat, rlon, c[5]))
             city_streets[c[0]].setdefault(street, (rlat, rlon, c[5]))
     return global_streets, city_streets
 
 
-def _number_ranges(link_of: dict[int, int]) -> list[tuple[int, int, int]]:
-    """Turn {house number: link} into ranges (lo, hi, link) that hold the odd or the even numbers and never overlap.
+def _number_ranges(link_of: dict[int, Any]) -> list[tuple[int, int, Any]]:
+    """Turn {house number: target} into ranges (lo, hi, target) that hold the odd or the even numbers and never overlap.
 
     Numbers missing in between belong to the closest number, so that they can be entered.
     """
-    out: list[tuple[int, int, int]] = []
+    out: list[tuple[int, int, Any]] = []
     for parity in (0, 1):
         numbers = [n for n in sorted(link_of) if n % 2 == parity]
         runs = [(link, list(run)) for link, run in itertools.groupby(numbers, key=link_of.__getitem__)]
@@ -876,6 +1039,7 @@ def build_sadsr_idx(
     links=(),
     cities: list | None = None,
     streets: tuple[dict, dict] | None = None,
+    finder: CityFinder | None = None,
 ) -> tuple[bytes, int, int, int, int, list[bytes]]:
     """Build a complete synthetic IDX\\SADSRnnn.IDX from OSM places, roads, and house numbers.
 
@@ -883,7 +1047,7 @@ def build_sadsr_idx(
     """
     cities = cities or _collect_sorted_cities(dataset)
 
-    finder = CityFinder(cities, major_cities_of(dataset, cities))
+    finder = finder or CityFinder(cities, dataset)
     global_streets, city_streets = streets or collect_streets(dataset, finder)
     # One street ID everywhere: the intersection index finds a street by STID + ARCD
     stids = {street: i for i, street in enumerate(sorted(global_streets), 1)}
@@ -891,6 +1055,7 @@ def build_sadsr_idx(
     # Index named L0 links & attach real OSM addr:housenumber ranges per link
     links_by_street: dict[tuple[bytes, bytes], list[tuple[int, float, float]]] = collections.defaultdict(list)
     line_points: dict[tuple[bytes, bytes], list[tuple[float, float, int]]] = collections.defaultdict(list)
+    points_of = {lnk.link_id: lnk.points for lnk in links}  # in the order of the map, which defines right and left
     for lnk in links:
         if not getattr(lnk, "name", None) or not lnk.points:
             continue
@@ -917,8 +1082,8 @@ def build_sadsr_idx(
     for street in sorted(global_streets):
         spellings[street[0]].append(street)
     nearest_link: dict[tuple[bytes, bytes], NearestPoint] = {}
-    # Per (street, link_id): (lat, lon, {house number: Counter[postcode]})
-    hn_by_link: dict[tuple[tuple[bytes, bytes], int], tuple[float, float, dict[int, collections.Counter]]] = {}
+    # Per (street, link_id): (lat, lon, {house number: Counter[postcode]}, {house number: Counter[side]})
+    hn_by_link: dict[tuple[tuple[bytes, bytes], int], tuple[float, float, dict, dict]] = {}
     street_postcodes: dict[tuple[bytes, bytes], collections.Counter[bytes]] = collections.defaultdict(collections.Counter)
     for addr in getattr(dataset, "addresses", ()):
         street = _street_name_key(addr.street)
@@ -942,17 +1107,19 @@ def build_sadsr_idx(
             if (addr.lat - best_lat) ** 2 + ((addr.lon - best_lon) * squeeze) ** 2 > 0.025 * 0.025:
                 continue
             plz = _normalize_postcode(addr.postcode)
-            numbers = hn_by_link.setdefault((street, best_lid), (best_lat, best_lon, {}))[2]
+            _lat, _lon, numbers, sides = hn_by_link.setdefault((street, best_lid), (best_lat, best_lon, {}, {}))
+            side = side_of_line(addr.lat, addr.lon, [_l0_global_to_lonlat(p) for p in points_of.get(best_lid, ())])
             for num in nums:
                 numbers.setdefault(num, collections.Counter())[plz] += 1
+                sides.setdefault(num, collections.Counter())[side] += 1
             if plz:
                 street_postcodes[street][plz] += 1
 
     # The links that every city offers for a number; a city that has numbers of a street also lists the street
     offers: dict[tuple[int, tuple[bytes, bytes]], dict[int, list[int]]] = collections.defaultdict(dict)
     city_postcodes: dict[int, collections.Counter] = collections.defaultdict(collections.Counter)
-    for (street, lid), (l_lat, l_lon, numbers) in hn_by_link.items():
-        for i, c in enumerate(finder.at(l_lat, l_lon)):
+    for (street, lid), (l_lat, l_lon, numbers, _sides) in hn_by_link.items():
+        for i, c in enumerate(finder.at(l_lat, l_lon, street)):
             city_streets[c[0]].setdefault(street, (l_lat, l_lon, c[5]))
             for num, found in numbers.items():
                 offers[(c[0], street)].setdefault(num, []).append(lid)
@@ -962,7 +1129,7 @@ def build_sadsr_idx(
     # A town also lists the streets of the villages around it. Where two streets of one name have the same number,
     # the one with a postcode of the town counts, then the one closer to its centre.
     centre = {c[0]: (c[3], c[4]) for c in cities}
-    city_hn_ranges: dict[tuple[int, tuple[bytes, bytes]], list[tuple[int, float, float, bytes | None, int, int]]] = {}
+    city_hn_ranges: dict[tuple[int, tuple[bytes, bytes]], list[tuple]] = {}  # link, lat, lon, postcode, lo, hi, side
     for (c_idx, street), by_number in offers.items():
         lat0, lon0 = centre[c_idx]
         squeeze = math.cos(math.radians(lat0))
@@ -970,20 +1137,26 @@ def build_sadsr_idx(
         own_plz = {plz for plz, n in own.items() if plz and n >= MIN_POSTCODE_SHARE * own.total()}
 
         def rank(lid: int, num: int) -> tuple:
-            l_lat, l_lon, numbers = hn_by_link[(street, lid)]
+            l_lat, l_lon, numbers, _sides = hn_by_link[(street, lid)]
             away = (l_lat - lat0) ** 2 + ((l_lon - lon0) * squeeze) ** 2
             return own_plz.isdisjoint(numbers[num]), away, lid
 
+        def side_of(lid: int, num: int) -> int:
+            """The side of 12, 12a and 12b; not known if they lie on both."""
+            count = hn_by_link[(street, lid)][3][num]
+            return 0 if count[RIGHT] == count[LEFT] else RIGHT if count[RIGHT] > count[LEFT] else LEFT
+
         link_of = {num: min(lids, key=lambda lid: rank(lid, num)) for num, lids in by_number.items()}
+        target_of = {num: (lid, side_of(lid, num)) for num, lid in link_of.items()}
         ranges = city_hn_ranges[(c_idx, street)] = []
-        for lo, hi, lid in _number_ranges(link_of):
-            l_lat, l_lon, numbers = hn_by_link[(street, lid)]
+        for lo, hi, (lid, side) in _number_ranges(target_of):
+            l_lat, l_lon, numbers, _sides = hn_by_link[(street, lid)]
             plzs = collections.Counter()
             for num, found in numbers.items():
                 if lo <= num <= hi and num % 2 == lo % 2:
                     plzs.update({plz: n for plz, n in found.items() if plz})
             best = (plzs or street_postcodes[street]).most_common(1)
-            ranges.append((lid, l_lat, l_lon, best[0][0] if best else None, lo, hi))
+            ranges.append((lid, l_lat, l_lon, best[0][0] if best else None, lo, hi, side))
 
     # Build SRT1 (ADDRESS RANGE) records: 20 B bare or 28/32/34 B with OSM house-number ranges
     raw_srt1_recs: list[bytes] = []
@@ -994,12 +1167,12 @@ def build_sadsr_idx(
         arcd: int,
         fallback_lat: float,
         fallback_lon: float,
-        hn_list: list[tuple[int, float, float, bytes | None, int, int]],
+        hn_list: list[tuple],
     ) -> tuple[int, int]:
         nonlocal srt1_cur_w, hn_range_count
         first_w = srt1_cur_w
         if hn_list:
-            for idx, (lid, l_lat, l_lon, plz, lo_n, hi_n) in enumerate(hn_list):
+            for idx, (lid, l_lat, l_lon, plz, lo_n, hi_n, side) in enumerate(hn_list):
                 rec = build_srt1_record(
                     primary=(idx == 0),
                     arcd=arcd,
@@ -1009,6 +1182,7 @@ def build_sadsr_idx(
                     postcode=plz,
                     lo=lo_n,
                     hi=hi_n,
+                    side=side,
                 )
                 raw_srt1_recs.append(rec)
                 srt1_cur_w += len(rec) // 2
@@ -1522,14 +1696,11 @@ def build_intersection_files(
     ITSDT is the first PINR entry of INDEXDAT.KWI (POIG 1).
     Returns (itssr, itsdt, number of street records), or None when no two named streets meet.
     """
-    # (STID, ARCD) -> cross street -> points; an intersection belongs to the same cities as a street there
+    # (STID, ARCD) -> cross street -> points; an intersection belongs to the same cities as the street there
     table: dict[tuple[int, int], dict[tuple[bytes, bytes], set[tuple[float, float]]]] = {}
-    near: dict[tuple[float, float], list] = {}
     for (street, cross), pts in find_intersections(links).items():
         for lat, lon in pts:
-            if (lat, lon) not in near:
-                near[(lat, lon)] = finder.at(lat, lon)
-            for c in near[(lat, lon)]:
+            for c in finder.at(lat, lon, street):
                 if street in city_streets[c[0]] and street in stids:
                     table.setdefault((stids[street], c[5]), {}).setdefault(cross, set()).add((lat, lon))
     if not table:
@@ -1651,11 +1822,11 @@ def build_address_index_files(
         part, part_links = _country_part(dataset, links, iso) if len(countries) > 1 else (dataset, links)
         cities = [c for c in all_cities if len(countries) == 1 or country_at(c[4], c[3]) == iso]
         cities = [(i, *c[1:]) for i, c in enumerate(cities)]
-        finder = CityFinder(cities, major_cities_of(part, cities))
+        finder = CityFinder(cities, part)
         streets = collect_streets(part, finder)
         sadsr_path = f"IDX\\SADSR{zone:03d}.IDX"
         sadsr_bytes, n_cities, n_streets, n_links, n_hn_ranges, _names = build_sadsr_idx(
-            part, rel_path=sadsr_path, country_code=code, links=part_links, cities=cities, streets=streets
+            part, rel_path=sadsr_path, country_code=code, links=part_links, cities=cities, streets=streets, finder=finder
         )
         files[f"IDX/SADSR{zone:03d}.IDX"] = sadsr_bytes
         sadsr_zones.append((zone, sadsr_path))

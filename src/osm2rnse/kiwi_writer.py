@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import Any
 
 from osm2rnse.kiwi_geo import (
+    LINK_JUNCTION,
+    LINK_RAMP,
     LINK_ROUNDABOUT,
     ALL_LEVEL_SPECS,
     LEVEL_BY_ID,
@@ -511,16 +513,23 @@ def _continuations(
             continue
         options: list[tuple[bool, float, RoadEnd, RoadEnd]] = []
         for a in ends:
-            for b in ends:
-                if a == b or not may_arrive(a) or not may_leave(b):
-                    continue
+            ways_on = [b for b in ends if b != a and may_leave(b)] if may_arrive(a) else []
+            for b in ways_on:
                 bend = abs((heads[a][0] - heads[b][0]) % 360 - 180)
                 same = _same_street(heads[a][1], heads[b][1])
-                if len(ends) == 2 or bend <= (MAX_BEND_SAME_STREET if same else MAX_BEND_OTHER_STREET):
-                    options.append((not same, bend, a, b))
+                # Merging from a ramp or junction piece: nothing to choose or announce. A border hides other ways on.
+                merges = (
+                    len(ways_on) == 1
+                    and last_cross is None
+                    and heads[a][1].link_type in (LINK_RAMP, LINK_JUNCTION)
+                    and heads[b][1].link_type != LINK_ROUNDABOUT
+                )
+                if len(ends) == 2 or bend <= (MAX_BEND_SAME_STREET if same or merges else MAX_BEND_OTHER_STREET):
+                    options.append((not (same or merges), bend, a, b))
         taken: set[RoadEnd] = set()
         for other, _bend, a, b in sorted(options):
-            if a in out or (other and b in taken):  # the main road goes on there, so joining it is a turn
+            # The main road goes on there: joining it from a side street is a turn, sliding into it from a ramp is not
+            if a in out or (other and b in taken and heads[a][1].link_type not in (LINK_JUNCTION, LINK_RAMP)):
                 continue
             taken.add(b)
             steps = ends.index(b) - ends.index(a)
@@ -563,12 +572,13 @@ def build_road_frame_with_links(
 
     for r in roads:
         if routable and r.routable:
+            rtype, link_type = r.sign[1:] if r.sign else (r.rtype, r.link_type)
             rmls, free_lid = build_routable_multilink(
                 r.points,
-                rtype=r.rtype,
+                rtype=rtype,
                 oneway=r.oneway,
                 start_link_id=next_lid if r.link_id is None else r.link_id,
-                link_type=r.link_type,
+                link_type=link_type,
                 name_ref=(name_refs or {}).get(_road_name(r)),
                 limits=r.limits,
             )
@@ -913,7 +923,8 @@ def build_name_frame(
 
 def _road_name(road: ClippedRoad) -> str:
     """Return the name of a road for the maneuver list, or its number, written as on the reference disc."""
-    return (road.name or (road.ref or "").split(";")[0].replace(" ", "")).strip().upper()
+    text = road.name or (road.sign and road.sign[0]) or (road.ref or "").split(";")[0].replace(" ", "")
+    return text.strip().upper()
 
 
 def _add_road_names(name_frame: bytes, names: Iterable[str]) -> tuple[bytes, dict[str, int]]:

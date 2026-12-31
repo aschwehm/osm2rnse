@@ -98,6 +98,7 @@ class AddressPoint:
     street: str
     housenumber: str
     postcode: str | None = None
+    city: str | None = None  # addr:city
 
 
 @dataclass(slots=True)
@@ -144,6 +145,7 @@ class OsmDataset:
     pois: list[PoiFeature] = field(default_factory=list)
     barriers: list[tuple[float, float]] = field(default_factory=list)  # points that no car can pass
     tmc: list[TmcLocation] = field(default_factory=list)  # a code may occur more than once
+    city_areas: list[PolygonFeature] = field(default_factory=list)  # municipal areas named like a city or town
     bbox: BBox | None = None
 
 
@@ -382,6 +384,27 @@ def _classify_polygon(tags: dict[str, str]) -> str | None:
     if leis in ("park", "garden", "nature_reserve", "recreation_ground") or lu in ("park", "recreation_ground", "village_green", "cemetery"):
         return "park"
     return None
+
+
+CITY_AREA = "city_area"
+
+
+def _is_city_area(tags: dict[str, str]) -> bool:
+    """Area that may be a whole municipality. City states (Berlin, Wien) only have the level of a state."""
+    if not tags.get("name"):
+        return False
+    return tags.get("place") in ("city", "town") or (
+        tags.get("boundary") == "administrative" and tags.get("admin_level") in ("4", "5", "6", "7", "8")
+    )
+
+
+def _thin_ring(ring: Sequence[tuple[float, float]], step: float = 0.0002) -> LonLatArray:
+    """Drop points closer than about 20 m to the one before: enough to tell in which town a street lies."""
+    out = [ring[0]]
+    for lon, lat in ring:
+        if abs(lon - out[-1][0]) + abs(lat - out[-1][1]) >= step:
+            out.append((lon, lat))
+    return LonLatArray(array("i", [round(v * 1e7) for p in out for v in p]).tobytes())
 
 
 def _classify_bg_line(tags: dict[str, str]) -> str | None:
@@ -869,6 +892,24 @@ def read_gpkg(path: Path, bbox: BBox | None = None) -> OsmDataset:
                 if rings:
                     ds.polygons.append(PolygonFeature(rings=rings, kind=kind, name=name))
 
+            # Municipal areas; index_writer keeps those that belong to a city or town
+            wanted = (geom_col, "name", "boundary", "admin_level", "place", "other_tags")
+            sql_cols = ", ".join(c if c in cols else "NULL" for c in wanted)
+            where_parts = [f"{c} IS NOT NULL" for c in ("boundary", "place") if c in cols]
+            if "other_tags" in cols:
+                where_parts.append("other_tags IS NOT NULL")
+            where = " OR ".join(where_parts) or "0"
+            for blob, name, boundary, admin_level, place, other_tags in cur.execute(
+                f'SELECT {sql_cols} FROM "multipolygons" WHERE name IS NOT NULL AND ({where})'
+            ):
+                columns = {"name": name, "boundary": boundary, "admin_level": admin_level, "place": place}
+                if not _is_city_area({**parse_hstore_tags(other_tags), **{k: v for k, v in columns.items() if v}}):
+                    continue
+                if decoded := decode_gpkg_geom(blob):
+                    rings = [_thin_ring(ring) for ring in _extract_outer_rings(*decoded)]
+                    if rings:
+                        ds.city_areas.append(PolygonFeature(rings, CITY_AREA, name))
+
         if "points" in tables:
             cols = {c[1] for c in cur.execute('PRAGMA table_info("points")').fetchall()}
             geom_col = "geom" if "geom" in cols else "geometry"
@@ -923,7 +964,7 @@ def read_gpkg(path: Path, bbox: BBox | None = None) -> OsmDataset:
                     st_name = tags.get("addr:street")
                     if hn and st_name:
                         ds.addresses.append(
-                            AddressPoint(lon=lon, lat=lat, street=st_name, housenumber=hn, postcode=tags.get("addr:postcode"))
+                            AddressPoint(lon=lon, lat=lat, street=st_name, housenumber=hn, postcode=tags.get("addr:postcode"), city=tags.get("addr:city"))
                         )
                     poi_info = _classify_poi(tags, col_name=name)
                     if poi_info is not None:
@@ -975,7 +1016,7 @@ def read_gpkg(path: Path, bbox: BBox | None = None) -> OsmDataset:
                     st_name = tags.get("addr:street")
                     if hn and st_name:
                         ds.addresses.append(
-                            AddressPoint(lon=lon, lat=lat, street=st_name, housenumber=hn, postcode=tags.get("addr:postcode"))
+                            AddressPoint(lon=lon, lat=lat, street=st_name, housenumber=hn, postcode=tags.get("addr:postcode"), city=tags.get("addr:city"))
                         )
                     poi_info = _classify_poi(tags, col_name=name)
                     if poi_info is not None:
@@ -1080,7 +1121,7 @@ def _unpack_svarints(buf: memoryview) -> list[int]:
 
 
 _WAY_FILTER_KEYS = frozenset(
-    {"highway", "railway", "waterway", "natural", "water", "landuse", "leisure", "addr:housenumber", "amenity", "tourism", "shop"}
+    {"highway", "railway", "waterway", "natural", "water", "landuse", "leisure", "addr:housenumber", "amenity", "tourism", "shop", "place"}
 )
 _NODE_KV_KEYS = (
     "place",
@@ -1089,6 +1130,7 @@ _NODE_KV_KEYS = (
     "addr:housenumber",
     "addr:street",
     "addr:postcode",
+    "addr:city",
     "amenity",
     "tourism",
     "railway",
@@ -1297,7 +1339,10 @@ def _parse_relations(
                 # A segment only needs its ways to find its points, and a whole road has too many of them
                 whole = loc.kind == "A" or (loc.kind == "L" and "route" in tags)
                 tmc.append((loc, [] if loc.kind != "P" else nodes, [] if whole else ways))
-            if tags.get("type") != "multipolygon" or not (kind := _classify_polygon(tags)):
+            kind = _classify_polygon(tags) if tags.get("type") == "multipolygon" else None
+            if not kind and tags.get("type") in ("boundary", "multipolygon") and _is_city_area(tags):
+                kind = CITY_AREA
+            if not kind:
                 continue
             outer = [
                 mid
@@ -1377,7 +1422,7 @@ def _scan_blob(task: tuple[str, int, int, BBox | None]) -> tuple[Any, ...]:
                     places.append((lon, lat, name, place, _parse_population(tags.get("population"))))
                 number, street = tags.get("addr:housenumber"), tags.get("addr:street")
                 if number and street:
-                    addresses.append((lon, lat, street, number, tags.get("addr:postcode")))
+                    addresses.append((lon, lat, street, number, tags.get("addr:postcode"), tags.get("addr:city")))
                 if (poi := _classify_poi(tags)) is not None:
                     ctgy, pname, address, phone = poi
                     pois.append((lon, lat, pname, ctgy, address, phone))
@@ -1462,12 +1507,15 @@ def _scan_ways(
                 )
             if (bg_kind := _classify_bg_line(tags)) and len(refs) >= 2:
                 bg_lines.append((raw, bg_kind, name))
-            if refs[0] == refs[-1] and len(refs) >= 4 and (kind := _classify_polygon(tags)):
-                polygons.append((raw, kind, name))
+            if refs[0] == refs[-1] and len(refs) >= 4:
+                if kind := _classify_polygon(tags):
+                    polygons.append((raw, kind, name))
+                if "place" in tags and _is_city_area(tags):
+                    polygons.append((raw, CITY_AREA, name))
             if len(refs) >= 3:
                 number, street = tags.get("addr:housenumber"), tags.get("addr:street")
                 if number and street:
-                    addresses.append((raw, street, number, tags.get("addr:postcode")))
+                    addresses.append((raw, street, number, tags.get("addr:postcode"), tags.get("addr:city")))
                 if (poi := _classify_poi(tags)) is not None:
                     ctgy, pname, address, phone = poi
                     pois.append((raw, pname, ctgy, address, phone))
@@ -1594,8 +1642,14 @@ def read_pbf(path: Path, bbox: BBox | None = None, pool: WorkerPool | None = Non
     ds = OsmDataset()
 
     def add_addresses(rows: list[tuple]) -> None:
-        for lon, lat, street, number, postcode in rows:
-            ds.addresses.append(AddressPoint(lon, lat, _same(street), _same(number), _same(postcode)))  # type: ignore[arg-type]
+        for lon, lat, *texts in rows:
+            ds.addresses.append(AddressPoint(lon, lat, *map(_same, texts)))  # type: ignore[arg-type]
+
+    def add_polygon(kind: str, name: str | None, rings: list[bytes]) -> None:
+        if kind == CITY_AREA:
+            ds.city_areas.append(PolygonFeature([_thin_ring(LonLatArray(r)) for r in rings], kind, _same(name)))
+        else:
+            ds.polygons.append(PolygonFeature([LonLatArray(r) for r in rings], _same(kind), _same(name)))  # type: ignore[arg-type]
 
     relations: list[tuple[str, str | None, list[int]]] = []
     node_blobs: list[tuple[int, int, int, int]] = []
@@ -1620,6 +1674,9 @@ def read_pbf(path: Path, bbox: BBox | None = None, pool: WorkerPool | None = Non
         for nid, loc in tmc_points:
             tmc_nodes.setdefault(nid, []).append(loc)
             ds.tmc.append(loc)
+    # Villages, counties and states have areas as well, but only those of the cities and towns are of use
+    towns = {p.name for p in ds.places if p.place in ("city", "town")}
+    relations = [rel for rel in relations if rel[0] != CITY_AREA or rel[1] in towns]
     if any(a[3] >= b[2] for a, b in zip(node_blobs, node_blobs[1:])):  # file is not sorted by ID
         near = array("q", sorted(near))
 
@@ -1703,12 +1760,12 @@ def read_pbf(path: Path, bbox: BBox | None = None, pool: WorkerPool | None = Non
             for pts, kind, name in bg_lines:
                 ds.bg_lines.append(BackgroundLineFeature(LonLatArray(pts), _same(kind), _same(name)))  # type: ignore[arg-type]
             for pts, kind, name in polygons:
-                ds.polygons.append(PolygonFeature([LonLatArray(pts)], _same(kind), _same(name)))  # type: ignore[arg-type]
+                add_polygon(kind, name, [pts])
             add_addresses(addresses)
             ds.pois.extend(PoiFeature(*p) for p in pois)
         for resolved in pool.map(_resolve_relations, ((group, table, bbox) for group in chunked(shapes, 100))):
             for kind, name, rings in resolved:
-                ds.polygons.append(PolygonFeature([LonLatArray(r) for r in rings], _same(kind), _same(name)))  # type: ignore[arg-type]
+                add_polygon(kind, name, rings)
     finally:
         pool.free_shared()
 

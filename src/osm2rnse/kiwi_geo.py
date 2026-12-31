@@ -12,6 +12,9 @@ from osm2rnse.osm_reader import (
     OsmDataset,
     PlaceFeature,
     RoadFeature,
+    _cleaned_road,
+    _length_m,
+    _point_key,
     junction_links,
     shared_vertices,
     split_points,
@@ -29,6 +32,9 @@ KIWI_LON_SPAN = KIWI_LON_MAX - KIWI_LON_MIN  # 128.0 deg
 KIWI_LAT_SPAN = KIWI_LAT_MAX - KIWI_LAT_MIN  # 85.333333... deg
 
 PARCEL_COORD_MAX = 4096.0
+Sign = tuple[str, int, int]  # text for the maneuver list, and rtype and link type of the road that a ramp leads to
+MAX_SIGN_ROADS = 3  # more road numbers do not fit in a maneuver box
+MIN_SIGN_UNITS = 8  # about 4 m on Level 0, shortest piece of a ramp that is cut for its text
 
 
 @dataclass(frozen=True)
@@ -213,6 +219,7 @@ class ClippedRoad:
     top_level: int = 0  # coarsest map level that shows the road
     routable: bool = True  # False: drawn without a routing link
     limits: tuple[int, int] = (0, 0)  # speed signs along and against points, see road_limits()
+    sign: Sign | None = None  # see ramp_signs()
     span: int = 0  # number of further link IDs the road covers
     nodes: tuple[tuple[int, int], ...] = ()  # (point index, link number within the span) where a further link begins
     link_id: int | None = None  # fixed routing link ID (points then are exactly one link)
@@ -869,7 +876,103 @@ def _tile_road_texts(road: RoadFeature, level: int, out: _TileResult) -> None:
                     out.shields.append((gx, gy, dc, total_len, clean_ref, mx, my))
 
 
-def _tile_road(road: RoadFeature, level: int, levels: tuple[int, ...], out: _TileResult) -> None:
+def ramp_signs(
+    roads: Sequence[RoadFeature], cuts: Sequence[list[int]], exits: Mapping[int, str]
+) -> dict[int, dict[int, Sign]]:
+    """Return {road: {part: sign}}, one part for every way from a motorway or trunk road to the first fork.
+
+    The firmware labels an exit with the name of the first road behind it that is no ramp, so the exit and the fork
+    behind it look the same. A piece of ramp that passes for such a road gives the exit a text of its own: the name
+    of the exit, ``exits`` = {point key: name}, or else the numbers of the roads that the branches lead to. If one of
+    those has no name, the fork shows its number, so the exit also names the road it leaves: A60/L419, then L419.
+    ``cuts`` are the split points per road.
+    """
+    onward: dict[int, list[tuple[int, int, int]]] = {}  # node -> (next node, road, part) of the ramps
+    for n, road in enumerate(roads):
+        if road.routable and road.highway.endswith("_link") and not road.roundabout:
+            _pts, keys = _cleaned_road(road)
+            marks = [0, *cuts[n], len(keys) - 1]
+            for part, (a, b) in enumerate(zip(marks, marks[1:])):
+                if road.oneway >= 0:
+                    onward.setdefault(keys[a], []).append((keys[b], n, part))
+                if road.oneway <= 0:
+                    onward.setdefault(keys[b], []).append((keys[a], n, part))
+    nodes = {*onward, *(step[0] for steps in onward.values() for step in steps)}
+    numbers: dict[int, dict[str, tuple[int, int]]] = {}  # node -> roads there that are no ramps: number -> types
+    starts: set[int] = set()
+    nameless: set[int] = set()  # nodes
+    for road in roads:
+        if road.routable and not road.highway.endswith("_link"):
+            here = nodes.intersection(_cleaned_road(road)[1])
+            types = road_type(road)[0], LINK_DUAL if road.oneway else LINK_SINGLE
+            for key in here:
+                numbers.setdefault(key, {})[(road.ref or "").split(";")[0].replace(" ", "")] = types
+            if road.highway in ("motorway", "trunk"):
+                starts |= here
+            if not road.name:
+                nameless |= here
+
+    out: dict[int, dict[int, Sign]] = {}
+    for start in starts:
+        for step in onward.get(start, ()):
+            prev, stretch = start, [step]
+            while step[0] not in numbers:
+                ways = [w for w in onward.get(step[0], ()) if w[0] != prev]
+                if len(ways) != 1 or ways[0] in stretch:
+                    break
+                prev, step = step[0], ways[0]
+                stretch.append(step)
+            if step[0] in numbers or len([w for w in onward.get(step[0], ()) if w[0] != prev]) < 2:
+                continue  # no fork, so nothing to tell apart
+            todo, seen, leads_to = [step[0]], {start}, {}
+            while todo:
+                node = todo.pop()
+                if node not in seen:
+                    seen.add(node)
+                    leads_to |= numbers.get(node, {})
+                    if node not in numbers:
+                        todo += (way[0] for way in onward.get(node, ()))
+            leads_to = {ref: types for ref, types in leads_to.items() if ref and ref not in numbers[start]}
+            left = [ref for ref in numbers[start] if ref][:1] if nameless & (seen - {start}) else []
+            text = exits.get(start) or "/".join(left + sorted(leads_to))
+            if leads_to and len(leads_to) <= MAX_SIGN_ROADS:
+                _node, n, part = max(stretch, key=lambda s: _part_length(roads[s[1]], cuts[s[1]], s[2]))
+                out.setdefault(n, {})[part] = (text, *min(leads_to.values()))
+    return out
+
+
+def _part_length(road: RoadFeature, cuts: list[int], part: int) -> float:
+    marks = [0, *cuts, None]
+    end = marks[part + 1]
+    return _length_m(_cleaned_road(road)[0][marks[part] : None if end is None else end + 1])
+
+
+def _thirds(pts: list[tuple[int, int]]) -> list[list[tuple[int, int]]]:
+    """Cut a line into three pieces of about the same length, or return it whole if it is too short."""
+    steps = [math.dist(a, b) for a, b in zip(pts, pts[1:])]
+    third = sum(steps) / 3
+    if third < MIN_SIGN_UNITS:
+        return [pts]
+    pieces = [[pts[0]]]
+    todo = third
+    for a, b, step in zip(pts, pts[1:], steps):
+        done = 0.0
+        while len(pieces) < 3 and step - done > todo:
+            done += todo
+            cut = tuple(round(p + (q - p) * done / step) for p, q in zip(a, b))
+            if cut != pieces[-1][-1]:
+                pieces[-1].append(cut)
+            pieces.append([cut])
+            todo = third
+        todo -= step - done
+        if b != pieces[-1][-1]:
+            pieces[-1].append(b)
+    return pieces
+
+
+def _tile_road(
+    road: RoadFeature, level: int, levels: tuple[int, ...], out: _TileResult, sign: Sign | None = None
+) -> None:
     spec = LEVEL_BY_ID[level]
     dc = HIGHWAY_STYLE[road.highway][0]
     rtype, link_type, speed = road_type(road)
@@ -884,11 +987,15 @@ def _tile_road(road: RoadFeature, level: int, levels: tuple[int, ...], out: _Til
                 min_total_len=1.0 if level == 0 else 4.0,
                 preserve_endpoints=(level == 0),
             )
-            if len(q) >= 2:
-                # Fields of ClippedRoad up to limits
+            # Only the middle of the ramp carries the text: its ends decide what kind of maneuver it is
+            pieces = _thirds(q) if sign and level == 0 and len(q) >= 2 else [q]
+            for i, piece in enumerate(pieces):
+                if len(piece) < 2:
+                    continue
+                # Fields of ClippedRoad up to sign
                 out.part(gx, gy)[0].append(
                     (
-                        _raw(q),
+                        _raw(piece),
                         dc,
                         rtype,
                         road.oneway,
@@ -902,6 +1009,7 @@ def _tile_road(road: RoadFeature, level: int, levels: tuple[int, ...], out: _Til
                         top_level,
                         road.routable,
                         road.limits,
+                        sign if i == 1 else None,
                     )
                 )
 
@@ -915,13 +1023,14 @@ def _tile_features(task: tuple[str, Any, tuple[int, ...]]) -> dict[int, tuple[di
         eps = _simplify_eps(level)
         res = _TileResult()
         if kind == "roads":
-            for road, cuts, inside in items:
+            for road, cuts, inside, signs in items:
                 if not _allowed_road(road.highway, level):
                     continue
                 _tile_road_texts(road, level, res)
                 # Split at junctions on Level 0 for a connected routing graph
-                for part in split_road(road, cuts, inside) if level == 0 and cuts is not None else (road,):
-                    _tile_road(part, level, levels, res)
+                parts = split_road(road, cuts, inside) if level == 0 and cuts is not None else (road,)
+                for i, part in enumerate(parts):
+                    _tile_road(part, level, levels, res, signs.get(i))
         elif kind == "bg_lines":
             for bl in items:
                 if not _allowed_bgline(bl.kind, level):
@@ -973,14 +1082,17 @@ def tile_dataset(
     pool = pool or WorkerPool(1)
     cuts: list[list[int] | None] = [None] * len(dataset.roads)
     inside: dict[int, set[int]] = {}
+    signs: dict[int, dict[int, Sign]] = {}
     if split_junctions:
         shared = shared_vertices(dataset.roads)
         cuts = [split_points(r, shared) for r in dataset.roads]
         inside = junction_links(dataset.roads, cuts)
+        exits = {_point_key(t.lon, t.lat): t.name for t in dataset.tmc if t.kind == "P" and t.name}
+        signs = ramp_signs(dataset.roads, cuts, exits)
         del shared
 
     def tasks() -> Iterator[tuple[str, Any, tuple[int, ...]]]:
-        rows = ((r, cuts[n], inside.get(n, ())) for n, r in enumerate(dataset.roads))
+        rows = ((r, cuts[n], inside.get(n, ()), signs.get(n, {})) for n, r in enumerate(dataset.roads))
         for roads in _by_points(rows, lambda row: len(row[0].coords)):
             yield "roads", roads, levels
         for lines in _by_points(dataset.bg_lines, lambda b: len(b.coords)):

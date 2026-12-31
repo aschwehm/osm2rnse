@@ -2,7 +2,7 @@
 
 [English](README.md) | [Deutsch](README.de.md)
 
-![Version 0.0.7a (Alpha)](https://img.shields.io/badge/version-0.0.7a%20(Alpha)-red)
+![Version 0.0.8a (Alpha)](https://img.shields.io/badge/version-0.0.8a%20(Alpha)-red)
 [![CI](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml)
 [![Release](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
@@ -31,13 +31,14 @@ On-screen menus and controls belong to that firmware and its rights holders.*
 > `v0.0.3b` passed a **live real-car road test on an Audi RNS-E 193** (`pcbbc 0310` firmware, SD Slot 2 `0x96`):
 > 2D/3D maps, search, routing, roundabout exit announcements, one-way icons, 3–4 s rerouting, clean zoomed-out
 > overview labels, and **spoken `VOICEDAT.KWI` voice guidance over car speakers** all worked.
-> **`v0.0.7a` (Alpha)** adds **standalone binaries for all 5 platforms** (Windows x64 & ARM64 `.exe`,
-> macOS Apple Silicon & Intel `.app`, Linux `x86_64` `.AppImage`), a built-in **one-click Geofabrik region
-> downloader** (resumable HTTPS with MD5 check), a **non-destructive SD card Partition 2 (`0x96`) updater**
-> that replaces only the map while keeping your FAT16/FAT32 MP3 music bit-identical (with full SHA-256 read-back
-> verification), and a **clean-room RDS-TMC traffic database** (`ALLDATA.KWI` record `27`, `0xaf50`) displaying
-> traffic messages with road shields, directions, and hazard icons in the RNS-E `Info` list and detail screen
-> (emulator-verified; map overlay / dynamic rerouting via parcel frame 3 is specified as follow-up).
+> **`v0.0.8a` (Alpha)** addresses real-car `v0.0.7a` road-test findings across Europe: **district & suburb
+> streets are now searchable under both their parent city and their local district** (e.g. `MAINZ` →
+> `GONSENHEIMER STRASSE` as well as `FINTHEN`, using OSM `addr:city`, administrative city boundaries, and
+> scaled fallback across Europe), **house-number destinations now announce left/right street side on arrival**
+> ("Es liegt links / rechts" via true `SRT1` side encoding, emulator-verified from both directions), and
+> **duplicate motorway exit maneuver boxes** (such as `3× KURMAINZSTRASSE 21km`) are eliminated via ramp
+> merge-continuation and exit-fork labeling — on top of 5-platform builds, one-click Geofabrik downloads,
+> non-destructive SD Partition 2 updates, and clean-room RDS-TMC.
 > Use at your own risk and do **not** modify the unit's firmware.
 
 If you own an RNS-E 193 and want to try a disc, please
@@ -68,7 +69,7 @@ Failures are as useful as successes. Read [hardware testing](docs/HARDWARE_TESTI
 | 2D and 3D birdview with calibrated, collision-filtered place and street names | ✅ |
 | Yellow and blue road shields (`VERPARA`), turn & roundabout boxes (`EXPCTVGA` / `PCTVGA`), and on-screen speed-limit signs (`SPW.CFG` + MultiLink limits) | ✅ |
 | Live driving map-matching, junction zoom, continuation-aware maneuvers, and Level 0/2/4/6/8 multi-region routing (`maxspeed`, one-way, roundabouts, car access filtering) | ✅ |
-| Search: city, street, house number, intersection (OEM-compatible `ZONESEL` IDs, umlauts/accents in `LISTE`, `SRAL` city disambiguation) | ✅ |
+| Search: city, street, house number (incl. left/right side-of-street arrival announcements), intersection (Europe-wide district-to-parent-city indexing, OEM `ZONESEL` IDs, umlauts/accents in `LISTE`, `SRAL` city disambiguation) | ✅ |
 | Quality-filtered POIs: nearby, in a city, by name | ✅ |
 | 8 European countries: DE/AT/CH/LI verified; FR/NL/BE/LU codes derived | ✅ |
 | `05.CMP` `EXPBPE` compression (about 50% smaller) | ✅ |

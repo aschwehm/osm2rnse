@@ -114,6 +114,15 @@ table, continuation trailer (`(nn - 1) × u16`, `0x8000`, `u16 speed_words`, spe
 Header bits `0x3000` enable parsing of the trailer:
 - Per-segment continuation word: bits `6..11` arriving at the first node, bits `0..5` arriving at the last, suppressing
   redundant straight-on prompts when passing minor side streets. Short internal junction connectors use link type `4`.
+- **Merging is not a maneuver:** where a ramp ends and only one way leads on, set the continuation for bends up to 60
+  degrees, but never into a roundabout. A ramp or junction connector that slides into a through road (bend up to 30
+  degrees) also gets one, even though the through road continues there itself; an ordinary side street does not.
+- **Text of a maneuver box (verified in the emulator):** if the outgoing link is a ramp of road type 0 to 2, a
+  roundabout or a junction connector, the unit shows the name of the first link further along the route that is none of
+  these, and ignores the ramp's own name. An exit and the fork behind it would therefore read the same. `osm2rnse` cuts
+  the ramp between them into three links; the middle one carries the exit's text and has the road type and link type
+  of the road the ramp leads to, so the search ends there. The outer two stay ramps, because the links at the exit and
+  at the fork decide the kind of maneuver.
 - Speed-limit table (`speed_words` words after `0x8000`, also stored in the last header word): `u16 count`, per entry
   `u16 link_count, u8 n_along, u8 n_against` (low 6 bits each), followed by `(n_along + n_against) × (u8 condition, u8 kmh)`
   and trailing `u8 1, u8 n_conditions, u16 condition_words`. Condition `0` is unconditional; `kmh = 0xFF` means unlimited
@@ -130,7 +139,8 @@ Header bits `0x3000` enable parsing of the trailer:
 
 Then `u16` word offset of the node's table entry. The low 25 bits of the key name the next road section;
 all ones = none. **Verified:** a non-existent ID makes intersection search loop forever. Flag `0x0020` marks
-the link end used for distance calculation. Link types: 0 roundabout, 1 single, 2 dual carriageway, 5 ramp.
+the link end used for distance calculation. Link types: 0 roundabout, 1 single, 2 dual carriageway, 3 collector
+lane that starts and ends at a motorway or another collector lane, 4 junction connector, 5 ramp.
 
 The table holds, per node, the word offset of its shape; the first is followed by `0x0240`, each middle one by
 the number of the link (within the span) starting there.

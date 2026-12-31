@@ -14,6 +14,7 @@ from osm2rnse import voice_phrases as vp
 from osm2rnse import voice_writer as vw
 from osm2rnse.compress_bpe import decompress_bcmp_stream
 from osm2rnse.iso_builder import build_iso, compress_disc_files
+from osm2rnse.voice_tts import select_phrases
 
 
 def _tone(freq: float, n: int, rate: int = vw.SAMPLE_RATE, amp: int = 12000) -> list[int]:
@@ -227,3 +228,11 @@ def test_phrase_catalog() -> None:
     assert vp.GERMAN[0x140001] == "Links abbiegen."
     assert vp.GERMAN[0x164001] == "Nach 100 Metern"
     assert set(vp.ENGLISH) <= set(vp.GERMAN)
+
+
+@pytest.mark.parametrize("lang", ["de", "en"])
+def test_core_preset_tells_on_which_side_the_destination_is(lang: str) -> None:
+    core = select_phrases("core", lang)
+    left, right = ("links", "rechts") if lang == "de" else ("left", "right")
+    assert right in core[0x1C20A9] and left in core[0x1C20AA]
+    assert {0x1C2084, 0x1C20AB} <= set(core)  # "you will reach your destination" and "you have reached it"

@@ -5,9 +5,21 @@ from __future__ import annotations
 import pickle
 import struct
 
+import pytest
+
 from osm2rnse import kiwi_writer as kw
 from osm2rnse.countries import COUNTRIES
-from osm2rnse.kiwi_geo import ClippedRoad, ParcelData
+from osm2rnse.kiwi_geo import (
+    LINK_DUAL,
+    LINK_RAMP,
+    LINK_ROUNDABOUT,
+    LINK_SINGLE,
+    ClippedRoad,
+    ParcelData,
+    _thirds,
+    tile_dataset,
+)
+from osm2rnse.osm_reader import OsmDataset, RoadFeature, TmcLocation
 from osm2rnse.region_writer import RoutableLink
 
 NONE = 0x1FFFFFF
@@ -161,3 +173,108 @@ def test_every_maneuver_has_a_picture() -> None:
     right, left = pixels(masks[4]), pixels(masks[10])  # 90 degrees to either side: where the tips are
     assert (right[62 * 28 + 50], right[62 * 28 + 11]) == (31, 0)
     assert (left[62 * 28 + 50], left[62 * 28 + 11]) == (0, 31)
+
+
+# --- One maneuver box per decision at a motorway exit, each with its own text --------------------------------------
+
+
+def _goes_on(roads: list[ClippedRoad]) -> bool:
+    """Return True if a car on the first road passes the junction at its end without a maneuver."""
+    ends, heads = {}, {}
+    for pos, road in enumerate(roads):
+        for node, points in enumerate((road.points, road.points[::-1])):
+            ends.setdefault(points[0], []).append((road.dc, pos, node))
+            heads[road.dc, pos, node] = kw._heading(points), road
+    return (roads[0].dc, 0, 1) in kw._continuations(ends, heads, {})
+
+
+def _one_way(points, link_type, **kw_args) -> ClippedRoad:
+    return ClippedRoad(points, 9, 2, 1, False, False, link_type=link_type, **kw_args)
+
+
+def test_merging_from_a_ramp_is_no_maneuver() -> None:
+    at = (1000, 1000)
+    ramp = _one_way([(0, 500), at], LINK_RAMP)
+    street = [
+        _one_way([(0, 1000), at], LINK_DUAL, name="Main Street"),
+        _one_way([at, (2000, 1000)], LINK_DUAL, name="Main Street"),
+    ]
+    assert _goes_on([ramp, *street])
+    exit_ahead = _one_way([at, (2000, 400)], LINK_RAMP)
+    assert _goes_on([ramp, *street, exit_ahead])  # sliding in, although the main road claims the way on
+    side_street = _one_way([(0, 500), at], LINK_SINGLE, name="Side Street")
+    assert not _goes_on([side_street, *street])  # ordinary side street into a one-way main road stays a turn
+    assert not _goes_on([side_street, *street, exit_ahead])
+
+
+def test_merging_around_a_corner_or_into_a_roundabout_stays_a_maneuver() -> None:
+    at = (1000, 1000)
+    street = [_one_way([(1000, 2000), at], LINK_DUAL, name="A"), _one_way([at, (1000, 0)], LINK_DUAL, name="A")]
+    assert not _goes_on([_one_way([(0, 1000), at], LINK_RAMP), *street])
+    circle = [_one_way([(900, 1050), at], LINK_ROUNDABOUT), _one_way([at, (1050, 900)], LINK_ROUNDABOUT)]
+    assert not _goes_on([_one_way([(0, 1300), at], LINK_RAMP), *circle])
+
+
+def _exit(street: str | None = "Main Street", fork: bool = True) -> OsmDataset:
+    """Motorway A 9 with an exit that forks into two ramps to the L 7."""
+    roads = [
+        RoadFeature([(7.8000, 49.9000), (7.8020, 49.9000), (7.8060, 49.9000)], "motorway", ref="A 9", oneway=1),
+        RoadFeature([(7.8020, 49.9000), (7.8030, 49.8996), (7.8036, 49.8994)], "motorway_link", oneway=1),
+        RoadFeature([(7.8036, 49.8994), (7.8050, 49.8986)], "motorway_link", oneway=1),
+        RoadFeature([(7.8036, 49.8994), (7.8037, 49.8986)], "motorway_link", oneway=1),
+        RoadFeature([(7.8020, 49.8986), (7.8037, 49.8986), (7.8050, 49.8986)], "secondary", name=street, ref="L 7"),
+    ]
+    if not fork:
+        del roads[3]
+    return OsmDataset(roads=roads, bbox=(7.79, 49.89, 7.81, 49.91))
+
+
+def _level_0(ds: OsmDataset) -> list[ClippedRoad]:
+    tiles = tile_dataset(ds, levels=(0,))[0]
+    return [road for key in tiles for road in tiles[key].roads]
+
+
+@pytest.mark.parametrize(("street", "text"), [("Main Street", "L7"), (None, "A9/L7")])
+def test_exit_and_the_fork_behind_it_get_different_texts(street: str | None, text: str) -> None:
+    roads = _level_0(_exit(street))
+    (label,) = [road for road in roads if road.sign]
+    assert kw._road_name(label) == text
+    assert text not in {kw._road_name(road) for road in roads if not road.sign}
+    # It passes for a piece of the L 7, or the firmware would skip it like any ramp
+    (road_7, *_rest) = [road for road in roads if road.ref == "L 7"]
+    assert label.sign[1:] == (road_7.rtype, LINK_SINGLE)
+    before = [road for road in roads if road.points[-1] == label.points[0]]
+    after = [road for road in roads if road.points[0] == label.points[-1]]
+    # but the pieces at the exit and at the fork stay ramps: they decide what kind of maneuver it is
+    assert [(r.link_type, r.sign) for r in before + after] == [(LINK_RAMP, None)] * 2
+
+
+def test_label_of_a_ramp_reaches_the_routable_link_only_on_the_map() -> None:
+    roads = [road for road in _level_0(_exit()) if road.link_type == LINK_RAMP]
+    frame, links, _next = kw.build_road_frame_with_links(roads, routable=True)
+    types = sorted(_conn(ml)[0][1] & 0xF for ml in _multilinks(frame).values())
+    assert types == [LINK_SINGLE] + [LINK_RAMP] * 4
+    assert {link.link_type for link in links} == {LINK_RAMP}  # the routing graph still knows it as a ramp
+
+
+def test_exit_is_called_by_its_name_if_known() -> None:
+    ds = _exit()
+    ds.tmc.append(TmcLocation(58, 1, 1, "P", lon=7.8020, lat=49.9000, name="Newtown", type=1, subtype=3))
+    assert [kw._road_name(road) for road in _level_0(ds) if road.sign] == ["NEWTOWN"]
+
+
+def test_exit_without_a_fork_needs_no_label() -> None:
+    assert not [road for road in _level_0(_exit(fork=False)) if road.sign]
+
+
+def test_thirds_keep_the_line() -> None:
+    line = [(0, 0), (10, 0), (100, 0), (100, 50)]
+    pieces = _thirds(line)
+    assert len(pieces) == 3
+    assert [a[-1] for a in pieces[:2]] == [b[0] for b in pieces[1:]]
+    assert (pieces[0][0], pieces[-1][-1]) == (line[0], line[-1])
+    assert set(line) <= {pt for piece in pieces for pt in piece}
+    assert _thirds([(0, 0), (12, 0)]) == [[(0, 0), (12, 0)]]
+    # Exact-third vertex must never produce a duplicate consecutive point
+    eq = _thirds([(0, 0), (30, 0), (60, 0), (90, 0)])
+    assert all(a != b for piece in eq for a, b in zip(piece, piece[1:]))

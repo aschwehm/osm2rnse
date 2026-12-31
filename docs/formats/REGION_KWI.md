@@ -101,7 +101,9 @@ Header `u16 3, u16 0, u16 count`, then 18 bytes per link, **sorted by link ID** 
 | 14 | `u16` `0x4000 \| speed_code << 4` (**inferred**) |
 | 16 | `u16` link type `<< 11 \| rural_percent << 4` |
 
-Link types: 0 roundabout, 1 single, 2 dual carriageway, 5 ramp.
+Link types: 0 roundabout, 1 single, 2 dual carriageway, 3 collector lane, 4 junction connector, 5 ramp.
+The labelled middle link of an exit ramp (see `ALLDATA_KWI.md`) stays type 5 with the ramp's road type here; only its
+Level 0 MultiLink differs.
 
 #### Speed limits, one-way, roundabouts
 

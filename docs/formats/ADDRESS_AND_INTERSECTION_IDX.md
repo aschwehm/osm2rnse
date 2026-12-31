@@ -100,14 +100,59 @@ Search keys are ASCII: accents removed, `ß` → `SS`. A trie is flat up to 40 e
 
 `u8 prev_words, u8 next_words, u8 FGSA, u8 0x01, u32 ARCD, NORMP6, u32 LKID, …`
 
-| Size | When | Tail after `LKID` | FGSA (first / other of a street) |
-|---|---|---|---|
-| 20 | no numbers | `u8 STFG=0`, `u8` pad | `80` / `00` |
-| 28 | range | `u8 STFG=04`, `u32 lo`, `u32 hi`, pad | `84` / `04` |
-| 32 / 34 | range + 4 / 5 digit postcode | `u8 STFG=05`, `u8 len`, digits, `u32 lo`, `u32 hi`, pad if odd | `84` / `04` |
+| Size | When | Tail after `LKID` |
+|---|---|---|
+| 20 | no numbers | `u8 STFG=0`, `u8` pad |
+| 28 | range | `u8 STFG=04`, `u32 lo`, `u32 hi`, pad |
+| 32 / 34 | range + 4 / 5 digit postcode | `u8 STFG=05`, `u8 len`, digits, `u32 lo`, `u32 hi`, pad if odd |
 
-**Verified:** `LKID` (a routing link ID on L0) must not be 0; the point is snapped onto that link. At most 255
-ranges per street.
+**Verified:** `LKID` (a routing link ID on L0) must not be 0; the point is snapped onto that link. A street may have
+more than 255 ranges (301 tested in the emulator).
+
+#### FGSA: parity and side of the street
+
+| Bit | Meaning |
+|---|---|
+| `80` | First record of the street in this city |
+| `01` | Odd numbers on the right |
+| `02` | Even numbers on the right |
+| `04` | Odd numbers on the left |
+| `08` | Even numbers on the left |
+
+- Right and left are seen **along the points of the link as `ALLDATA.KWI` stores them**. If the writer turns a link
+  around, the sides swap. A one-way street or the direction of travel does not matter: the unit works out the side as
+  the driver sees it.
+- The parity bits also decide which digits the unit offers, so every range needs at least one of them. The writer
+  gives odd and even numbers separate ranges, and starts a new range where the side changes.
+- Side of a house: sign of the cross product of the closest segment and the vector from its start to the house
+  (positive = left). Within 1 m of the line, or ahead of the end of a cul-de-sac, the side is not known: the writer
+  then sets **both** bits of the parity (`05` or `0A`).
+- 20-byte records have no side (`80` / `00`).
+
+**Verified in the emulator** with a synthetic map, one house on each side and arrivals from both ends:
+
+| Destination | Phrases of [`VOICEDAT.KWI`](VOICEDAT_KWI.md) before arrival |
+|---|---|
+| House on the driver's right | `1C2084` "you will reach your destination" + `1C20A9` "It is on the right." |
+| House on the driver's left | `1C2084` + `1C20AA` "It is on the left." |
+| Both bits set | `1C2084` only |
+| Street without a number | `1C2084` only |
+
+At the destination itself follows `1C20AB` "You have reached your destination". **Not yet tested in a car.**
+
+### Which cities list a street
+
+A street is listed in the nearest place (`FINTHEN`) and in the city that this place is a part of (`MAINZ`), with the
+same address ranges. The first rule that gives an answer decides:
+
+1. `addr:city` of most addresses of this street near that place, if it names another place on the map. A name with an
+   addition counts for the city it starts with (`Mainz-Finthen`, `Paris 10e Arrondissement`).
+2. The area of a city or town around the point: `boundary=administrative` with `admin_level` 4 to 8, or
+   `place=city` / `town`, that has the name of the city and contains its centre. The smallest one counts, up to
+   2000 km², because provinces often share the name of their capital.
+3. `addr:city` of most addresses near that place. If they name the place itself, it is independent.
+4. Distance: a suburb belongs to a city within 12 km or a town within 5 km, any other place to a town or city within
+   3.5 km. Not used for a city whose area is known.
 
 ## ITSSRnnn.IDX and ITSDTnnn.IDX (intersections)
 

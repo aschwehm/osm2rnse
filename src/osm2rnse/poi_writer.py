@@ -24,7 +24,6 @@ from osm2rnse.index_writer import (
     build_znsadsrc_idx,
     city_records,
     dfsr_header_words,
-    major_cities_of,
     make_link_resolver,
     name_section,
     name_variants,
@@ -663,7 +662,7 @@ def build_poi_index_files(
     """Build ARGSR001, ARSSR001, POIDT001, ZNPOISRC.IDX and one POISRnnn per country from dataset.pois."""
     resolve_link = make_link_resolver(links) if links else None
     cities = _collect_sorted_cities(dataset)
-    finder = CityFinder(cities, major_cities_of(dataset, cities))
+    finder = CityFinder(cities, dataset)
     home = {c[0]: country_at(c[4], c[3]) if len(countries) > 1 else countries[0] for c in cities}
 
     poi_dicts: list[dict] = []
