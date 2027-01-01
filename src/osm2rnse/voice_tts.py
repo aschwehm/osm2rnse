@@ -554,11 +554,14 @@ def check_clone_wav(path: str | Path) -> None:
 # ── Phrases ──
 
 # Metric turn-by-turn set; imperial distances are only in the full preset.
+# Includes 0x193000..0x193019 (A-Z), 0x194000..0x194063 (0-99), 0x1C2098 ("Richtung"),
+# 0x1C207E / 0x1D3000 ("Ausfahrt") so spoken motorway numbers & signpost directions work out of the box.
 _CORE_RANGES = (
     (0x140000, 0x147FFF), (0x151000, 0x153FFF), (0x163000, 0x163000), (0x164000, 0x164032),
-    (0x164069, 0x164073), (0x181000, 0x183005), (0x1C2000, 0x1C2005), (0x1C200B, 0x1C200B),
-    (0x1C205D, 0x1C207D), (0x1C2084, 0x1C208A), (0x1C208C, 0x1C2091), (0x1C20A8, 0x1C20AE),
-    (0x1D2011, 0x1D2013), (0x1D3003, 0x1D3005), (0x1D3010, 0x1D3010),
+    (0x164069, 0x164073), (0x181000, 0x183005), (0x193000, 0x193019), (0x194000, 0x194063),
+    (0x1C2000, 0x1C2005), (0x1C200B, 0x1C200B), (0x1C205D, 0x1C207E), (0x1C2080, 0x1C208A),
+    (0x1C208C, 0x1C2098), (0x1C20A8, 0x1C20AE), (0x1C2100, 0x1C2101),
+    (0x1D2011, 0x1D2013), (0x1D3000, 0x1D3005), (0x1D3010, 0x1D3010),
 )  # fmt: skip
 
 
@@ -737,6 +740,45 @@ def build_voice_pack(
     _write_atomic(path, data)
     _write_atomic(path.with_suffix(".json"), json.dumps(info, indent=2).encode())
     return VoicePack(data, path, {**info, "cached": False})
+
+
+def synthesize_signpost_clips(
+    cfg: VoiceConfig,
+    names: list[str] | tuple[str, ...],
+    packs_dir: Path | None = None,
+    log: LogCb = print,
+    cancel: CancelCb | None = None,
+) -> dict[str, bytes]:
+    """Synthesise 18.9 kHz ADPCM clips for regional motorway signpost destination names (e.g. 'MAINZ')."""
+    cfg.validate()
+    unique = sorted({n.strip().upper() for n in names if n and n.strip()})
+    if not unique or cfg.engine not in TTS_ENGINES:
+        return {}
+    packs_dir = packs_dir or default_packs_dir()
+    voice = cfg.voice_name()
+    cache = packs_dir / "cache" / f"{cfg.engine}-{voice}-{_digest(_settings(cfg))[:12]}" / "signposts"
+    cache.mkdir(parents=True, exist_ok=True)
+    sources: dict[str, Path] = {}
+    todo: list[tuple[str, Path]] = []
+    for name in unique:
+        # Title-case for natural German/English TTS pronunciation (ALL CAPS can cause acronym spelling)
+        spoken = name.title()
+        if cfg.engine == "qwen3":
+            spoken = normalize_text(spoken, cfg.lang)
+        wav = cache / f"sp-{_digest(name)[:12]}.wav"
+        sources[name] = wav
+        if not wav.is_file():
+            todo.append((spoken, wav))
+    if todo:
+        log(f"Synthesising {len(todo)} of {len(unique)} signpost destinations ({len(unique) - len(todo)} cached)")
+        _run_synth(cfg, todo, cache, log, cancel)
+    clips: dict[str, bytes] = {}
+    for name, wav in sources.items():
+        if cancel and cancel():
+            raise VoiceCancelled("Cancelled by user")
+        pcm, rate = _read_wav(wav)
+        clips[name] = voice_writer.encode_adpcm(voice_writer.resample(process_audio(pcm, rate), rate))
+    return clips
 
 
 def synthesize_preview_wav(

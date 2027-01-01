@@ -174,6 +174,37 @@ def build_voicedat_kwi(
     return bytes(out.ljust(-(-len(out) // _SECTOR) * _SECTOR + _SECTOR, b"\0"))
 
 
+def append_signpost_clips(
+    voicedat: bytes,
+    signpost_clips: Mapping[str, bytes],
+) -> tuple[bytes, dict[str, tuple[int, int]]]:
+    """Append ADPCM spoken signpost destination clips to ``VOICEDAT.KWI`` and return ``{name: (dsa, sz32)}``.
+
+    The RNS-E addresses spoken signpost destination clips directly from ``ALLDATA.KWI`` Route Guidance
+    (``RG``) frames using ``(DSA, size_32B)`` into ``VOICEDAT.KWI`` past the standard phrase section.
+    """
+    if not signpost_clips:
+        return voicedat, {}
+    out = bytearray(voicedat)
+    # Strip trailing empty sector padding down to 128-byte boundary, keep at least 128-byte alignment
+    pad = (-len(out)) % 128
+    if pad:
+        out.extend(b"\x00" * pad)
+    voice_map: dict[str, tuple[int, int]] = {}
+    for name in sorted(signpost_clips):
+        data = signpost_clips[name]
+        if not data or len(data) % FRAME_BYTES or len(data) > MAX_CLIP_BYTES:
+            raise ValueError(f"Signpost clip {name!r} is not 1..{MAX_CLIP_BYTES // FRAME_BYTES} whole ADPCM frames")
+        pos = len(out)
+        dsa = ((pos // _SECTOR) << 8) | ((pos % _SECTOR) // 32)
+        sz32 = len(data) // 32
+        voice_map[name] = (dsa, sz32)
+        out.extend(data)
+    # Trailing zero sector so whole-sector reads at EOF never overrun
+    out = out.ljust(-(-len(out) // _SECTOR) * _SECTOR + _SECTOR, b"\0")
+    return bytes(out), voice_map
+
+
 def link_voicedat(alldata: bytes, voicedat: bytes) -> bytes:
     """Enter VOICEDAT.KWI into the management table of ALLDATA.KWI; the unit finds it only there."""
     dir_bytes = 2 * struct.unpack_from(">I", voicedat)[0]

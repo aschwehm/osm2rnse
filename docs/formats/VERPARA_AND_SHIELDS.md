@@ -55,6 +55,8 @@ The media ID constant is in the writer. The `u16` descriptor values are **inferr
 `10 × u16`: `14, 0, 14, 256, 10, 0xFFFF, 0, 0, 0xFFFF, 0`, then `u32` icon table word offset, `u32` words,
 then **10 palettes × 256 × u32** colours (`0x00RRGGBB`), then the icon table.
 Palettes 0..2 and 6 are colour palettes; 3..5 and 7..9 are 32-step grey ramps for shadows and masks.
+Palette indices `0..5` are fixed (`BLACK, WHITE, YELLOW, BLUE, RED, GREEN`); indices `6..255` (250 free slots) are
+dynamically allocated for custom POI icons via pure-Python median-cut quantization (`verpara_writer.py`).
 
 ### Section 2
 
@@ -91,8 +93,21 @@ Pixels are uncompressed 8-bit palette indices, `width × height` per code, in co
 
 | Kind | Size | Codes |
 |---|---|---|
-| POI icon | 52×54 | `0x1080, 0x2080, 0x3100, 0x3200, 0x4200, 0x7200, 0x7480, 0x7500` (see [POI categories](POI_IDX.md#categories)) |
+| Built-in POI icon | 52×54 | `0x1080, 0x2080, 0x3100, 0x3200, 0x4200, 0x7200, 0x7480, 0x7500` (see [POI categories](POI_IDX.md#categories)) |
+| Custom POI icon (optional) | 52×54 | `0x8080, 0x8100, ..., 0x8800` (up to 16 custom sets under main group `0x8000` "Custom" / "Eigene Ziele") |
 | Short shield | 84×48 | `2112, 2113` (yellow), `2132, 2133` (blue) |
 | Long shield | 112×48 | `2114, 2115` (yellow), `2134` (blue) |
+
+### Custom POI icons (`custom_pois.py` + `verpara_writer.py`)
+
+Custom POI sets loaded from `.csv`, `.gpx`, or `.geojson` receive sequential leaf category codes `0x8080 + i * 0x80`
+under main group `0x8000` in `IDX/ARGSR001.IDX`, `IDX/ARSSR001.IDX`, `IDX/POIDT001.IDX`, and `IDX/POISRnnn.IDX`.
+Each set's icon can be:
+
+- a built-in coloured circle preset (`purple-circle`, `blue-circle`, `yellow-circle`, `red-circle`, `green-circle`, `orange-circle`, `cyan-circle`, `pink-circle`, or `circle:#RRGGBB`),
+- a built-in clean-room 13×13 glyph preset (`pin`, `star`, `camera`, `charger`, `flag`, `warning`), or
+- a user-supplied `.png` (RGB/RGBA/indexed/grayscale, non-interlaced or Adam7) or 24/32-bit `.bmp` decoded in pure Python (`zlib`/`struct`), aspect-resized into a 44×44 box inside the 52×54 sprite, quantized into free palette slots `6..255`, with 5-bit (`0..31`) alpha mask and 2D/3D drop shadows.
+
+When no custom POIs are supplied, `VERPARA.KWI` and all `IDX/*.IDX` files remain byte-for-byte identical to the baseline.
 
 **Note:** coloured rendering in the emulator needs the graphics fixes in [RNSE_Q2_PATCH.md](../RNSE_Q2_PATCH.md).

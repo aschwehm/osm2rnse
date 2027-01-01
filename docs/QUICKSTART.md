@@ -96,6 +96,10 @@ On Windows use `.venv\Scripts\osm2rnse`.
 .venv/bin/osm2rnse region.osm.pbf -o out/bk.iso --tmc-lcl /path/to/lcl_dir_or_zip_or_csv
 .venv/bin/osm2rnse region.osm.pbf -o out/bk.iso --no-tmc
 
+# 6) Custom POIs with custom coloured icons (.csv / .gpx / .geojson + preset or .png / .bmp)
+.venv/bin/osm2rnse region.osm.pbf -o out/bk.iso --custom-poi favorites.csv:Favorites:purple-circle
+.venv/bin/osm2rnse region.osm.pbf -o out/bk.iso --custom-pois chargers.gpx --custom-poi-name "EV Chargers" --custom-poi-icon charger.png
+
 # DVD-ISO plus SD card image in one run
 .venv/bin/osm2rnse region.osm.pbf -o out/bk.iso --sd-image out/bk.img --sd-card-gb 32
 ```

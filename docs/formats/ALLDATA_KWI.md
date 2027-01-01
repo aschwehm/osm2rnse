@@ -14,7 +14,7 @@
 | then | Parcels, 32-byte aligned |
 | then | Parcel management tables, sector aligned |
 
-Used management records: `0` PDMDH, `1` `REGION.KWI`, `2` `INDEXDAT.KWI`, `27` [RDS-TMC database](TMC.md) (when TMC locations are present), `29` metadata, `30` `PCT2MNG.KWI`.
+Used management records: `0` PDMDH, `1` `REGION.KWI`, `2` `INDEXDAT.KWI`, `6` [`VOICEDAT.KWI`](VOICEDAT_KWI.md), `18` [Highway Mode facility database](HIGHWAY_AND_SIGNPOSTS.md), `27` [RDS-TMC database](TMC.md) (when TMC locations are present), `29` metadata, `30` `PCT2MNG.KWI`.
 The rest are `FFFFFFFF, 0`.
 
 ### Volume header (selected fields)
@@ -58,14 +58,15 @@ PDMDH -> level record (LMR) -> block set record -> block table -> parcel table -
 | 18 | u16 | `0x00FA` |
 | 20 | u16 × 2 | Real parcel size, per level (**inferred** meaning) |
 | 24 | u16 × 2 | 0 |
-| 28 | u32, u16 | No route guidance frame: `FFFFFFFF`, 0 |
+| 28 | u32, u16 | [Route guidance (RG) signpost frame](HIGHWAY_AND_SIGNPOSTS.md) `(DSA, sz32)` on L0 (`FFFFFFFF, 0` if none) |
 | 34 | u16 | Region count 1 |
 | 36 | u32 | `max(level,2) << 26 \| region index`, see [REGION.KWI](REGION_KWI.md) |
 | 40 | 6 × (u32, u16) | Frame table: word offset from parcel start, size in words |
 | 76 | 8 × (u32, u16) | Neighbour parcels, all `FFFFFFFF, 0` |
 
 Frames 0..2 are road, background and name data; frame 3 is the TMC location-to-link table (documented in
-[TMC.md](TMC.md), not yet emitted by `kiwi_writer.py`); frames 4..5 are unused. A parcel is kept below 115,000 bytes
+[TMC.md](TMC.md), not yet emitted by `kiwi_writer.py`); frame 4 (`EXT[1]`, magic `0xAF540100`) links L0 motorway
+MultiLinks to `mhr[18]` for [Highway Mode splitscreen](HIGHWAY_AND_SIGNPOSTS.md); frame 5 is unused. A parcel is kept below 115,000 bytes
 (dense parcels are thinned: labels first, then minor roads).
 
 ## Road frame

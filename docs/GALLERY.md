@@ -10,6 +10,14 @@ on-screen menus and controls belong to that firmware and its rights holders. The
 
 ![3D birdview with active route, ETA and calibrated labels](images/map-3d-birdview.png)
 
+## Highway Mode splitscreen on A61 (exits, parking, 1min timer & 130 sign)
+
+![Highway Mode splitscreen on A61 with upcoming exits, parking, 1min timer and 130 sign](images/highway-splitscreen.png)
+
+## Custom coloured POI icons & map POIs (2D view)
+
+![Custom coloured POI icons (purple circle & custom PNG) rendered on the 2D map](images/custom-pois.png)
+
 ## Motorway turn-by-turn boxes (A60 → L419 → Kurmainzstraße) & 130 sign
 
 ![Motorway turn-by-turn boxes with advisory 130 sign](images/guidance-turn-boxes.png)

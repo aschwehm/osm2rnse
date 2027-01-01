@@ -2,7 +2,7 @@
 
 [English](README.md) | [Deutsch](README.de.md)
 
-![Version 0.0.8a (Alpha)](https://img.shields.io/badge/version-0.0.8a%20(Alpha)-red)
+![Version 0.0.9a (Alpha)](https://img.shields.io/badge/version-0.0.9a%20(Alpha)-red)
 [![CI](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml)
 [![Release](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
@@ -21,7 +21,12 @@ reines Python ohne Laufzeitabhängigkeiten, Linux, macOS (Apple Silicon & Intel)
 Menüs und Bedienelemente gehören zu dieser Firmware und ihren Rechteinhabern.*
 
 <p>
-  <img src="docs/images/gui-cockpit.png" alt="osm2rnse Browser-GUI mit Geofabrik-Downloader, TMC und Build-Zusammenfassung" width="49%">
+  <img src="docs/images/highway-splitscreen.png" alt="Autobahn-Splitscreen auf der A61 mit kommenden Ausfahrten, Parkplätzen, 1min-Timer und 130-Schild" width="49%">
+  <img src="docs/images/custom-pois.png" alt="Eigene farbige POI-Icons (lila Kreis &amp; eigenes PNG) direkt auf der 2D-Karte" width="49%">
+</p>
+
+<p>
+  <img src="docs/images/gui-cockpit.png" alt="osm2rnse Browser-GUI mit Geofabrik-Downloader, eigenen POIs, TMC und Build-Zusammenfassung" width="49%">
   <img src="docs/images/gui-bbox-map.png" alt="Ausschnittwahl mit Live-OpenStreetMap-Kacheln" width="49%">
 </p>
 
@@ -31,13 +36,16 @@ Menüs und Bedienelemente gehören zu dieser Firmware und ihren Rechteinhabern.*
 > `v0.0.3b` hat die **Live-Testfahrt auf einem echten Audi RNS-E 193** (`pcbbc 0310`, SD-Slot 2 `0x96`) bestanden:
 > 2D/3D-Karte, Zielsuche, Routing, Kreisverkehr-Ausfahrtsansagen, Einbahn-Symbole, 3–4-s-Rerouting, saubere
 > Übersichtskarte und **gesprochene `VOICEDAT.KWI`-Sprachausgabe über die Autolautsprecher** liefen stabil.
-> **`v0.0.8a` (Alpha)** behebt echte `v0.0.7a`-Testfahrt-Befunde europaweit: **Straßen in Stadtteilen sind
-> jetzt sowohl unter der Hauptstadt als auch im Stadtteil suchbar** (z. B. `MAINZ` → `GONSENHEIMER STRASSE`
-> ebenso wie `FINTHEN`, über OSM-`addr:city`, administrative Stadtgrenzen und Fallback europaweit),
-> **Hausnummern-Ziele sagen bei Ankunft wieder die linke/rechte Straßenseite an** („Es liegt links/rechts“ über
-> echte `SRT1`-Seitenbits, im Emulator aus beiden Richtungen geprüft) und **doppelte Autobahn-Ausfahrtsboxen**
-> (z. B. `3× KURMAINZSTRASSE 21km`) sind behoben — zusätzlich zu 5-Plattform-Builds, Geofabrik-Downloader,
-> nicht-destruktivem SD-Partition-2-Updater und Clean-Room RDS-TMC.
+> **`v0.0.9a` (Alpha)** bringt zwei große Wünsche aus den echten RNS-E-193-Testfahrten:
+> **Autobahn-Splitscreen (Highway Mode)** (`ALLDATA.KWI` `mhr[18]` + L0 `frame[4]`: kommende Ausfahrten mit
+> Ausfahrtsnummer, Parkplätze `P`, Raststätten, Tankstellen & Restaurants inkl. **`Xmin`-Minuten-Timer**
+> unten rechts) sowie **gesprochene Autobahnnummern & Route-Guidance-Richtungsschilder** (`A60`, `0x1C2098`
+> „Richtung“, Piper/Qwen3-Zielclips in `VOICEDAT.KWI` + L0-`RG`-Frames) UND **eigene POIs mit eigenen
+> farbigen Symbolen** (`.csv`, `.gpx` oder `.geojson` mit 14 farbigen Kreis-/Symbol-Presets oder eigenem
+> `.png`/`.bmp`-Icon in `VERPARA.KWI`, wählbar unter *Sonderziele* und direkt auf der 2D/3D-Karte gerendert —
+> inklusive Fix, der nun auch alle Standard-POI-Icons sichtbar auf der Karte zeichnet!).
+> Aufbauend auf `v0.0.8a` (europaweite Stadtteil-Suche, Links-/Rechts-Ankunftsansage, bereinigte Ausfahrten),
+> 5-Plattform-Apps, Geofabrik-Downloader, SD-Partition-2-Updater und Clean-Room RDS-TMC.
 > Nutzung auf eigenes Risiko, die Gerätefirmware **nicht** verändern.
 
 Du hast ein RNS-E 193 und willst eine Disc ausprobieren? Dann
@@ -70,7 +78,8 @@ oder kopiere diese Tabelle:
 | Gelbe/blaue Straßenschilder (`VERPARA`), Abbiege-/Kreisverkehr-Symbole (`EXPCTVGA` / `PCTVGA`) und Tempolimit-Schilder (`SPW.CFG` + MultiLink-Limits) | ✅ |
 | Live-Map-Matching, Kreuzungszoom, saubere Fortsetzungs-Manöver und Level-0/2/4/6/8-Routing (`maxspeed`, Einbahn, Kreisverkehre, Pkw-Zugangsfilter) | ✅ |
 | Suche: Ort, Straße, Hausnummer (inkl. Links-/Rechts-Seitenansage bei Ankunft), Kreuzung (europaweite Stadtteil-Zuordnung zur Hauptstadt, OEM-`ZONESEL`-IDs, Umlaute/Akzente in `LISTE`, `SRAL`-Ortsauswahl) | ✅ |
-| Qualitätsgefilterte Sonderziele: Nähe, im Ort, per Name | ✅ |
+| Autobahn-Splitscreen / Highway Mode (`mhr[18]` + L0 `frame[4]`): kommende Ausfahrten mit Nummer, `P`-Parkplätze, Raststätten, Tankstellen & Restaurants, Live-`Xmin`-Timer sowie L0-`RG`-Richtungsschilder & gesprochene Autobahnnummern (`A60` usw.) | ✅ |
+| Qualitätsgefilterte Standard-POIs + **eigene POIs mit eigenen farbigen Icons** (`.csv`/`.gpx`/`.geojson` + 14 Kreis-/Symbol-Presets oder `.png`/`.bmp` in `VERPARA.KWI`, sichtbar auf 2D/3D-Karte & suchbar unter *Sonderziele*) | ✅ |
 | 8 europäische Länder: DE/AT/CH/LI geprüft; Codes für FR/NL/BE/LU abgeleitet | ✅ |
 | `05.CMP`-`EXPBPE`-Kompression (etwa 50 % kleiner) | ✅ |
 | ISO 9660 in reinem Python, `0x96`-SD-Images (FAT16 + FAT32, 4/8/16/32-GB-Presets, `--sd-fit-data`) & nicht-destruktiver Partition-2-Updater (`--update-sd`, MP3s bleiben bit-identisch; auf `.img` geprüft, echte Rohkarten-Tests gesucht) | ✅ |
@@ -92,7 +101,7 @@ oder kopiere diese Tabelle:
 | Seite | Inhalt |
 |---|---|
 | [Schnellstart](docs/QUICKSTART.md) | Standalone-Downloads (Windows/macOS/Linux), Geofabrik-Download, SD-Partition-2-Updater, TMC & Voice Studio |
-| [Galerie](docs/GALLERY.md) | Vierzehn Screenshots der OpenStreetMap-Karten, Tempolimits, TMC-Meldungen und der GUI |
+| [Galerie](docs/GALLERY.md) | Sechzehn Screenshots der OpenStreetMap-Karten, Autobahn-Splitscreen, eigener POI-Icons, Tempolimits, TMC-Meldungen und der GUI |
 | [Architektur](docs/ARCHITECTURE.md) | Pipeline, Dateien der Disc, Emulator-Prüfung und Upstream-Patches |
 | [Hardwaretest](docs/HARDWARE_TESTING.md) | Sicherheitshinweise und Checkliste für den Testbericht |
 | [AGENTS.md](AGENTS.md) | Leitfaden und KIWI/RNS-E-Invarianten für KI-Coding-Agenten |
@@ -104,6 +113,7 @@ Byte-Aufbau aller Dateien, Einstieg über die [Format-Übersicht](docs/formats/R
 [Disc- und SD-Aufbau](docs/formats/DISC_AND_SD_LAYOUT.md) ·
 [05.CMP](docs/formats/05_CMP.md) ·
 [ALLDATA.KWI](docs/formats/ALLDATA_KWI.md) ·
+[Autobahn-Modus & Richtungsschilder](docs/formats/HIGHWAY_AND_SIGNPOSTS.md) ·
 [RDS-TMC-Verkehrsdaten](docs/formats/TMC.md) ·
 [REGION.KWI](docs/formats/REGION_KWI.md) ·
 [Adress- und Kreuzungssuche](docs/formats/ADDRESS_AND_INTERSECTION_IDX.md) ·

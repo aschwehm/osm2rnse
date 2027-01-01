@@ -11,6 +11,13 @@ from pathlib import Path
 
 from osm2rnse import geofabrik, sd_updater, voice_tts
 from osm2rnse.countries import COUNTRIES
+from osm2rnse.custom_pois import (
+    ALL_ICON_PRESETS,
+    CustomPoiSet,
+    merge_custom_pois,
+    parse_custom_poi_cli_specs,
+)
+from osm2rnse.highway_writer import collect_signpost_names
 from osm2rnse.iso_builder import MIN_DVD_SECTORS, build_iso, compress_disc_files
 from osm2rnse.kiwi_geo import tile_dataset
 from osm2rnse.kiwi_writer import build_kiwi_disc_files
@@ -18,6 +25,7 @@ from osm2rnse.osm_reader import BBox, read_osm
 from osm2rnse.parallel import WorkerPool
 from osm2rnse.sd_builder import CARD_GB_CHOICES, build_sd_image, check_sd_options
 from osm2rnse.tmc_writer import read_location_list
+from osm2rnse.voice_writer import append_signpost_clips
 from osm2rnse.workdir import work_dir
 
 
@@ -109,6 +117,36 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         metavar="PATH",
         help="Optional TMC Location Code List (ISO 14819-3 folder/ZIP or delimited CSV/TSV) merged with OSM TMC tags",
+    )
+    cpoi = parser.add_argument_group("custom POIs (CSV, GPX, GeoJSON with custom coloured icons)")
+    cpoi.add_argument(
+        "--custom-poi",
+        action="append",
+        default=[],
+        metavar="PATH[:NAME[:ICON]]",
+        help=(
+            "Repeatable custom POI set (.csv, .gpx, .geojson) with optional category name and icon "
+            f"(preset: {', '.join(ALL_ICON_PRESETS[:6])}, ..., circle:#RRGGBB, or .png/.bmp path)"
+        ),
+    )
+    cpoi.add_argument(
+        "--custom-pois",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="Single custom POI file (.csv, .gpx, .geojson); pair with --custom-poi-name and --custom-poi-icon",
+    )
+    cpoi.add_argument(
+        "--custom-poi-name",
+        default=None,
+        metavar="NAME",
+        help="Category name shown in RNS-E Sonderziele for --custom-pois",
+    )
+    cpoi.add_argument(
+        "--custom-poi-icon",
+        default=None,
+        metavar="ICON",
+        help="Icon preset (e.g. purple-circle, preset:blue-circle, circle:#8A2BE2) or .png/.bmp path for --custom-pois",
     )
     parser.add_argument(
         "--compress",
@@ -207,6 +245,21 @@ def main(argv: list[str] | None = None) -> int:
             read_location_list(args.tmc_lcl)
         except (FileNotFoundError, ValueError, OSError) as exc:
             parser.exit(1, f"osm2rnse: invalid --tmc-lcl: {exc}\n")
+    if (args.custom_poi or args.custom_pois is not None) and args.no_pois:
+        parser.error("--custom-poi / --custom-pois cannot be combined with --no-pois")
+    if (args.custom_poi_name or args.custom_poi_icon) and args.custom_pois is None:
+        parser.error("--custom-poi-name and --custom-poi-icon require --custom-pois")
+    custom_sets: list[CustomPoiSet] = []
+    if args.custom_poi or args.custom_pois is not None:
+        try:
+            custom_sets = parse_custom_poi_cli_specs(
+                args.custom_poi,
+                single_path=args.custom_pois,
+                single_name=args.custom_poi_name,
+                single_icon=args.custom_poi_icon,
+            )
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            parser.exit(1, f"osm2rnse: invalid custom POI option: {exc}\n")
     try:
         check_sd_options(args.sd_fat_mb, args.sd_fs, args.sd_card_gb)
     except ValueError as exc:
@@ -226,9 +279,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
     voicedat: bytes | None = None
+    voice_cfg: voice_tts.VoiceConfig | None = None
     engine = args.voice_tts or ("wav-dir" if args.voice_dir else "prebuilt" if args.voice_pack else None)
     if engine:
-        config = voice_tts.VoiceConfig(
+        voice_cfg = voice_tts.VoiceConfig(
             engine,
             lang=args.voice_lang,
             model=args.voice_model,
@@ -241,7 +295,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         # Before the map build, so a voice problem shows up at once.
         try:
-            pack = voice_tts.build_voice_pack(config)
+            pack = voice_tts.build_voice_pack(voice_cfg)
         except voice_tts.VoiceError as exc:
             parser.exit(1, f"osm2rnse: voice failed: {exc}\n")
         voicedat = pack.data
@@ -250,11 +304,11 @@ def main(argv: list[str] | None = None) -> int:
     input_bytes = args.input.stat().st_size if args.input.is_file() else None
     if args.update_sd is None:
         with WorkerPool(args.workers, input_bytes) as pool:
-            return _build(args, pool, voicedat)
+            return _build(args, pool, voicedat, custom_sets=custom_sets, voice_cfg=voice_cfg)
     with work_dir((args.output or args.input).parent) as tmpdir:
         card_iso = tmpdir / "map.iso" if args.output is None or args.sd_fit_data else args.output
         with WorkerPool(args.workers, input_bytes) as pool:
-            _build(args, pool, voicedat, card_iso)
+            _build(args, pool, voicedat, card_iso, custom_sets=custom_sets, voice_cfg=voice_cfg)
         return _update_sd(args, card_iso, card_info.mbr_fingerprint if card_info else None)
 
 
@@ -357,15 +411,28 @@ def _update_sd(args: argparse.Namespace, iso: Path, expected_fingerprint: str | 
 
 
 def _build(
-    args: argparse.Namespace, pool: WorkerPool, voicedat: bytes | None, card_iso: Path | None = None
+    args: argparse.Namespace,
+    pool: WorkerPool,
+    voicedat: bytes | None,
+    card_iso: Path | None = None,
+    custom_sets: list[CustomPoiSet] | tuple[CustomPoiSet, ...] = (),
+    voice_cfg: voice_tts.VoiceConfig | None = None,
 ) -> int:
     t0 = time.perf_counter()
     dataset = read_osm(args.input, bbox=args.bbox, pool=pool)
+    assigned_custom: list[CustomPoiSet] = []
+    if custom_sets:
+        assigned_custom = merge_custom_pois(dataset, custom_sets)
     t1 = time.perf_counter()
+    custom_msg = (
+        f" (+{sum(len(s.pois) for s in assigned_custom)} custom in {len(assigned_custom)} set(s))"
+        if assigned_custom
+        else ""
+    )
     print(
         f"[1/4] Read {args.input.name} in {t1 - t0:.2f}s: "
         f"roads={len(dataset.roads)}, bg_lines={len(dataset.bg_lines)}, "
-        f"polygons={len(dataset.polygons)}, places={len(dataset.places)}, pois={len(dataset.pois)}"
+        f"polygons={len(dataset.polygons)}, places={len(dataset.places)}, pois={len(dataset.pois)}{custom_msg}"
     )
 
     routing = not args.no_routing
@@ -376,6 +443,15 @@ def _build(
     t2 = time.perf_counter()
     lvl_summary = ", ".join(f"L{lvl}={len(pmap)}" for lvl, pmap in sorted(tiled.items()))
     print(f"[2/4] Tiled parcels in {t2 - t1:.2f}s: {lvl_summary}")
+
+    signpost_voice_map: dict[str, tuple[int, int]] | None = None
+    if routing and voicedat is not None and voice_cfg is not None and voice_cfg.engine in voice_tts.TTS_ENGINES:
+        sp_names = collect_signpost_names(dataset)
+        if sp_names:
+            sp_clips = voice_tts.synthesize_signpost_clips(voice_cfg, sp_names, log=print)
+            if sp_clips:
+                voicedat, signpost_voice_map = append_signpost_clips(voicedat, sp_clips)
+                print(f"[voice] appended {len(signpost_voice_map)} motorway signpost destination clips")
 
     alldata, extra_files, stats = build_kiwi_disc_files(
         tiled,
@@ -388,6 +464,7 @@ def _build(
         pool=pool,
         enable_tmc=enable_tmc,
         tmc_lcl_path=args.tmc_lcl,
+        signpost_voice_map=signpost_voice_map,
     )
     t3 = time.perf_counter()
     reg_info = ""
@@ -407,6 +484,14 @@ def _build(
     if stats.tmc_stats is not None and stats.tmc_stats.bytes:
         ts = stats.tmc_stats
         reg_info += f", tmc={ts.locations} locs ({ts.bytes:,} B)"
+    if stats.highway_stats is not None:
+        hs = stats.highway_stats
+        hwy_total = hs.n_exits + hs.n_rest_areas + hs.n_parking + hs.n_interchanges
+        if hwy_total or hs.n_signposts:
+            reg_info += (
+                f", highway={hwy_total} facilities ({hs.n_exits} exits, "
+                f"{hs.n_rest_areas} rest, {hs.n_parking} park), {hs.n_signposts} signposts"
+            )
     print(
         f"[3/4] Built KIWI binaries in {t3 - t2:.2f}s: "
         f"ALLDATA.KWI={stats.alldata_bytes:,} B across {stats.total_parcels} parcels "

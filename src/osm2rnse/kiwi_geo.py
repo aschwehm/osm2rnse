@@ -220,6 +220,9 @@ class ClippedRoad:
     routable: bool = True  # False: drawn without a routing link
     limits: tuple[int, int] = (0, 0)  # speed signs along and against points, see road_limits()
     sign: Sign | None = None  # see ramp_signs()
+    destination: str | None = None  # signpost destination city/place names
+    destination_ref: str | None = None  # signpost road ref(s), e.g. "A 60"
+    junction_ref: str | None = None  # exit number from junction:ref if present
     span: int = 0  # number of further link IDs the road covers
     nodes: tuple[tuple[int, int], ...] = ()  # (point index, link number within the span) where a further link begins
     link_id: int | None = None  # fixed routing link ID (points then are exactly one link)
@@ -1010,6 +1013,9 @@ def _tile_road(
                         road.routable,
                         road.limits,
                         sign if i == 1 else None,
+                        road.destination,
+                        road.destination_ref,
+                        road.junction_ref,
                     )
                 )
 

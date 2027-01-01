@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import struct
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from osm2rnse.countries import COUNTRIES, country_at
+from osm2rnse.custom_pois import CUSTOM_GROUP_CODE, CUSTOM_GROUP_NAMES, CustomPoiSet
 from osm2rnse.index_writer import (
     FMCDT_HDR_WORDS,
     CityFinder,
@@ -79,7 +81,7 @@ def _fields(tag: bytes, spec: list[str], count: int | None = None) -> bytes:
         elif arg.isdigit():
             out.extend(f + struct.pack(">HI", int(arg), 0))
         elif arg == "-":
-            out.extend(f)
+            out.extend(f.ljust(16, b"\x00"))
         else:
             out.extend(f + arg.encode("ascii").ljust(16 - len(f), b"\x00"))
     return bytes(out)
@@ -163,6 +165,22 @@ POI_CATEGORIES: list[tuple[int, tuple[str, ...], list[tuple[int, tuple[str, ...]
 ]
 
 
+PoiCategoryTree = list[tuple[int, tuple[str, ...], list[tuple[int, tuple[str, ...], tuple[int, int, int]]]]]
+
+
+def poi_categories_with_custom(custom_poi_sets: Sequence[CustomPoiSet] | None = None) -> PoiCategoryTree:
+    """Return built-in POI_CATEGORIES extended with the 0x8000 Custom group if custom POI sets are present."""
+    cats: PoiCategoryTree = list(POI_CATEGORIES)
+    if not custom_poi_sets:
+        return cats
+    leaves: list[tuple[int, tuple[str, ...], tuple[int, int, int]]] = []
+    for idx, cset in enumerate(custom_poi_sets):
+        label = (cset.name or f"Custom {idx + 1}")[:40]
+        leaves.append((cset.ctgy, (label,) * 8, (50, 400, 9 + idx)))
+    cats.append((CUSTOM_GROUP_CODE, CUSTOM_GROUP_NAMES, leaves))
+    return cats
+
+
 def _lang_u16(texts: tuple[str, ...]) -> bytes:
     """u16 byte length, 8 x u16 word offsets from offset table start, u16-length Latin-1 strings."""
     body = bytearray()
@@ -177,8 +195,12 @@ def _lang_u16(texts: tuple[str, ...]) -> bytes:
     return _u16(16 + len(body)) + _u16(*offs) + bytes(body)
 
 
-def build_argsr_idx(own: str = "IDX\\ARGSR001.IDX") -> bytes:
+def build_argsr_idx(
+    own: str = "IDX\\ARGSR001.IDX",
+    categories: PoiCategoryTree | None = None,
+) -> bytes:
     """Build 2-level POI category tree IDX/ARGSR001.IDX (DFSR / SRAG)."""
+    cats = POI_CATEGORIES if categories is None else categories
 
     def rec(code: int, span: int, texts: tuple[str, ...], child_w: int | None, param: tuple[int, int, int] | None) -> bytes:
         flags = b"\xbf\x00" if param is None else b"\xb8\x01"
@@ -203,12 +225,12 @@ def build_argsr_idx(own: str = "IDX\\ARGSR001.IDX") -> bytes:
         return _u16(0) + _u32(offs[0], offs[-1], len(rows)) + bytes(out)
 
     def build_top(ch_offs: list[int]) -> bytes:
-        return level([rec(c, 0xFFF, texts, ch_w, None) for (c, texts, _), ch_w in zip(POI_CATEGORIES, ch_offs)], 0)
+        return level([rec(c, 0xFFF, texts, ch_w, None) for (c, texts, _), ch_w in zip(cats, ch_offs)], 0)
 
-    root_w = len(build_top([0] * len(POI_CATEGORIES))) // 2
+    root_w = len(build_top([0] * len(cats))) // 2
     ch_offs: list[int] = []
     kids = bytearray()
-    for _c, _t, leaves in POI_CATEGORIES:
+    for _c, _t, leaves in cats:
         cur_w = root_w + len(kids) // 2
         ch_offs.append(cur_w)
         kids.extend(level([rec(lc, 0x7F, lt, None, lp) for lc, lt, lp in leaves], cur_w))
@@ -216,7 +238,7 @@ def build_argsr_idx(own: str = "IDX\\ARGSR001.IDX") -> bytes:
 
     biggest_w = max(
         len(rec(lc, 0x7F, lt, None, lp)) // 2 + 2
-        for _c, _t, leaves in POI_CATEGORIES
+        for _c, _t, leaves in cats
         for lc, lt, lp in leaves
     )
     desc = _fields(
@@ -247,7 +269,7 @@ def build_argsr_idx(own: str = "IDX\\ARGSR001.IDX") -> bytes:
         b"SRAG"
         + _u32(0, NONE, len(desc) // 2, 0x3B, len(data) // 2, 0x46)
         + b"KBGN"
-        + _u32(7, biggest_w, root_w, len(POI_CATEGORIES), 0)
+        + _u32(7, biggest_w, root_w, len(cats), 0)
         + b"KBGN"
         + _u32(0, NONE, 0, NONE, 0, 0, 0, 0, NONE)
         + _title_block("Q-POI")
@@ -491,11 +513,16 @@ def _city_groups(rows: list[tuple[tuple, bytes, list[int]]]) -> list[tuple[bytes
     return [(key, city[0], body) for city, kinds, offs in rows for key, body in city_records(city, kinds, offs)]
 
 
-def _category_tree(leaves: dict[int, tuple[bytes, list[tuple[int, int]]]], base_w: int) -> tuple[bytes, int, int, int]:
+def _category_tree(
+    leaves: dict[int, tuple[bytes, list[tuple[int, int]]]],
+    base_w: int,
+    categories: PoiCategoryTree | None = None,
+) -> tuple[bytes, int, int, int]:
     """Two-level category tree. leaves: code -> (NXKD/NXFN nibbles, [(offset, size) per pointer]).
 
     Returns (bytes, longest record, words of the root list, entries of the root list).
     """
+    cats = POI_CATEGORIES if categories is None else categories
 
     def rec(code: int, last: int, names: tuple[str, ...], kinds: bytes, ptrs: list[tuple[int, int]]) -> bytes:
         body = b"\x00CTGY" + _u16(code, last) + b"\x00" + _lang_block(list(names)) + b"\x0f" + kinds
@@ -506,7 +533,7 @@ def _category_tree(leaves: dict[int, tuple[bytes, list[tuple[int, int]]]], base_
         return _u16(0) + _u32(at_w + 7 + offs[0], at_w + 7 + offs[-1], len(bodies)) + data, longest
 
     n = len(next(iter(leaves.values()))[1])
-    mains = [(c, t, [x for x in kids if x[0] in leaves]) for c, t, kids in POI_CATEGORIES]
+    mains = [(c, t, [x for x in kids if x[0] in leaves]) for c, t, kids in cats]
     mains = [m for m in mains if m[2]]
     child_kind = b"\x11\x00" if n == 2 else b"\x10"
 
@@ -525,7 +552,13 @@ def _category_tree(leaves: dict[int, tuple[bytes, list[tuple[int, int]]]], base_
     return root + kids, max(longest, m), root_w, len(mains)
 
 
-def build_poisr_idx(pois: list[dict], cities: list, own: str, poig: int = 1) -> bytes:
+def build_poisr_idx(
+    pois: list[dict],
+    cities: list,
+    own: str,
+    poig: int = 1,
+    categories: PoiCategoryTree | None = None,
+) -> bytes:
     """Build IDX/POISRnnn.IDX: POI search by name, by city and by category.
 
     Four linked DFSR blocks: all POIs / cities / categories; within one city; within one category;
@@ -557,7 +590,7 @@ def build_poisr_idx(pois: list[dict], cities: list, own: str, poig: int = 1) -> 
     for c in used:
         at = len(trees) // 2
         leaves = {g: (b"\x41", [(cell[(c[0], g)][0], cell[(c[0], g)][1])]) for g in cats if (c[0], g) in cell}
-        data, m, root_w, root_n = _category_tree(leaves, at)
+        data, m, root_w, root_n = _category_tree(leaves, at, categories=categories)
         first_root = first_root if at else (root_w, root_n)
         tree_w.append(at)
         trees += data
@@ -584,7 +617,9 @@ def build_poisr_idx(pois: list[dict], cities: list, own: str, poig: int = 1) -> 
         _srha_data_desc(2),
     )
     tree, longest, root_w, root_n = _category_tree(
-        {g: (b"\x44\x12", [(a[0], a[1]), (b[0], b[1])]) for g, a, b in zip(cats, l3_roots, l3_city_roots)}, 0
+        {g: (b"\x44\x12", [(a[0], a[1]), (b[0], b[1])]) for g, a, b in zip(cats, l3_roots, l3_city_roots)},
+        0,
+        categories=categories,
     )
     l1_cat = IndexSection(b"SRHG", "CATEGORY", b"KBGN", _poisr_category_desc(2), tree, (7, longest, root_w, root_n, 0))
 
@@ -658,15 +693,37 @@ def build_poi_index_files(
     links=(),
     countries: tuple[str, ...] = ("DE",),
     poig: int = 1,
+    custom_poi_sets: Sequence[CustomPoiSet] | None = None,
 ) -> tuple[dict[str, bytes], PoiIndexStats]:
     """Build ARGSR001, ARSSR001, POIDT001, ZNPOISRC.IDX and one POISRnnn per country from dataset.pois."""
+    active_custom: Sequence[CustomPoiSet] = (
+        custom_poi_sets if custom_poi_sets is not None else getattr(dataset, "custom_poi_sets", ())
+    )
+    categories = poi_categories_with_custom(active_custom)
     resolve_link = make_link_resolver(links) if links else None
     cities = _collect_sorted_cities(dataset)
     finder = CityFinder(cities, dataset)
     home = {c[0]: country_at(c[4], c[3]) if len(countries) > 1 else countries[0] for c in cities}
 
+    raw_pois: list[PoiFeature] = list(getattr(dataset, "pois", ()))
+    if custom_poi_sets:
+        existing_custom_ctgy = {p.ctgy for p in raw_pois}
+        for cset in custom_poi_sets:
+            if cset.ctgy not in existing_custom_ctgy:
+                for entry in cset.pois:
+                    raw_pois.append(
+                        PoiFeature(
+                            lon=entry.lon,
+                            lat=entry.lat,
+                            name=entry.name,
+                            ctgy=cset.ctgy,
+                            address=entry.address,
+                            phone=entry.phone,
+                        )
+                    )
+
     poi_dicts: list[dict] = []
-    for poi in getattr(dataset, "pois", ()):
+    for poi in raw_pois:
         near = finder.at(poi.lat, poi.lon)
         lid = resolve_link(poi.lat, poi.lon)[0] if resolve_link is not None else 0x00010001
         poi_dicts.append(
@@ -689,7 +746,7 @@ def build_poi_index_files(
 
     poidt_bytes = build_poidt_idx(poi_dicts)
     arssr_bytes, n_meshes = build_arssr_idx(poi_dicts, poig)
-    argsr_bytes = build_argsr_idx()
+    argsr_bytes = build_argsr_idx(categories=categories)
 
     files = {
         "IDX/ARGSR001.IDX": argsr_bytes,
@@ -703,7 +760,13 @@ def build_poi_index_files(
         searchable = [p for p in poi_dicts if p["kych"] and p["country"] == iso]
         own = f"IDX\\POISR{zone:03d}.IDX"
         if searchable:
-            poisr = build_poisr_idx(searchable, [c for c in cities if home[c[0]] == iso], own, poig)
+            poisr = build_poisr_idx(
+                searchable,
+                [c for c in cities if home[c[0]] == iso],
+                own,
+                poig,
+                categories=categories,
+            )
             files[own.replace("\\", "/")] = poisr
             poisr_size += len(poisr)
         # Every country needs an entry: "Ort/PLZ" does not open for a zone that is missing here

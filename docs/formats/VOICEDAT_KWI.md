@@ -104,6 +104,15 @@ The unit builds an announcement from several phrases, for example a distance fol
 | `1c` | Combined manoeuvres, arrival | `1c2070` turn left now, `1c20ab` destination reached |
 | `1d` | Route status | `1d2011` calculating the route |
 
+## Spoken highway signpost clips
+
+Spoken destination city names (e.g. *"Mainz"*, *"Frankfurt"*) are **not** stored in the phrase directory.
+Instead, `append_signpost_clips()` appends 18.9 kHz CD-ROM XA ADPCM clips (whole 2304-byte frames) after
+the standard phrase clips and returns `{NAME: (dsa, sz32)}`. L0 Route Guidance (`RG`) frames in
+[`ALLDATA.KWI`](HIGHWAY_AND_SIGNPOSTS.md#2-spoken-highway-signposts-rg-frame--voicedatkwi-dsa-clips)
+address these clips directly by `(DSA, size_32B)`, while the firmware combines them with `0x1C2098`
+(*"Richtung"*) and `0x193xxx`/`0x194xxx` (letters and numbers for motorway refs like *"A 60"*).
+
 ## Compression
 
 `osm2rnse` compresses the file together with the others, see [05.CMP](05_CMP.md). All of these play:

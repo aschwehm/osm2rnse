@@ -2,7 +2,7 @@
 
 [English](README.md) | [Deutsch](README.de.md)
 
-![Version 0.0.8a (Alpha)](https://img.shields.io/badge/version-0.0.8a%20(Alpha)-red)
+![Version 0.0.9a (Alpha)](https://img.shields.io/badge/version-0.0.9a%20(Alpha)-red)
 [![CI](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml)
 [![Release](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
@@ -21,7 +21,12 @@ no runtime dependencies, Linux, macOS (Apple Silicon & Intel), and Windows (x64 
 On-screen menus and controls belong to that firmware and its rights holders.*
 
 <p>
-  <img src="docs/images/gui-cockpit.png" alt="osm2rnse browser GUI with Geofabrik downloader, TMC and Build Summary" width="49%">
+  <img src="docs/images/highway-splitscreen.png" alt="Highway Mode splitscreen on A61 with upcoming exits, parking, 1min timer and 130 sign" width="49%">
+  <img src="docs/images/custom-pois.png" alt="Custom coloured POI icons (purple circle &amp; custom PNG) rendered on the 2D map" width="49%">
+</p>
+
+<p>
+  <img src="docs/images/gui-cockpit.png" alt="osm2rnse browser GUI with Geofabrik downloader, Custom POIs, TMC and Build Summary" width="49%">
   <img src="docs/images/gui-bbox-map.png" alt="Map area selection with live OpenStreetMap tiles" width="49%">
 </p>
 
@@ -31,14 +36,16 @@ On-screen menus and controls belong to that firmware and its rights holders.*
 > `v0.0.3b` passed a **live real-car road test on an Audi RNS-E 193** (`pcbbc 0310` firmware, SD Slot 2 `0x96`):
 > 2D/3D maps, search, routing, roundabout exit announcements, one-way icons, 3–4 s rerouting, clean zoomed-out
 > overview labels, and **spoken `VOICEDAT.KWI` voice guidance over car speakers** all worked.
-> **`v0.0.8a` (Alpha)** addresses real-car `v0.0.7a` road-test findings across Europe: **district & suburb
-> streets are now searchable under both their parent city and their local district** (e.g. `MAINZ` →
-> `GONSENHEIMER STRASSE` as well as `FINTHEN`, using OSM `addr:city`, administrative city boundaries, and
-> scaled fallback across Europe), **house-number destinations now announce left/right street side on arrival**
-> ("Es liegt links / rechts" via true `SRT1` side encoding, emulator-verified from both directions), and
-> **duplicate motorway exit maneuver boxes** (such as `3× KURMAINZSTRASSE 21km`) are eliminated via ramp
-> merge-continuation and exit-fork labeling — on top of 5-platform builds, one-click Geofabrik downloads,
-> non-destructive SD Partition 2 updates, and clean-room RDS-TMC.
+> **`v0.0.9a` (Alpha)** brings two headline RNS-E 193 features requested from real-car testing:
+> **Highway Mode splitscreen** (`ALLDATA.KWI` `mhr[18]` + L0 `frame[4]`: upcoming motorway exits with exit
+> numbers, parking `P`, rest areas, fuel & restaurants, and live **`Xmin` ETA timers** along the motorway)
+> plus **spoken motorway numbers & Route Guidance signposts** (`A60`, `0x1C2098` "Richtung", Piper/Qwen3
+> signpost destination clips in `VOICEDAT.KWI` + L0 `RG` frames), AND **Custom POIs with custom coloured
+> icons** (import `.csv`, `.gpx`, or `.geojson` with 14 built-in coloured circle/glyph presets or your own
+> `.png`/`.bmp` icon quantized into `VERPARA.KWI`, selectable in *Sonderziele* and rendered directly on the
+> 2D/3D map alongside a fix that restores all built-in map POI icons too!).
+> Built on top of `v0.0.8a` (Europe-wide district-under-city search, left/right arrival announcements, clean
+> motorway ramps), 5-platform apps, Geofabrik downloads, SD Partition 2 updates, and clean-room RDS-TMC.
 > Use at your own risk and do **not** modify the unit's firmware.
 
 If you own an RNS-E 193 and want to try a disc, please
@@ -70,7 +77,8 @@ Failures are as useful as successes. Read [hardware testing](docs/HARDWARE_TESTI
 | Yellow and blue road shields (`VERPARA`), turn & roundabout boxes (`EXPCTVGA` / `PCTVGA`), and on-screen speed-limit signs (`SPW.CFG` + MultiLink limits) | ✅ |
 | Live driving map-matching, junction zoom, continuation-aware maneuvers, and Level 0/2/4/6/8 multi-region routing (`maxspeed`, one-way, roundabouts, car access filtering) | ✅ |
 | Search: city, street, house number (incl. left/right side-of-street arrival announcements), intersection (Europe-wide district-to-parent-city indexing, OEM `ZONESEL` IDs, umlauts/accents in `LISTE`, `SRAL` city disambiguation) | ✅ |
-| Quality-filtered POIs: nearby, in a city, by name | ✅ |
+| Highway Mode splitscreen (`mhr[18]` + L0 `frame[4]`): upcoming motorway exits with numbers, `P` parking, rest/service areas, fuel & restaurants, live `Xmin` timers, plus L0 `RG` motorway signposts & spoken motorway refs (`A60` etc.) | ✅ |
+| Quality-filtered built-in POIs + **Custom POIs with custom coloured icons** (`.csv`/`.gpx`/`.geojson` + 14 coloured circle/glyph presets or `.png`/`.bmp` upload quantized into `VERPARA.KWI`, rendered on 2D/3D map & searchable in *Sonderziele*) | ✅ |
 | 8 European countries: DE/AT/CH/LI verified; FR/NL/BE/LU codes derived | ✅ |
 | `05.CMP` `EXPBPE` compression (about 50% smaller) | ✅ |
 | Pure-Python ISO 9660, `0x96` SD images (FAT16 + FAT32, 4/8/16/32 GB presets, `--sd-fit-data`) & non-destructive Partition 2 updater (`--update-sd`, keeps MP3s bit-identical; verified on `.img`, real physical card writes need testing) | ✅ |
@@ -92,7 +100,7 @@ Failures are as useful as successes. Read [hardware testing](docs/HARDWARE_TESTI
 | Page | Content |
 |---|---|
 | [Quickstart](docs/QUICKSTART.md) | Standalone downloads (Windows/macOS/Linux), Geofabrik download, SD Partition 2 updater, TMC & Voice Studio |
-| [Gallery](docs/GALLERY.md) | Fourteen screenshots of OpenStreetMap-built maps, speed signs, TMC traffic info, and the GUI |
+| [Gallery](docs/GALLERY.md) | Sixteen screenshots of OpenStreetMap-built maps, Highway Mode splitscreen, custom POI icons, speed signs, TMC traffic info, and the GUI |
 | [Architecture](docs/ARCHITECTURE.md) | Pipeline, disc files, emulator verification and upstream patches |
 | [Hardware testing](docs/HARDWARE_TESTING.md) | Safety notes and the test report checklist |
 | [AGENTS.md](AGENTS.md) | Contributor guide and KIWI/RNS-E invariants for AI coding agents |
@@ -104,6 +112,7 @@ Byte layouts of every file, starting at the [format overview](docs/formats/READM
 [Disc and SD layout](docs/formats/DISC_AND_SD_LAYOUT.md) ·
 [05.CMP](docs/formats/05_CMP.md) ·
 [ALLDATA.KWI](docs/formats/ALLDATA_KWI.md) ·
+[Highway Mode & signposts](docs/formats/HIGHWAY_AND_SIGNPOSTS.md) ·
 [RDS-TMC traffic](docs/formats/TMC.md) ·
 [REGION.KWI](docs/formats/REGION_KWI.md) ·
 [Address and intersection search](docs/formats/ADDRESS_AND_INTERSECTION_IDX.md) ·

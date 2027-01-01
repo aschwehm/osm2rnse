@@ -29,6 +29,17 @@ from urllib.parse import unquote, urlparse
 from osm2rnse import geofabrik, sd_updater, voice_tts
 from osm2rnse.countries import COUNTRIES
 from osm2rnse.cli import parse_bbox
+from osm2rnse.custom_pois import (
+    ALL_ICON_PRESETS,
+    CIRCLE_PRESETS,
+    GLYPH_PRESETS,
+    MAX_CUSTOM_CATEGORIES,
+    CustomPoiSet,
+    icon_preview_data_url,
+    load_custom_poi_set,
+    merge_custom_pois,
+)
+from osm2rnse.highway_writer import collect_signpost_names
 from osm2rnse.iso_builder import MIN_DVD_SECTORS, build_iso, compress_disc_files, resolve_iso_backend
 from osm2rnse.kiwi_geo import tile_dataset
 from osm2rnse.kiwi_writer import build_kiwi_disc_files
@@ -36,6 +47,8 @@ from osm2rnse.osm_reader import BBox, read_osm
 from osm2rnse.parallel import WorkerPool
 from osm2rnse.sd_builder import build_sd_image, check_sd_options
 from osm2rnse.tmc_writer import read_location_list
+from osm2rnse.verpara_writer import render_custom_icon_preview_png
+from osm2rnse.voice_writer import append_signpost_clips
 from osm2rnse.workdir import WorkDir, clean_subprocess_env, remove_stale, user_data_dir, work_dir
 
 
@@ -217,7 +230,74 @@ _FILE_KINDS = {
     "iso": ("ISO-9660", ("iso",)),
     "img": ("SD image", ("img",)),
     "tmc": ("TMC Location List", ("zip", "csv", "tsv", "txt", "dat")),
+    "poi": ("Custom POIs", ("csv", "gpx", "geojson", "json")),
+    "icon": ("Icon image", ("png", "bmp")),
 }
+
+_PRESET_PREVIEWS_CACHE: list[dict[str, str]] | None = None
+
+
+def _get_icon_presets_payload() -> list[dict[str, str]]:
+    global _PRESET_PREVIEWS_CACHE
+    if _PRESET_PREVIEWS_CACHE is None:
+        items: list[dict[str, str]] = []
+        for key in ALL_ICON_PRESETS:
+            if key in CIRCLE_PRESETS:
+                label, rgb = CIRCLE_PRESETS[key]
+                kind = "circle"
+                color = f"#{rgb:06x}"
+            else:
+                label, _fill, ink, _rows = GLYPH_PRESETS[key]
+                kind = "glyph"
+                color = f"#{ink:06x}"
+            items.append(
+                {
+                    "id": key,
+                    "label": label,
+                    "kind": kind,
+                    "color": color,
+                    "preview_url": icon_preview_data_url(render_custom_icon_preview_png(key)),
+                }
+            )
+        _PRESET_PREVIEWS_CACHE = items
+    return _PRESET_PREVIEWS_CACHE
+
+
+def _resolve_custom_poi_item(item: dict[str, Any], state: GuiState, index: int) -> CustomPoiSet:
+    uid = str(item.get("upload_id") or "").strip()
+    raw_path = str(item.get("path") or "").strip()
+    if uid:
+        poi_path = state.get_upload(uid)
+        if poi_path is None or not poi_path.is_file():
+            raise ValueError("Uploaded custom POI file not found")
+    elif raw_path:
+        poi_path = Path(raw_path).expanduser()
+    else:
+        raise ValueError("Custom POI entry requires a file path or upload")
+
+    icon_uid = str(item.get("icon_upload_id") or "").strip()
+    icon_path_raw = str(item.get("icon_path") or "").strip()
+    icon_spec: str | Path | None = str(item.get("icon") or "").strip() or None
+    if icon_uid:
+        up_icon = state.get_upload(icon_uid)
+        if up_icon is None or not up_icon.is_file():
+            raise ValueError("Uploaded custom icon file not found")
+        icon_spec = up_icon
+    elif icon_path_raw:
+        icon_spec = Path(icon_path_raw).expanduser()
+
+    name = str(item.get("name") or "").strip() or None
+    return load_custom_poi_set(poi_path, name=name, icon=icon_spec, index=index)
+
+
+def _parse_gui_custom_pois(raw_items: Any, state: GuiState) -> list[CustomPoiSet]:
+    if not raw_items:
+        return []
+    if not isinstance(raw_items, list):
+        raise ValueError("custom_pois must be a list")
+    if len(raw_items) > MAX_CUSTOM_CATEGORIES:
+        raise ValueError(f"At most {MAX_CUSTOM_CATEGORIES} custom POI sets are supported")
+    return [_resolve_custom_poi_item(dict(it), state, idx) for idx, it in enumerate(raw_items)]
 
 
 def _tk_open_dialog(title: str, kind: str) -> str:
@@ -425,6 +505,7 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
         routing: bool = cfg["routing"]
         address_search: bool = cfg["address_search"] and routing
         pois: bool = bool(cfg.get("pois", True))
+        custom_poi_raw: list[dict[str, Any]] = list(cfg.get("custom_pois") or [])
         tmc: bool = bool(cfg.get("tmc", True))
         tmc_lcl_path: str | None = str(cfg.get("tmc_lcl_path") or "").strip() or None
         compress: bool = cfg["compress"]
@@ -453,11 +534,25 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
         ts1 = time.perf_counter()
         dataset = read_osm(input_path, bbox=bbox, pool=pool)
         state.drop_upload(cfg["upload_id"])  # not needed any more
+        assigned_custom: list[CustomPoiSet] = []
+        if pois and custom_poi_raw:
+            custom_sets = _parse_gui_custom_pois(custom_poi_raw, state)
+            assigned_custom = merge_custom_pois(dataset, custom_sets)
+            for item in custom_poi_raw:
+                if item.get("upload_id"):
+                    state.drop_upload(str(item["upload_id"]))
+                if item.get("icon_upload_id"):
+                    state.drop_upload(str(item["icon_upload_id"]))
         te1 = time.perf_counter()
+        custom_log = (
+            f" (+{sum(len(s.pois) for s in assigned_custom):,} custom in {len(assigned_custom)} set(s))"
+            if assigned_custom
+            else ""
+        )
         job.log(
             f"[1/{total_stages}] Read {input_path.name} in {te1 - ts1:.2f}s: "
             f"roads={len(dataset.roads):,}, bg_lines={len(dataset.bg_lines):,}, "
-            f"polygons={len(dataset.polygons):,}, places={len(dataset.places):,}, pois={len(dataset.pois):,}"
+            f"polygons={len(dataset.polygons):,}, places={len(dataset.places):,}, pois={len(dataset.pois):,}{custom_log}"
         )
         _check_cancel(job)
 
@@ -472,8 +567,53 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
         job.log(f"[2/{total_stages}] Tiled parcels in {te2 - ts2:.2f}s: {lvl_summary}")
         _check_cancel(job)
 
-        # Stage 3: Build KIWI binaries
-        job.set_progress("Building KIWI binaries", 3, total_stages, 50)
+        # Optional Voice Guidance (before KIWI binaries so regional highway signpost clips can be linked into RG frames)
+        stage_idx = 2
+        voicedat: bytes | None = None
+        voice_stats: dict[str, Any] | None = None
+        signpost_voice_map: dict[str, tuple[int, int]] | None = None
+        if voice_cfg is not None:
+            stage_idx += 1
+            job.set_progress("Voice guidance", stage_idx, total_stages, 40)
+
+            def _voice_progress(n: int, total: int) -> None:
+                job.set_progress(f"Encoding voice {n}/{total}", stage_idx, total_stages, 40 + 10 * n // total)
+
+            tv0 = time.perf_counter()
+            with state.voice_lock:
+                pack = voice_tts.build_voice_pack(
+                    voice_cfg, state.voice_packs_dir, log=job.log,
+                    cancel=job.cancel_event.is_set, progress=_voice_progress,
+                )  # fmt: skip
+                voicedat = pack.data
+                sp_count = 0
+                if routing and voice_cfg.engine in voice_tts.TTS_ENGINES:
+                    sp_names = collect_signpost_names(dataset)
+                    if sp_names:
+                        sp_clips = voice_tts.synthesize_signpost_clips(
+                            voice_cfg, sp_names, state.voice_packs_dir,
+                            log=job.log, cancel=job.cancel_event.is_set,
+                        )
+                        if sp_clips:
+                            voicedat, signpost_voice_map = append_signpost_clips(voicedat, sp_clips)
+                            sp_count = len(signpost_voice_map)
+            voice_stats = {
+                "bytes": len(voicedat),
+                "clips": pack.info["phrase_count"] + sp_count,
+                "signpost_clips": sp_count,
+                "engine": pack.info.get("engine", voice_cfg.engine),
+                "pack": pack.path.name,
+            }
+            sp_msg = f" (+{sp_count} signposts)" if sp_count else ""
+            job.log(
+                f"[{stage_idx}/{total_stages}] VOICEDAT.KWI {pack.path.name} in {time.perf_counter() - tv0:.2f}s: "
+                f"{voice_stats['clips']} clips{sp_msg}, {len(voicedat):,} B"
+            )
+            _check_cancel(job)
+
+        # Build KIWI binaries
+        stage_idx += 1
+        job.set_progress("Building KIWI binaries", stage_idx, total_stages, 54)
         ts3 = time.perf_counter()
         alldata, extra_files, stats = build_kiwi_disc_files(
             tiled,
@@ -481,12 +621,13 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
             bbox=dataset.bbox,
             routing=routing,
             country=country,
-            dataset=dataset if (address_search or pois or tmc) else None,
+            dataset=dataset if (routing or address_search or pois or tmc) else None,
             pois=pois,
             pool=pool,
             enable_tmc=tmc,
             tmc_lcl_path=tmc_lcl_path,
             address_search=address_search,
+            signpost_voice_map=signpost_voice_map,
         )
         te3 = time.perf_counter()
         reg_msg = ""
@@ -503,41 +644,17 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
         if stats.tmc_stats is not None and stats.tmc_stats.bytes:
             ts = stats.tmc_stats
             reg_msg += f", tmc={ts.locations:,} locs ({ts.bytes:,} B)"
+        if stats.highway_stats is not None:
+            hs = stats.highway_stats
+            hwy_total = hs.n_exits + hs.n_rest_areas + hs.n_parking + hs.n_interchanges
+            if hwy_total or hs.n_signposts:
+                reg_msg += f", highway={hwy_total} facilities, {hs.n_signposts} signposts"
         job.log(
-            f"[3/{total_stages}] Built KIWI binaries in {te3 - ts3:.2f}s: "
+            f"[{stage_idx}/{total_stages}] Built KIWI binaries in {te3 - ts3:.2f}s: "
             f"ALLDATA.KWI={stats.alldata_bytes:,} B across {stats.total_parcels} parcels"
             f"{reg_msg}"
         )
         _check_cancel(job)
-
-        stage_idx = 3
-        voicedat: bytes | None = None
-        voice_stats: dict[str, Any] | None = None
-        if voice_cfg is not None:
-            stage_idx += 1
-            job.set_progress("Voice guidance", stage_idx, total_stages, 56)
-
-            def _voice_progress(n: int, total: int) -> None:
-                job.set_progress(f"Encoding voice {n}/{total}", stage_idx, total_stages, 56 + 10 * n // total)
-
-            tv0 = time.perf_counter()
-            with state.voice_lock:
-                pack = voice_tts.build_voice_pack(
-                    voice_cfg, state.voice_packs_dir, log=job.log,
-                    cancel=job.cancel_event.is_set, progress=_voice_progress,
-                )  # fmt: skip
-            voicedat = pack.data
-            voice_stats = {
-                "bytes": len(voicedat),
-                "clips": pack.info["phrase_count"],
-                "engine": pack.info.get("engine", voice_cfg.engine),
-                "pack": pack.path.name,
-            }
-            job.log(
-                f"[{stage_idx}/{total_stages}] VOICEDAT.KWI {pack.path.name} in {time.perf_counter() - tv0:.2f}s: "
-                f"{voice_stats['clips']} clips, {len(voicedat):,} B"
-            )
-            _check_cancel(job)
 
         comp_stats_dict: dict[str, Any] | None = None
         if compress:
@@ -676,6 +793,18 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
             ),
             "compression": comp_stats_dict,
             "voice": voice_stats,
+            "highway": (
+                {
+                    "exits": stats.highway_stats.n_exits,
+                    "rest_areas": stats.highway_stats.n_rest_areas,
+                    "parking": stats.highway_stats.n_parking,
+                    "interchanges": stats.highway_stats.n_interchanges,
+                    "signposts": stats.highway_stats.n_signposts,
+                    "voiced_signposts": stats.highway_stats.n_voiced_signposts,
+                }
+                if stats.highway_stats
+                else None
+            ),
         }
 
         with job.cond:
@@ -892,6 +1021,10 @@ def _make_handler(state: GuiState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.OK, {"packs": voice_tts.list_voice_packs(state.voice_packs_dir)})
                 return
 
+            if path == "/api/custom-pois/presets":
+                self._send_json(HTTPStatus.OK, {"presets": _get_icon_presets_payload()})
+                return
+
             if path.startswith("/api/jobs/"):
                 jid = path[len("/api/jobs/") :].strip("/")
                 job = state.get_job(jid)
@@ -1038,18 +1171,20 @@ def _make_handler(state: GuiState) -> type[BaseHTTPRequestHandler]:
             if path == "/api/upload":
                 dest = None
                 try:
-                    raw_name = self.headers.get("X-Filename", "upload.osm.pbf")
-                    safe_name = Path(raw_name).name
-                    if not safe_name.lower().endswith((".pbf", ".gpkg", ".wav")):
+                    raw_name = unquote(self.headers.get("X-Filename", "upload.osm.pbf"))
+                    safe_name = Path(raw_name.replace("\\", "/")).name
+                    lower_name = safe_name.lower()
+                    allowed_exts = (".pbf", ".gpkg", ".wav", ".csv", ".gpx", ".geojson", ".json", ".png", ".bmp")
+                    if not lower_name.endswith(allowed_exts):
                         self._send_json(
                             HTTPStatus.BAD_REQUEST,
-                            {"error": "Unsupported file type (expected .osm.pbf or .gpkg)"},
+                            {"error": "Unsupported file type (expected .osm.pbf, .gpkg, .csv, .gpx, .geojson, .png, .bmp, or .wav)"},
                         )
                         return
                     length = int(self.headers.get("Content-Length", "-1"))
-                    if safe_name.lower().endswith(".wav") and length > 20_000_000:
+                    if not lower_name.endswith((".pbf", ".gpkg")) and length > 20_000_000:
                         self.close_connection = True
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Reference WAV is larger than 20 MB"})
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Uploaded file is larger than 20 MB"})
                         return
                     if length <= 0:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing or empty Content-Length"})
@@ -1099,6 +1234,26 @@ def _make_handler(state: GuiState) -> type[BaseHTTPRequestHandler]:
                         state.browse_lock.release()
                     size = Path(picked).stat().st_size if picked else 0
                     self._send_json(HTTPStatus.OK, {"path": picked, "size_bytes": size})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            if path == "/api/custom-pois/inspect":
+                if not self._is_json_request():
+                    return
+                try:
+                    body = self._read_json_body()
+                    cset = _resolve_custom_poi_item(body, state, int(body.get("index") or 0))
+                    preview_url = icon_preview_data_url(render_custom_icon_preview_png(cset.icon))
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "poi_count": len(cset.pois),
+                            "suggested_name": cset.name,
+                            "sample_names": [p.name for p in cset.pois[:5]],
+                            "preview_url": preview_url,
+                        },
+                    )
                 except Exception as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
@@ -1156,6 +1311,9 @@ def _make_handler(state: GuiState) -> type[BaseHTTPRequestHandler]:
                     routing = bool(body.get("routing", True))
                     address_search = bool(body.get("address_search", True))
                     pois = bool(body.get("pois", True))
+                    custom_pois_raw = body.get("custom_pois") or []
+                    if pois and custom_pois_raw:
+                        _parse_gui_custom_pois(custom_pois_raw, state)
                     tmc = bool(body.get("tmc", True))
                     tmc_lcl_path = str(body.get("tmc_lcl_path") or "").strip()
                     compress = bool(body.get("compress", False))
@@ -1189,6 +1347,7 @@ def _make_handler(state: GuiState) -> type[BaseHTTPRequestHandler]:
                             "routing": routing,
                             "address_search": address_search,
                             "pois": pois,
+                            "custom_pois": list(custom_pois_raw) if (pois and custom_pois_raw) else [],
                             "tmc": tmc,
                             "tmc_lcl_path": tmc_lcl_path,
                             "compress": compress,
@@ -2611,6 +2770,22 @@ _INDEX_HTML = r"""<!DOCTYPE html>
     .cta-chevron-shell, .cta-chevron-bevel, .btn-chevron-primary { width: 100%; }
   }
 
+  /* ── Custom POIs panel ── */
+  .cpoi-wrap { margin: 4px 0 10px 26px; padding: 10px 12px; border: 1px dotted var(--dotted); border-radius: 6px; background: rgba(255,255,255,0.02); }
+  .cpoi-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
+  .cpoi-preview-row { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
+  .cpoi-badge-box { width: 42px; height: 42px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.14); background: #14181f; display: flex; align-items: center; justify-content: center; flex: none; }
+  .cpoi-badge-box img { width: 34px; height: 36px; image-rendering: pixelated; }
+  .cpoi-meta { flex: 1; min-width: 0; font-size: 11.5px; color: var(--ink-muted); overflow-wrap: anywhere; }
+  .cpoi-list { list-style: none; margin: 10px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+  .cpoi-item { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 5px; background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.08); font-size: 12px; }
+  .cpoi-item img { width: 24px; height: 25px; flex: none; }
+  .cpoi-item-name { font-weight: 600; color: var(--ink); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cpoi-item-count { font-size: 11px; color: var(--ink-muted); font-variant-numeric: tabular-nums; }
+  .cpoi-remove { background: transparent; border: 1px solid rgba(255,255,255,0.16); color: var(--ink-muted); border-radius: 4px; padding: 2px 7px; font-size: 11px; cursor: pointer; }
+  .cpoi-remove:hover { color: #ffffff; border-color: rgba(255,255,255,0.35); }
+  @media (max-width: 640px) { .cpoi-grid { grid-template-columns: 1fr; } }
+
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after {
       transition-duration: 0.01ms !important;
@@ -2859,11 +3034,43 @@ _INDEX_HTML = r"""<!DOCTYPE html>
           </div>
           <div class="toggle-row">
             <label class="dot-toggle">
-              <input type="checkbox" id="opt-pois" checked>
+              <input type="checkbox" id="opt-pois" checked aria-controls="cpoi-wrap">
               <span class="dot-toggle-label" data-i18n="tog_pois">POIs &amp; Road Shields</span>
               <span class="dot-toggle-sub">(VERPARA + POIDT)</span>
             </label>
             <button type="button" class="help-tip" data-tip="tip_pois" aria-label="Help: POIs and Road Shields">?</button>
+          </div>
+          <div id="cpoi-wrap" class="cpoi-wrap">
+            <div class="field-head">
+              <label class="group-label" for="cpoi-path" data-i18n="cpoi_label">Custom POIs (optional)</label>
+              <button type="button" class="help-tip" data-tip="tip_cpoi" aria-label="Help: Custom POIs">?</button>
+            </div>
+            <div class="path-row">
+              <input type="text" id="cpoi-path" class="mono" data-i18n-ph="cpoi_path_ph" placeholder="CSV, GPX, or GeoJSON file">
+              <button type="button" class="btn-browse" id="cpoi-browse" data-i18n="browse">Browse…</button>
+              <button type="button" class="btn-browse" id="cpoi-upload-btn" data-i18n="cpoi_upload">Upload</button>
+              <input type="file" id="cpoi-file-input" accept=".csv,.gpx,.geojson,.json" hidden>
+            </div>
+            <div class="cpoi-grid">
+              <div>
+                <label class="group-label" for="cpoi-name" data-i18n="cpoi_name_label">Category Name</label>
+                <input type="text" id="cpoi-name" data-i18n-ph="cpoi_name_ph" placeholder="e.g. Favorites, EV Chargers">
+              </div>
+              <div>
+                <label class="group-label" for="cpoi-icon" data-i18n="cpoi_icon_label">Map Icon</label>
+                <div class="path-row">
+                  <select id="cpoi-icon"></select>
+                  <button type="button" class="btn-browse" id="cpoi-icon-upload-btn" data-i18n="cpoi_icon_png">PNG/BMP</button>
+                  <input type="file" id="cpoi-icon-input" accept=".png,.bmp" hidden>
+                </div>
+              </div>
+            </div>
+            <div class="cpoi-preview-row">
+              <div class="cpoi-badge-box"><img id="cpoi-preview" alt="Icon preview" width="34" height="36"></div>
+              <div class="cpoi-meta" id="cpoi-status" data-i18n="cpoi_hint">Pick a CSV, GPX or GeoJSON file to preview its badge and POI count.</div>
+              <button type="button" class="btn-browse" id="cpoi-add" data-i18n="cpoi_add">+ Add Set</button>
+            </div>
+            <ul class="cpoi-list" id="cpoi-list" aria-label="Added custom POI sets"></ul>
           </div>
           <div class="toggle-row">
             <label class="dot-toggle">
@@ -3254,6 +3461,15 @@ const I18N = {
     tog_tmc: "TMC Traffic Database",
     tmc_lcl_label: "TMC Location List (optional)",
     tmc_lcl_ph: "Browse ZIP/CSV/DAT or paste LCL folder path",
+    cpoi_label: "Custom POIs (optional)",
+    cpoi_path_ph: "CSV, GPX, or GeoJSON file",
+    cpoi_upload: "Upload",
+    cpoi_name_label: "Category Name",
+    cpoi_name_ph: "e.g. Favorites, EV Chargers",
+    cpoi_icon_label: "Map Icon",
+    cpoi_icon_png: "PNG/BMP",
+    cpoi_hint: "Pick a CSV, GPX or GeoJSON file to preview its badge and POI count.",
+    cpoi_add: "+ Add Set",
     tog_compress: "05.CMP EXPBPE Compression",
     btn_start: "Start Conversion",
     btn_cancel: "Cancel",
@@ -3296,6 +3512,7 @@ const I18N = {
     tip_pois: "Adds highway/federal road shields (e.g. A61, B41) and Special Destinations (fuel, parking, hospitals, restaurants, hotels, etc.).",
     tip_tmc: "Builds a clean-room RDS-TMC traffic database in ALLDATA.KWI from OSM TMC tags (and an optional Location Code List) so your car's FM RDS-TMC tuner displays traffic alerts in the RNS-E Info list and detail screen. Note: OSM tags alone cover ~2% of German TMC codes — supply an ISO 14819-3 LCL for full coverage.",
     tip_tmc_lcl: "Optional ISO 14819-3 Location Code List (use Browse… for a ZIP/CSV/DAT file, or paste an unpacked folder path) merged with OSM TMC tags. No official LCL is bundled due to redistribution restrictions.",
+    tip_cpoi: "Add up to 16 custom POI sets from CSV, GPX, or GeoJSON files. Each set gets its own category under Custom / Eigene Ziele and a coloured circle, glyph, or custom PNG/BMP icon quantized into VERPARA.KWI.",
     tip_compress: "Compresses KIWI files with 05.CMP EXPBPE (~50% smaller image). Recommended for large states/countries or single-layer DVDs; adds a little build time.",
     tip_voice: "Generates open-source spoken turn-by-turn navigation prompts (VOICEDAT.KWI). Optional: without it, map, routing, and guidance arrows still work normally (silent).",
     tip_voice_engine: "Piper CPU runs fast on any CPU (~1 min). Qwen3 GPU uses CUDA/ROCm for natural neural voices or 3-second voice cloning. Custom WAV packs your own numbered .wav files. Cached Pack reuses a previously built voice pack.",
@@ -3406,6 +3623,15 @@ const I18N = {
     tog_tmc: "TMC-Verkehrsdatenbank",
     tmc_lcl_label: "TMC-Location-Code-Liste (optional)",
     tmc_lcl_ph: "ZIP/CSV/DAT wählen oder LCL-Ordnerpfad einfügen",
+    cpoi_label: "Eigene Sonderziele / Custom POIs (optional)",
+    cpoi_path_ph: "CSV-, GPX- oder GeoJSON-Datei",
+    cpoi_upload: "Hochladen",
+    cpoi_name_label: "Kategoriename",
+    cpoi_name_ph: "z. B. Lieblingsorte, Ladepunkte",
+    cpoi_icon_label: "Kartensymbol",
+    cpoi_icon_png: "PNG/BMP",
+    cpoi_hint: "CSV, GPX oder GeoJSON wählen für Symbol-Vorschau und Anzahl.",
+    cpoi_add: "+ Hinzufügen",
     tog_compress: "05.CMP EXPBPE-Kompression",
     btn_start: "Konvertierung starten",
     btn_cancel: "Abbrechen",
@@ -3448,6 +3674,7 @@ const I18N = {
     tip_pois: "Fügt Autobahn-/Bundesstraßenschilder (z. B. A61, B41) sowie Sonderziele (Tankstellen, Parkplätze, Kliniken, Restaurants, Hotels usw.) hinzu.",
     tip_tmc: "Erstellt eine Clean-Room RDS-TMC-Datenbank in ALLDATA.KWI aus OSM-TMC-Tags (und optional einer Location-Code-Liste), damit der FM-TMC-Tuner im Auto Verkehrsmeldungen in der RNS-E-Info-Liste und Detailansicht zeigt. Hinweis: Reine OSM-Tags decken in DE nur ~2 % der TMC-Codes ab — für volle Abdeckung eine ISO-14819-3-LCL angeben.",
     tip_tmc_lcl: "Optionale ISO-14819-3 Location-Code-Liste (per Durchsuchen… als ZIP/CSV/DAT wählen oder entpackten Ordnerpfad einfügen). Aus Lizenzgründen wird keine offizielle LCL mitgeliefert.",
+    tip_cpoi: "Bis zu 16 eigene POI-Listen aus CSV, GPX oder GeoJSON einbinden. Jede Liste erhält eine eigene Kategorie unter Eigene Ziele und ein farbiges Kreis-, Symbol- oder eigenes PNG/BMP-Icon in VERPARA.KWI.",
     tip_compress: "Komprimiert die KIWI-Dateien per 05.CMP EXPBPE (~50 % kleineres Image). Empfohlen für große Bundesländer/Länder oder Single-Layer-DVDs; dauert beim Bauen etwas länger.",
     tip_voice: "Erzeugt lizenzfreie gesprochene Navigationsansagen (VOICEDAT.KWI). Optional: ohne Haken funktionieren Karte, Routing und Pfeile trotzdem normal (stumm).",
     tip_voice_engine: "Piper CPU läuft schnell auf jeder CPU (~1 Min). Qwen3 GPU nutzt CUDA/ROCm für sehr natürliche Stimmen oder 3-Sekunden-Stimmklonen. Eigene WAVs packt eigene nummerierte .wav-Dateien. Cache-Paket nutzt ein bereits gebautes Paket sofort wieder.",
@@ -3492,7 +3719,9 @@ function updateReadyPreview() {
   const mods = [];
   if ($("opt-routing").checked) mods.push("Routing");
   if ($("opt-search").checked && $("opt-routing").checked) mods.push("Search + House Nr.");
-  if ($("opt-pois").checked) mods.push("POIs & Shields");
+  if ($("opt-pois").checked) {
+    mods.push(customPoiSets.length ? `POIs & Shields (+${customPoiSets.length} custom)` : "POIs & Shields");
+  }
   if ($("opt-tmc").checked) mods.push("TMC");
   if ($("opt-voice").checked) mods.push("Voice");
   $("ready-modules").textContent = mods.length ? mods.join(" · ") : "Basemap only";
@@ -4674,6 +4903,7 @@ async function startBuild() {
     routing: $("opt-routing").checked,
     address_search: $("opt-search").checked,
     pois: $("opt-pois").checked,
+    custom_pois: $("opt-pois").checked ? customPoisPayload() : [],
     tmc: $("opt-tmc").checked,
     tmc_lcl_path: $("opt-tmc").checked ? $("tmc-lcl-path").value.trim() : "",
     compress: $("opt-compress").checked,
@@ -4717,12 +4947,209 @@ async function cancelBuild() {
   await fetch("/api/jobs/" + encodeURIComponent(activeJobId) + "/cancel", { method: "POST" });
 }
 
+let customPoiSets = [];
+let customPoiPresets = [];
+let cpoiDraftUploadId = "";
+let cpoiDraftIconUploadId = "";
+let cpoiDraftPreviewUrl = "";
+
+function customPoisPayload() {
+  return customPoiSets.map((s) => ({
+    path: s.upload_id ? "" : s.path,
+    upload_id: s.upload_id || "",
+    name: s.name,
+    icon: s.icon_upload_id ? "" : s.icon,
+    icon_upload_id: s.icon_upload_id || ""
+  }));
+}
+
+async function uploadSmallFile(file) {
+  const res = await fetch("/api/upload", {
+    method: "POST",
+    headers: {
+      "X-Filename": encodeURIComponent(file.name),
+      "X-Output-Dir": encodeURIComponent($("output-dir") ? $("output-dir").value.trim() : "")
+    },
+    body: file
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || "Upload failed");
+  return data;
+}
+
+function renderCustomPoiList() {
+  const ul = $("cpoi-list");
+  if (!ul) return;
+  ul.innerHTML = "";
+  customPoiSets.forEach((s, idx) => {
+    const li = document.createElement("li");
+    li.className = "cpoi-item";
+    const img = document.createElement("img");
+    img.src = s.preview_url || "";
+    img.alt = s.name;
+    const nm = document.createElement("span");
+    nm.className = "cpoi-item-name";
+    nm.textContent = s.name;
+    const cnt = document.createElement("span");
+    cnt.className = "cpoi-item-count";
+    cnt.textContent = `${s.poi_count} POIs`;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "cpoi-remove";
+    btn.textContent = "×";
+    btn.setAttribute("aria-label", `Remove ${s.name}`);
+    btn.addEventListener("click", () => {
+      customPoiSets.splice(idx, 1);
+      renderCustomPoiList();
+      updateReadyPreview();
+    });
+    li.append(img, nm, cnt, btn);
+    ul.appendChild(li);
+  });
+}
+
+async function inspectCustomPoiDraft() {
+  const pathVal = $("cpoi-path").value.trim();
+  const iconVal = $("cpoi-icon").value || "purple-circle";
+  if (!pathVal && !cpoiDraftUploadId) {
+    const preset = customPoiPresets.find((p) => p.id === iconVal);
+    if (preset && !cpoiDraftIconUploadId) {
+      cpoiDraftPreviewUrl = preset.preview_url;
+      $("cpoi-preview").src = preset.preview_url;
+    }
+    return null;
+  }
+  try {
+    const data = await api("/api/custom-pois/inspect", {
+      path: cpoiDraftUploadId ? "" : pathVal,
+      upload_id: cpoiDraftUploadId,
+      name: $("cpoi-name").value.trim(),
+      icon: cpoiDraftIconUploadId ? "" : iconVal,
+      icon_upload_id: cpoiDraftIconUploadId,
+      index: customPoiSets.length
+    });
+    cpoiDraftPreviewUrl = data.preview_url;
+    $("cpoi-preview").src = data.preview_url;
+    if (!$("cpoi-name").value.trim() && data.suggested_name) {
+      $("cpoi-name").value = data.suggested_name;
+    }
+    const sample = (data.sample_names || []).slice(0, 2).join(", ");
+    $("cpoi-status").textContent = `${data.poi_count} POIs` + (sample ? ` · ${sample}` : "");
+    return data;
+  } catch (err) {
+    $("cpoi-status").textContent = err.message;
+    return null;
+  }
+}
+
+async function initCustomPois() {
+  const sel = $("cpoi-icon");
+  if (!sel) return;
+  try {
+    const res = await fetch("/api/custom-pois/presets");
+    if (res.ok) {
+      const data = await res.json();
+      customPoiPresets = data.presets || [];
+      sel.innerHTML = "";
+      customPoiPresets.forEach((p) => {
+        const opt = document.createElement("option");
+        opt.value = p.id;
+        opt.textContent = p.label;
+        sel.appendChild(opt);
+      });
+      if (customPoiPresets.length) {
+        cpoiDraftPreviewUrl = customPoiPresets[0].preview_url;
+        $("cpoi-preview").src = cpoiDraftPreviewUrl;
+      }
+    }
+  } catch (_) {}
+
+  $("cpoi-browse").addEventListener("click", async () => {
+    try {
+      const data = await api("/api/browse", { kind: "poi" });
+      if (data.path) {
+        cpoiDraftUploadId = "";
+        $("cpoi-path").value = data.path;
+        await inspectCustomPoiDraft();
+      }
+    } catch (err) {
+      $("cpoi-status").textContent = err.message;
+    }
+  });
+  $("cpoi-upload-btn").addEventListener("click", () => $("cpoi-file-input").click());
+  $("cpoi-file-input").addEventListener("change", async () => {
+    const f = $("cpoi-file-input").files[0];
+    $("cpoi-file-input").value = "";
+    if (!f) return;
+    try {
+      const up = await uploadSmallFile(f);
+      cpoiDraftUploadId = up.upload_id;
+      $("cpoi-path").value = up.filename;
+      await inspectCustomPoiDraft();
+    } catch (err) {
+      $("cpoi-status").textContent = err.message;
+    }
+  });
+  $("cpoi-path").addEventListener("change", () => {
+    cpoiDraftUploadId = "";
+    inspectCustomPoiDraft();
+  });
+  $("cpoi-icon").addEventListener("change", () => {
+    cpoiDraftIconUploadId = "";
+    inspectCustomPoiDraft();
+  });
+  $("cpoi-icon-upload-btn").addEventListener("click", () => $("cpoi-icon-input").click());
+  $("cpoi-icon-input").addEventListener("change", async () => {
+    const f = $("cpoi-icon-input").files[0];
+    $("cpoi-icon-input").value = "";
+    if (!f) return;
+    try {
+      const up = await uploadSmallFile(f);
+      cpoiDraftIconUploadId = up.upload_id;
+      $("cpoi-status").textContent = `Icon: ${up.filename}`;
+      await inspectCustomPoiDraft();
+    } catch (err) {
+      $("cpoi-status").textContent = err.message;
+    }
+  });
+  $("cpoi-add").addEventListener("click", async () => {
+    if (customPoiSets.length >= 16) {
+      $("cpoi-status").textContent = "Maximum 16 custom POI sets reached.";
+      return;
+    }
+    const info = await inspectCustomPoiDraft();
+    if (!info) return;
+    customPoiSets.push({
+      path: cpoiDraftUploadId ? "" : $("cpoi-path").value.trim(),
+      upload_id: cpoiDraftUploadId,
+      name: $("cpoi-name").value.trim() || info.suggested_name,
+      icon: $("cpoi-icon").value || "purple-circle",
+      icon_upload_id: cpoiDraftIconUploadId,
+      poi_count: info.poi_count,
+      preview_url: info.preview_url
+    });
+    cpoiDraftUploadId = "";
+    cpoiDraftIconUploadId = "";
+    $("cpoi-path").value = "";
+    $("cpoi-name").value = "";
+    const nextIdx = customPoiSets.length % Math.max(1, customPoiPresets.length);
+    if (customPoiPresets[nextIdx]) {
+      $("cpoi-icon").value = customPoiPresets[nextIdx].id;
+      $("cpoi-preview").src = customPoiPresets[nextIdx].preview_url;
+    }
+    $("cpoi-status").textContent = `${customPoiSets.length} set(s) ready.`;
+    renderCustomPoiList();
+    updateReadyPreview();
+  });
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   loadDefaults();
   initMap();
   initVoice();
   initGeofabrik();
   initSdUpdater();
+  initCustomPois();
   initHelpTips();
   $("lang-toggle").addEventListener("click", () => applyLang(currentLang === "en" ? "de" : "en"));
 
@@ -4754,7 +5181,10 @@ document.addEventListener("DOMContentLoaded", () => {
     updateReadyPreview();
   });
   $("opt-search").addEventListener("change", updateReadyPreview);
-  $("opt-pois").addEventListener("change", updateReadyPreview);
+  $("opt-pois").addEventListener("change", () => {
+    $("cpoi-wrap").classList.toggle("hidden", !$("opt-pois").checked);
+    updateReadyPreview();
+  });
   $("opt-tmc").addEventListener("change", () => {
     $("tmc-lcl-wrap").classList.toggle("hidden", !$("opt-tmc").checked);
     updateReadyPreview();

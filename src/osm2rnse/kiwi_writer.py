@@ -55,13 +55,25 @@ from osm2rnse.region_writer import (
     partition_l0_parcels,
 )
 from osm2rnse.countries import COUNTRIES, country_at, map_countries
+from osm2rnse.highway_writer import (
+    HWY_MHR_INDEX,
+    HWY_WINDOW_BYTES,
+    EncodedMultiLinkInfo,
+    HighwayBuildStats,
+    HighwayEntry,
+    build_mhr18_database,
+    build_parcel_frame4,
+    build_rg_frame,
+    extract_parcel_signposts,
+    match_highway_facilities_to_parcel,
+)
 from osm2rnse.index_writer import (
     AddressIndexStats,
     build_address_index_files,
     build_indexdat_kwi,
     build_zonesel_idx,
 )
-from osm2rnse.osm_reader import OsmDataset
+from osm2rnse.osm_reader import HighwayFacility, OsmDataset
 from osm2rnse.poi_writer import PoiIndexStats, build_poi_index_files, build_poi_indexdat_kwi
 from osm2rnse.tmc_writer import MHR_INDEX, WINDOW_BYTES, TmcBuildStats, build_tmc_database, read_location_list
 from osm2rnse.verpara_writer import MID_BYTES, build_pct2mng_kwi, build_verpara_kwi, shield_code
@@ -135,7 +147,8 @@ class BuildStats:
     region_stats: RegionBuildStats | None = None
     address_stats: AddressIndexStats | None = None
     poi_stats: PoiIndexStats | None = None
-    tmc_stats: TmcBuildStats | None = None  # None: built without TMC
+    tmc_stats: TmcBuildStats | None = None
+    highway_stats: HighwayBuildStats | None = None  # None: built without highway mode
 
 
 def detect_country_code(lon: float, lat: float, country: str = "auto") -> int:
@@ -407,7 +420,10 @@ def build_routable_multilink(
     if len(vertices) < 2:
         return [], start_link_id
 
-    lattr = ((rtype & 0xF) << 12) | (0x08D0 if rtype <= 4 else 0x08C0)
+    # Bit 0x0400 marks main motorway/trunk/primary MultiLinks that carry Highway Mode (frame[4]) / RG signpost data
+    lattr = ((rtype & 0xF) << 12) | (
+        0x0CD0 if (rtype <= 2 and link_type != LINK_RAMP) else (0x08D0 if rtype <= 4 else 0x08C0)
+    )
     # Low 25 bits: next road at this junction, all ones = none; filled in by build_road_frame_with_links
     named = 0x0800 if name_ref is not None else 0
     conn_info = struct.pack(">IHHIHH", 0x41FFFFFF, 0x4020 | named | link_type, 0, 0x81FFFFFF, 0x0020 | link_type, 0)
@@ -551,6 +567,7 @@ def build_road_frame_with_links(
     gy: int = 0,
     cross: Mapping[RoadEnd, int] | None = None,
     name_refs: Mapping[str, int] | None = None,
+    encoded_mls_out: list[EncodedMultiLinkInfo] | None = None,
 ) -> tuple[bytes, list[RoutableLink], int]:
     """Build BASIC[0] Road Data Frame, optionally with routable MultiLinks and ADDL[6].
 
@@ -588,11 +605,16 @@ def build_road_frame_with_links(
                 bucket = dc_polylines.setdefault(r.dc, [])
                 for lid, pts, ml in rmls:
                     if len(bucket) < 4095:
-                        ends_at.setdefault(tuple(pts[0]), []).append((r.dc, len(bucket), 0))
-                        ends_at.setdefault(tuple(pts[-1]), []).append((r.dc, len(bucket), 1))
-                        heads[r.dc, len(bucket), 0] = _heading(pts), r
-                        heads[r.dc, len(bucket), 1] = _heading(pts[::-1]), r
+                        ml_idx = len(bucket)
+                        ends_at.setdefault(tuple(pts[0]), []).append((r.dc, ml_idx, 0))
+                        ends_at.setdefault(tuple(pts[-1]), []).append((r.dc, ml_idx, 1))
+                        heads[r.dc, ml_idx, 0] = _heading(pts), r
+                        heads[r.dc, ml_idx, 1] = _heading(pts[::-1]), r
                         bucket.append(ml)
+                        if encoded_mls_out is not None:
+                            encoded_mls_out.append(
+                                EncodedMultiLinkInfo(dc=r.dc, ml_idx=ml_idx, road=replace(r, points=pts, nodes=()))
+                            )
                         parcel_lids.append(lid)
                         gpts = [(gx_off + px, gy_off + py) for px, py in pts]
                         if gpts[0] != gpts[-1]:
@@ -1063,6 +1085,7 @@ def _assemble_parcel_binary(
     name_bytes: bytes,
     region_keys: tuple[int, ...],
     country_code: int | None = None,
+    frame4_bytes: bytes = b"",
 ) -> bytes:
     spec = LEVEL_BY_ID[pdata.level]
     hdr_size = 120 + 4 * len(region_keys)
@@ -1075,11 +1098,19 @@ def _assemble_parcel_binary(
     off0 = hdr_size
     off1 = off0 + len(road_bytes)
     off2 = off1 + len(bkgd_bytes)
+    off4 = off2 + len(name_bytes)
+    f4_entry = (
+        struct.pack(">IH", off4 // 2, _u16_words(len(frame4_bytes)))
+        if frame4_bytes
+        else struct.pack(">IH", 0xFFFFFFFF, 0)
+    )
     mfde = (
         struct.pack(">IH", off0 // 2, _u16_words(len(road_bytes)))
         + struct.pack(">IH", off1 // 2, _u16_words(len(bkgd_bytes)))
         + struct.pack(">IH", off2 // 2, _u16_words(len(name_bytes)))
-        + struct.pack(">IH", 0xFFFFFFFF, 0) * 3
+        + struct.pack(">IH", 0xFFFFFFFF, 0)
+        + f4_entry
+        + struct.pack(">IH", 0xFFFFFFFF, 0)
     )
     neighbors = struct.pack(">IH", 0xFFFFFFFF, 0) * 8
 
@@ -1104,7 +1135,7 @@ def _assemble_parcel_binary(
         + mfde
         + neighbors
     )
-    parcel = bytearray(fixed + road_bytes + bkgd_bytes + name_bytes)
+    parcel = bytearray(fixed + road_bytes + bkgd_bytes + name_bytes + frame4_bytes)
     while len(parcel) % LOG_SIZE:
         parcel.append(0)
     return bytes(parcel)
@@ -1215,6 +1246,8 @@ def _assemble_parcel(
     country_codes: tuple[int, ...] | None,
     region_keys: tuple[int, ...],
     cross: Mapping[RoadEnd, int] | None = None,
+    encoded_mls_out: list[EncodedMultiLinkInfo] | None = None,
+    frame4_bytes: bytes = b"",
 ) -> tuple[bytes, list[RoutableLink], int]:
     """Serialize a parcel as it is; raise ParcelTooLarge if it does not fit."""
     name_frame = build_name_frame(pdata.places, pdata.road_labels, pdata.shields)
@@ -1231,10 +1264,17 @@ def _assemble_parcel(
         gy=pdata.gy,
         cross=cross,
         name_refs=name_refs,
+        encoded_mls_out=encoded_mls_out,
     )
     bkgd_frame = build_background_frame(pdata.polygons, pdata.bg_lines, country_codes=country_codes)
     raw = _assemble_parcel_binary(
-        pdata, road_frame, bkgd_frame, name_frame, region_keys, country_codes[0] if country_codes else None
+        pdata,
+        road_frame,
+        bkgd_frame,
+        name_frame,
+        region_keys,
+        country_codes[0] if country_codes else None,
+        frame4_bytes=frame4_bytes,
     )
     if len(raw) > MAX_PARCEL_BYTES:
         raise ParcelTooLarge(f"{len(raw):,} bytes exceed {MAX_PARCEL_BYTES:,}")
@@ -1399,25 +1439,64 @@ def build_parman(
     parcel_entries: dict[int, tuple[int, int]],
     n_parcels: int = 4096,
     quarters: Mapping[int, Sequence[tuple[int, int]]] | None = None,
+    rg_entries: Mapping[int, tuple[int, int]] | None = None,
 ) -> tuple[bytes, int]:
     """Build parman_t table padded to 2048 B sector boundary.
 
     A parcel in quarters has the size 0 and, instead of an address, the word offset of a table with
-    its south-west, south-east, north-west and north-east quarter.
+    its south-west, south-east, north-west and north-east quarter. When ``rg_entries`` is non-empty,
+    a second 4096-entry Route Guidance frame table is appended at ``rt_off_w = 0x3002``.
     """
     raw_sz = 4 + n_parcels * 6
     parcel_entries = dict(parcel_entries)
+    rg_sz = n_parcels * 6 if rg_entries else 0
+    rt_off_w = raw_sz // 2 if rg_entries else 0xFFFF
     tables = bytearray()
     for j, entries in sorted((quarters or {}).items()):
-        parcel_entries[j] = (raw_sz + len(tables)) // 2, 0
+        parcel_entries[j] = (raw_sz + rg_sz + len(tables)) // 2, 0
         tables += struct.pack(">HH", 0x0100, 0xFFFF) + b"".join(struct.pack(">IH", *entry) for entry in entries)
-    buf = bytearray(align_up(raw_sz + len(tables), SECTOR_SIZE))
-    buf[raw_sz : raw_sz + len(tables)] = tables
-    struct.pack_into(">HH", buf, 0, 0x0000, 0xFFFF)
+    total_raw = raw_sz + rg_sz + len(tables)
+    buf = bytearray(align_up(total_raw, SECTOR_SIZE))
+    struct.pack_into(">HH", buf, 0, 0x0000, rt_off_w)
     for j in range(n_parcels):
         dsa, sz32 = parcel_entries.get(j, (0xFFFFFFFF, 0))
         struct.pack_into(">IH", buf, 4 + j * 6, dsa, sz32)
-    return bytes(buf), (raw_sz + len(tables) + LOG_SIZE - 1) // LOG_SIZE
+    if rg_entries:
+        for j in range(n_parcels):
+            rdsa, rsz32 = rg_entries.get(j, (0xFFFFFFFF, 0))
+            struct.pack_into(">IH", buf, raw_sz + j * 6, rdsa, rsz32)
+    if tables:
+        buf[raw_sz + rg_sz : total_raw] = tables
+    return bytes(buf), (total_raw + LOG_SIZE - 1) // LOG_SIZE
+
+
+def _with_rg_addr(pbytes: bytes, rg_dsa: int, rg_sz32: int) -> bytes:
+    """Patch rg_addr (+28) and rg_size (+32) in an L0 parcel header."""
+    buf = bytearray(pbytes)
+    struct.pack_into(">IH", buf, 28, rg_dsa, rg_sz32)
+    return bytes(buf)
+
+
+def _patch_frame4_fids(pbytes: bytes, fid_offset: int) -> bytes:
+    """Shift local 1-based facility IDs in an L0 parcel's frame[4] by ``fid_offset``."""
+    if fid_offset == 0:
+        return pbytes
+    nreg = struct.unpack_from(">H", pbytes, 34)[0]
+    mfde_off = 36 + 4 * nreg
+    f4_off_w, f4_sz_w = struct.unpack_from(">IH", pbytes, mfde_off + 4 * 6)
+    if f4_off_w == 0xFFFFFFFF or f4_sz_w == 0:
+        return pbytes
+    buf = bytearray(pbytes)
+    base = f4_off_w * 2
+    pairs = struct.unpack_from(">H", buf, base + 34)[0]
+    for i in range(pairs * 2):
+        epos = base + 38 + i * 12
+        if buf[epos + 4] != 0x02:
+            continue
+        fid = struct.unpack_from(">I", buf, epos + 6)[0] + fid_offset
+        idx_extra = (struct.unpack_from(">H", buf, epos + 10)[0] + fid_offset) & 0xFFFF
+        struct.pack_into(">IH", buf, epos + 6, fid, idx_extra)
+    return bytes(buf)
 
 
 def _with_neighbors(
@@ -1615,9 +1694,13 @@ def _prepare_l0_blob(task: tuple[Any, tuple[str, ...]]) -> tuple[int, bool, byte
     return code, trimmed, pickle.dumps(fitted), rows
 
 
-def _encode_l0_parcel(task: tuple[bytes, int, int, bytes, bytes, dict[RoadEnd, int]]) -> bytes:
-    """Serialize a parcel of _number_links() with its final link IDs."""
-    blob, code, region_key, ids, backs, cross = task
+def _encode_l0_parcel(
+    task: tuple[Any, ...],
+) -> tuple[bytes, list[HighwayEntry], bytes, int, int]:
+    """Serialize a parcel of _number_links() with its final link IDs, optional frame[4] and RG frame."""
+    blob, code, region_key, ids, backs, cross = task[:6]
+    facs: list[HighwayFacility] = task[6] if len(task) > 6 else []
+    voice_map: dict[str, tuple[int, int]] | None = task[7] if len(task) > 7 else None
     pdata: ParcelData = pickle.loads(blob)
     for road, link_id, back in zip(pdata.roads, array("I", ids), backs):
         road.link_id, road.routable = link_id, link_id != 0  # 0: cut off from the network, only drawn
@@ -1625,7 +1708,28 @@ def _encode_l0_parcel(task: tuple[bytes, int, int, bytes, bytes, dict[RoadEnd, i
             road.points = road.points[::-1]
             road.oneway = -road.oneway
             road.limits = road.limits[::-1]
-    return _assemble_parcel(pdata, True, 0, (code,), (region_key,), cross)[0]
+    encoded_mls: list[EncodedMultiLinkInfo] = []
+    if facs or voice_map is not None or any(r.destination or r.destination_ref or r.junction_ref for r in pdata.roads):
+        raw = _assemble_parcel(pdata, True, 0, (code,), (region_key,), cross, encoded_mls_out=encoded_mls)[0]
+    else:
+        raw = _assemble_parcel(pdata, True, 0, (code,), (region_key,), cross)[0]
+
+    hwy_entries: list[HighwayEntry] = []
+    if facs:
+        hwy_entries, hwy_links, _ = match_highway_facilities_to_parcel(pdata, encoded_mls, facs, next_fid=1)
+        if hwy_links:
+            f4 = build_parcel_frame4(hwy_links)
+            try:
+                raw = _assemble_parcel(
+                    pdata, True, 0, (code,), (region_key,), cross, frame4_bytes=f4
+                )[0]
+            except ParcelTooLarge:
+                hwy_entries = []
+
+    sp_stats = HighwayBuildStats()
+    signposts = extract_parcel_signposts(pdata, encoded_mls, voice_map=voice_map, facilities=facs, stats=sp_stats)
+    rg_bytes = build_rg_frame(pdata, signposts, country_code=code) if signposts else b""
+    return raw, hwy_entries, rg_bytes, sp_stats.n_signposts, sp_stats.n_voiced_signposts
 
 
 def _quarter_of(pdata: ParcelData, column: int, row: int) -> ParcelData:
@@ -1781,6 +1885,8 @@ def _assemble_alldata_internal(
     pois: bool = True,
     pool: WorkerPool | None = None,
     tmc: bytes = b"",
+    highway_facilities: Sequence[HighwayFacility] = (),
+    signpost_voice_map: Mapping[str, tuple[int, int]] | None = None,
 ) -> tuple[bytes, BuildStats, list[Level], list[RegionPartition]]:
     """Build ALLDATA.KWI; also return the routing graph (Level 2 first) and the regions for REGION.KWI.
 
@@ -1788,6 +1894,7 @@ def _assemble_alldata_internal(
     """
     pool = pool or WorkerPool(1)
     stats = BuildStats(parcels_by_level={})
+    hwy_stats = HighwayBuildStats()
     l0_parcels = tiled_parcels.get(0, {})
     overall = _overall_parcel_bbox(tiled_parcels, bbox)
     if routing and l0_parcels:
@@ -1795,6 +1902,23 @@ def _assemble_alldata_internal(
     else:
         partitions = [RegionPartition(region_idx=0, parcel_keys=sorted(l0_parcels), bbox=overall)]
         parcel_to_region = {k: 0 for k in l0_parcels}
+
+    # Spatial bucket for highway facilities by L0 parcel (including 1-cell margin for nearby rest areas)
+    facs_by_l0: dict[tuple[int, int], list[HighwayFacility]] = {}
+    if highway_facilities and l0_parcels:
+        l0_spec = LEVEL_BY_ID[0]
+        for fac in highway_facilities:
+            gx = int(math.floor((fac.lon - (-31.625)) / l0_spec.dlon))
+            gy = int(math.floor((fac.lat - 0.0) / l0_spec.dlat))
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    k = (gx + dx, gy + dy)
+                    if k in l0_parcels:
+                        facs_by_l0.setdefault(k, []).append(fac)
+
+    vmap_dict = dict(signpost_voice_map) if signpost_voice_map else None
+    all_hwy_entries: list[HighwayEntry] = []
+    rg_blobs: dict[tuple[int, int, int], bytes] = {}
 
     block_groups: dict[tuple[int, int], list[tuple[tuple[int, int | None], int, int]]] = {}
     all_parcel_blobs: list[tuple[tuple[int, int, int], int, int, tuple[int, int | None], bytes]] = []
@@ -1841,13 +1965,38 @@ def _assemble_alldata_internal(
         encoded: Iterator[tuple[bytes, bool]]
         if level == 0 and numbered.parcels:
 
-            def l0_tasks() -> Iterator[tuple[bytes, int, int, bytes, bytes, dict[RoadEnd, int]]]:
+            def l0_tasks() -> Iterator[tuple]:
                 for key in keys:
                     code, _trimmed, blob, ids, backs, cross = numbered.parcels[key]
-                    yield blob, code, level_bits | regions[key], ids, backs, cross
+                    yield blob, code, level_bits | regions[key], ids, backs, cross, facs_by_l0.get(key, []), vmap_dict
 
             trims = [numbered.parcels[key][1] for key in keys]
-            encoded = zip(pool.map(_encode_l0_parcel, l0_tasks()), trims)
+            l0_results = list(pool.map(_encode_l0_parcel, l0_tasks()))
+            patched_l0: list[tuple[bytes, bool]] = []
+            for key, (raw_p, local_entries, rg_bytes, n_sp, n_vsp), trimmed in zip(keys, l0_results, trims):
+                if local_entries:
+                    fid_offset = len(all_hwy_entries)
+                    raw_p = _patch_frame4_fids(raw_p, fid_offset)
+                    for ent in local_entries:
+                        ent.fid += fid_offset
+                        all_hwy_entries.append(ent)
+                        hwy_stats.n_parcel_links += 1
+                        if ent.kind_code == 0x0140:
+                            hwy_stats.n_exits += 1
+                        elif ent.kind_code == 0x0800:
+                            hwy_stats.n_interchanges += 1
+                        elif ent.fac_mask:
+                            hwy_stats.n_rest_areas += 1
+                        else:
+                            hwy_stats.n_parking += 1
+                if rg_bytes:
+                    rg_blobs[(0, key[0], key[1])] = rg_bytes
+                    hwy_stats.n_rg_frames += 1
+                    hwy_stats.n_signposts += n_sp
+                    hwy_stats.n_voiced_signposts += n_vsp
+                    hwy_stats.rg_bytes += len(rg_bytes)
+                patched_l0.append((raw_p, trimmed))
+            encoded = iter(patched_l0)
         else:
             encoded = iter(encode_map_level(pmap, level, keys, regions, 1))
         parts = 1
@@ -1880,8 +2029,26 @@ def _assemble_alldata_internal(
         placed[key3] = dsa, sz32 = encode_dsa(cur_byte_off), len(pbytes) // LOG_SIZE
         block_groups.setdefault((bsmr_idx, blk_idx), []).append((par_idx, dsa, sz32))
         cur_byte_off += len(pbytes)
+
+    # Place L0 Route Guidance (RG) frames right after parcels (32-byte aligned)
+    rg_placed_by_key: dict[tuple[int, int, int], tuple[int, int]] = {}
+    rg_by_block: dict[tuple[int, int], dict[int, tuple[int, int]]] = {}
+    rg_stream: list[bytes] = []
+    for key3, bsmr_idx, blk_idx, (par_idx, quarter), _pbytes in all_parcel_blobs:
+        if quarter is None and key3 in rg_blobs:
+            rgb = rg_blobs[key3]
+            rdsa, rsz32 = encode_dsa(cur_byte_off), len(rgb) // LOG_SIZE
+            rg_placed_by_key[key3] = (rdsa, rsz32)
+            rg_by_block.setdefault((bsmr_idx, blk_idx), {})[par_idx] = (rdsa, rsz32)
+            rg_stream.append(rgb)
+            cur_byte_off += len(rgb)
+
     for key3, *_place, pbytes in all_parcel_blobs:
-        parcel_stream.append(_with_neighbors(pbytes, key3, placed))
+        p = _with_neighbors(pbytes, key3, placed)
+        if key3 in rg_placed_by_key:
+            p = _with_rg_addr(p, *rg_placed_by_key[key3])
+        parcel_stream.append(p)
+    parcel_stream.extend(rg_stream)
 
     rem = cur_byte_off % SECTOR_SIZE
     if rem:
@@ -1899,13 +2066,21 @@ def _assemble_alldata_internal(
         for (par_idx, quarter), dsa, sz32 in items:
             if quarter is not None:
                 quarters.setdefault(par_idx, []).append((dsa, sz32))  # in the order of the quarters
-        pm_bytes, pm_sz32 = build_parman(par_entries, n_parcels=4096, quarters=quarters)
+        pm_bytes, pm_sz32 = build_parman(
+            par_entries, n_parcels=4096, quarters=quarters, rg_entries=rg_by_block.get((bsmr_idx, blk_idx))
+        )
         active_bmt_slots.setdefault(bsmr_idx, {})[blk_idx] = (cur_sec, pm_sz32)
         parman_stream.extend(pm_bytes)
         cur_sec += len(pm_bytes) // SECTOR_SIZE
 
     pdmdh_bytes = build_pdmdh(active_bmt_slots)
     assert len(pdmdh_bytes) == pdmdh_secs * SECTOR_SIZE
+
+    hwy_db = b""
+    if all_hwy_entries:
+        raw_hwy = build_mhr18_database(all_hwy_entries)
+        hwy_stats.mhr18_bytes = len(raw_hwy)
+        hwy_db = raw_hwy.ljust(align_up(len(raw_hwy), SECTOR_SIZE), b"\x00")
 
     meta_bytes = build_metadata()
     mhr = bytearray(SECTOR_SIZE)
@@ -1918,14 +2093,21 @@ def _assemble_alldata_internal(
     if tmc:  # the record only covers the window that the unit loads at once
         window = encode_dsa(cur_sec * SECTOR_SIZE), WINDOW_BYTES // LOG_SIZE
         struct.pack_into(">IH12s", mhr, MHR_INDEX * 18, *window, b"")
+        cur_sec += len(tmc) // SECTOR_SIZE
+    if hwy_db:
+        hwy_win = encode_dsa(cur_sec * SECTOR_SIZE), HWY_WINDOW_BYTES // LOG_SIZE
+        struct.pack_into(">IH12s", mhr, HWY_MHR_INDEX * 18, *hwy_win, b"")
+        cur_sec += len(hwy_db) // SECTOR_SIZE
     struct.pack_into(">IH12s", mhr, 29 * 18, 2 << 8, 34, b"\x00" * 12)
     if pois:
         struct.pack_into(">IH12s", mhr, 30 * 18, 0, 1, b"PCT2MNG.KWI\x00")
 
     del all_parcel_blobs
-    body = [mhr, meta_bytes, pdmdh_bytes, *parcel_stream, parman_stream, tmc]
+    body = [mhr, meta_bytes, pdmdh_bytes, *parcel_stream, parman_stream, tmc, hwy_db]
     out = b"".join([build_datavol(title=title, bbox=bbox, data_version=content_version(body)), *body])
     stats.alldata_bytes = len(out)
+    if all_hwy_entries or hwy_stats.n_rg_frames:
+        stats.highway_stats = hwy_stats
     return out, stats, hierarchy, partitions
 
 
@@ -1971,11 +2153,16 @@ def build_kiwi_disc_files(
     enable_tmc: bool = True,
     tmc_lcl_path: str | Path | None = None,
     address_search: bool = True,
+    enable_highway_mode: bool = True,
+    signpost_voice_map: Mapping[str, tuple[int, int]] | None = None,
 ) -> tuple[bytes, dict[str, bytes], BuildStats]:
     """Build ALLDATA.KWI plus routing/index/VERPARA sidecar files (REGION.KWI, INDEXDAT.KWI, IDX/*.IDX, VERPARA.KWI).
 
     ``enable_tmc`` adds the texts and places for RDS-TMC messages, from the tags of ``dataset`` and from the location
     code list ``tmc_lcl_path``, see read_location_list().
+    ``enable_highway_mode`` emits ``mhr[18]`` and L0 ``frame[4]`` for Highway Mode splitscreen (exits, rest areas,
+    parking, minute timers) plus L0 ``RG`` signpost frames (with optional spoken destination pointers from
+    ``signpost_voice_map``).
     """
     overall_bbox = _overall_parcel_bbox(tiled_parcels, bbox)
     countries = map_countries(dataset, overall_bbox, country)
@@ -1983,6 +2170,7 @@ def build_kiwi_disc_files(
     if enable_tmc:
         listed = read_location_list(tmc_lcl_path) if tmc_lcl_path else []
         tmc, tmc_stats = build_tmc_database(dataset, listed)
+    hwy_facs = dataset.highway_facilities if (enable_highway_mode and dataset is not None) else ()
     alldata, stats, hierarchy, partitions = _assemble_alldata_internal(
         tiled_parcels,
         title=title,
@@ -1992,13 +2180,20 @@ def build_kiwi_disc_files(
         pois=pois,
         pool=pool,
         tmc=tmc,
+        highway_facilities=hwy_facs,
+        signpost_voice_map=signpost_voice_map,
     )
     stats.tmc_stats = tmc_stats
     extra_files: dict[str, bytes] = {}
     if routing:
         extra_files["SPW.CFG"] = build_spw_cfg([COUNTRIES[iso].code for iso in countries])
     if pois:
-        extra_files["VERPARA.KWI"] = build_verpara_kwi()
+        custom_icons = (
+            {s.ctgy: s.icon for s in getattr(dataset, "custom_poi_sets", ())}
+            if dataset is not None
+            else {}
+        )
+        extra_files["VERPARA.KWI"] = build_verpara_kwi(custom_icons=custom_icons or None)
         extra_files["PCT2MNG.KWI"] = _add_maneuver_files(build_pct2mng_kwi())
         extra_files["EXPCTVGA.KWI"] = build_expctvga_kwi()
         extra_files["PCTVGA.KWI"] = build_pctvga_kwi()

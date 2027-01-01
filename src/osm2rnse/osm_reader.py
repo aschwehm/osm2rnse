@@ -66,6 +66,9 @@ class RoadFeature:
     routable: bool = True  # False: drawn, but closed to cars
     limits: tuple[int, int] = (0, 0)  # signposted km/h along and against coords, see road_limits()
     in_junction: bool = False  # short piece inside a junction, see junction_links()
+    destination: str | None = None  # motorway/trunk signpost destination city/place names
+    destination_ref: str | None = None  # signpost road number(s), e.g. "A 60" / "B 9"
+    junction_ref: str | None = None  # exit number from junction:ref tag if present
 
 
 @dataclass(slots=True)
@@ -135,6 +138,20 @@ class TmcLocation:
     urban: bool = False
 
 
+@dataclass(slots=True)
+class HighwayFacility:
+    """One motorway facility for RNS-E Highway Mode splitscreen (exits, rest areas, parking, interchanges)."""
+
+    lon: float
+    lat: float
+    kind: str  # "exit", "interchange", "services", "rest_area", "parking"
+    ref: str | None = None  # exit number, e.g. "39", "48", "13"
+    name: str | None = None
+    has_restaurant: bool = False
+    has_fuel: bool = False
+    has_toilets: bool = False
+
+
 @dataclass
 class OsmDataset:
     roads: list[RoadFeature] = field(default_factory=list)
@@ -146,6 +163,7 @@ class OsmDataset:
     barriers: list[tuple[float, float]] = field(default_factory=list)  # points that no car can pass
     tmc: list[TmcLocation] = field(default_factory=list)  # a code may occur more than once
     city_areas: list[PolygonFeature] = field(default_factory=list)  # municipal areas named like a city or town
+    highway_facilities: list[HighwayFacility] = field(default_factory=list)
     bbox: BBox | None = None
 
 
@@ -1143,6 +1161,10 @@ _NODE_KV_KEYS = (
     "phone",
     "contact:phone",
     "barrier",
+    "highway",
+    "ref",
+    "exit_to",
+    "toilets",
 )
 
 
@@ -1368,12 +1390,13 @@ def _scan_blob(task: tuple[str, int, int, BBox | None]) -> tuple[Any, ...]:
     addresses: list[tuple] = []
     pois: list[tuple] = []
     barriers: list[tuple[float, float]] = []
+    hw_facilities: list[tuple] = []
     if kinds & {1, 2}:
         keys = {sid: k for sid, k in enumerate(st) if k in _NODE_KV_KEYS or _POI_TAG_RE.match(k)}
         has_tmc = b"TMC:cid_" in bytes(st_mv or b"")
         if has_tmc:
             keys.update((sid, k) for sid, k in enumerate(st) if k in ("highway", "ref") or k.startswith("TMC:cid_"))
-        poi_keys = {"place", "addr:housenumber", "amenity", "tourism", "railway", "shop", "barrier"}
+        poi_keys = {"place", "addr:housenumber", "amenity", "tourism", "railway", "shop", "barrier", "highway"}
         want_tags = has_tmc or not poi_keys.isdisjoint(st)
         if bbox is not None:
             pad = 0.05
@@ -1426,8 +1449,27 @@ def _scan_blob(task: tuple[str, int, int, BBox | None]) -> tuple[Any, ...]:
                 if (poi := _classify_poi(tags)) is not None:
                     ctgy, pname, address, phone = poi
                     pois.append((lon, lat, pname, ctgy, address, phone))
+                nhw = tags.get("highway")
+                if nhw == "motorway_junction":
+                    jref = (tags.get("ref") or "").strip() or None
+                    jname = (tags.get("name") or "").strip() or None
+                    jkind = "exit" if jref else "interchange"
+                    hw_facilities.append((lon, lat, jkind, jref, jname, False, False, False))
+                elif nhw in ("services", "rest_area"):
+                    hw_facilities.append(
+                        (
+                            lon,
+                            lat,
+                            nhw,
+                            None,
+                            (tags.get("name") or "").strip() or None,
+                            nhw == "services",
+                            nhw == "services",
+                            _parse_bool_tag(tags.get("toilets")),
+                        )
+                    )
         id_range = (min(lo), max(hi)) if lo else None
-    return id_range, 3 in kinds, near.tobytes(), places, addresses, pois, barriers, relations, tmc_nodes, tmc_relations
+    return id_range, 3 in kinds, near.tobytes(), places, addresses, pois, barriers, relations, tmc_nodes, tmc_relations, hw_facilities
 
 
 def _contains(ids: Any, value: int) -> bool:
@@ -1454,6 +1496,7 @@ def _scan_ways(
     polygons: list[tuple] = []
     addresses: list[tuple] = []
     pois: list[tuple] = []
+    hw_facilities: list[tuple] = []
     rel_ways: list[tuple[int, bytes, bool]] = []
     needed: set[int] = set()
     for grp in groups:
@@ -1486,10 +1529,18 @@ def _scan_ways(
             tags = {st[k]: st[v] for k, v in zip(keys, vals) if k < len(st) and v < len(st)}
             tmc_ways.extend((loc, refs[len(refs) // 2]) for loc in parse_tmc_tags(tags) if loc.kind == "P")
             name = tags.get("name")
-            before = len(roads) + len(bg_lines) + len(polygons) + len(addresses) + len(pois)
+            before = len(roads) + len(bg_lines) + len(polygons) + len(addresses) + len(pois) + len(hw_facilities)
             hw = tags.get("highway")
             if hw in SUPPORTED_HIGHWAYS and len(refs) >= 2 and (use := road_use(tags, hw)) is not None:
                 oneway = road_oneway(tags, hw)
+                dest = (
+                    tags.get("destination")
+                    or (tags.get("destination:backward") if oneway == -1 else tags.get("destination:forward"))
+                    or tags.get("exit_to")
+                )
+                dest_ref = tags.get("destination:ref") or (
+                    tags.get("destination:ref:backward") if oneway == -1 else tags.get("destination:ref:forward")
+                )
                 roads.append(
                     (
                         raw,
@@ -1503,6 +1554,22 @@ def _scan_ways(
                         tags.get("junction") in _ROUNDABOUT,
                         use,
                         road_limits(tags, oneway),
+                        False,
+                        dest,
+                        dest_ref,
+                        tags.get("junction:ref"),
+                    )
+                )
+            elif hw in ("services", "rest_area") and len(refs) >= 3:
+                hw_facilities.append(
+                    (
+                        raw,
+                        hw,
+                        None,
+                        name,
+                        hw == "services",
+                        hw == "services",
+                        _parse_bool_tag(tags.get("toilets")),
                     )
                 )
             if (bg_kind := _classify_bg_line(tags)) and len(refs) >= 2:
@@ -1519,9 +1586,9 @@ def _scan_ways(
                 if (poi := _classify_poi(tags)) is not None:
                     ctgy, pname, address, phone = poi
                     pois.append((raw, pname, ctgy, address, phone))
-            if len(roads) + len(bg_lines) + len(polygons) + len(addresses) + len(pois) > before:
+            if len(roads) + len(bg_lines) + len(polygons) + len(addresses) + len(pois) + len(hw_facilities) > before:
                 needed.update(refs)
-    features = marshal.dumps((roads, bg_lines, polygons, addresses, pois))
+    features = marshal.dumps((roads, bg_lines, polygons, addresses, pois, hw_facilities))
     return features, array("q", sorted(needed)).tobytes(), rel_ways, tmc_ways
 
 
@@ -1583,7 +1650,7 @@ def _resolve_ways(task: tuple[bytes, NodeTable, BBox | None]) -> bytes:
     """Replace the node IDs in the features of _scan_ways by coordinates and drop what lies outside the bbox."""
     raw, table, bbox = task
     resolve = _resolver(table)
-    roads, bg_lines, polygons, addresses, pois = marshal.loads(raw)
+    roads, bg_lines, polygons, addresses, pois, hw_facilities = marshal.loads(raw)
 
     def lines(items: list[tuple]) -> list[tuple]:
         out = []
@@ -1603,7 +1670,7 @@ def _resolve_ways(task: tuple[bytes, NodeTable, BBox | None]) -> bytes:
                     out.append((lon, lat, *rest))
         return out
 
-    return marshal.dumps((lines(roads), lines(bg_lines), lines(polygons), centres(addresses), centres(pois)))
+    return marshal.dumps((lines(roads), lines(bg_lines), lines(polygons), centres(addresses), centres(pois), centres(hw_facilities)))
 
 
 def _resolve_relations(task: tuple[list[tuple[str, str | None, list[bytes]]], NodeTable, BBox | None]) -> list[tuple]:
@@ -1659,7 +1726,7 @@ def read_pbf(path: Path, bbox: BBox | None = None, pool: WorkerPool | None = Non
     tmc_relations: list[tuple[TmcLocation, list[int], list[int]]] = []
     scans = pool.map(_scan_blob, ((file, offset, size, bbox) for offset, size in data_blobs))
     for (offset, size), scan in zip(data_blobs, scans):
-        id_range, has_ways, near_raw, places, addresses, pois, barriers, rels, tmc_points, tmc_rels = scan
+        id_range, has_ways, near_raw, places, addresses, pois, barriers, rels, tmc_points, tmc_rels, hw_facs = scan
         if id_range:
             node_blobs.append((offset, size, *id_range))
         if has_ways:
@@ -1669,6 +1736,7 @@ def read_pbf(path: Path, bbox: BBox | None = None, pool: WorkerPool | None = Non
         add_addresses(addresses)
         ds.pois.extend(PoiFeature(*p) for p in pois)
         ds.barriers.extend(barriers)
+        ds.highway_facilities.extend(HighwayFacility(*h) for h in hw_facs)
         relations.extend(rels)
         tmc_relations.extend(tmc_rels)
         for nid, loc in tmc_points:
@@ -1754,7 +1822,7 @@ def read_pbf(path: Path, bbox: BBox | None = None, pool: WorkerPool | None = Non
             del node_ids, lons, lats
         features.reverse()
         for raw in pool.map(_resolve_ways, ((features.pop(), table, bbox) for _ in range(len(features)))):
-            roads, bg_lines, polygons, addresses, pois = marshal.loads(raw)
+            roads, bg_lines, polygons, addresses, pois, hw_facs = marshal.loads(raw)
             for pts, highway, name, ref, *rest in roads:
                 ds.roads.append(RoadFeature(LonLatArray(pts), _same(highway), _same(name), _same(ref), *rest))  # type: ignore[arg-type]
             for pts, kind, name in bg_lines:
@@ -1763,14 +1831,105 @@ def read_pbf(path: Path, bbox: BBox | None = None, pool: WorkerPool | None = Non
                 add_polygon(kind, name, [pts])
             add_addresses(addresses)
             ds.pois.extend(PoiFeature(*p) for p in pois)
+            ds.highway_facilities.extend(HighwayFacility(*h) for h in hw_facs)
         for resolved in pool.map(_resolve_relations, ((group, table, bbox) for group in chunked(shapes, 100))):
             for kind, name, rings in resolved:
                 add_polygon(kind, name, rings)
     finally:
         pool.free_shared()
 
+    _enrich_highway_facilities(ds)
     ds.bbox = bbox if bbox else (header_bbox if header_bbox else _compute_dataset_bbox(ds))
     return ds
+
+
+def _enrich_highway_facilities(ds: OsmDataset) -> None:
+    """Deduplicate rest areas/services, enrich with nearby fuel/restaurant POIs, and add motorway parking."""
+    mway_pts: list[tuple[float, float]] = []
+    for road in ds.roads:
+        if road.highway == "motorway":
+            pts = list(road.coords)
+            for i in range(0, len(pts), max(1, len(pts) // 8)):
+                mway_pts.append(pts[i])
+            if pts:
+                mway_pts.append(pts[-1])
+    if not mway_pts and not ds.highway_facilities:
+        return
+
+    cell = 0.005  # ~550 m latitude
+    poi_grid: dict[tuple[int, int], list[PoiFeature]] = {}
+    for poi in ds.pois:
+        if poi.ctgy in (0x1080, 0x3200):
+            poi_grid.setdefault((int(poi.lon / cell), int(poi.lat / cell)), []).append(poi)
+
+    def near_m(lon1: float, lat1: float, lon2: float, lat2: float) -> float:
+        cos_l = math.cos(math.radians(0.5 * (lat1 + lat2)))
+        return math.hypot((lon2 - lon1) * 111_320.0 * cos_l, (lat2 - lat1) * 111_320.0)
+
+    deduped: list[HighwayFacility] = []
+    rest_grid: dict[tuple[int, int], list[HighwayFacility]] = {}
+    for fac in ds.highway_facilities:
+        if fac.kind in ("services", "rest_area"):
+            gx, gy = int(fac.lon / cell), int(fac.lat / cell)
+            dup = None
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for other in rest_grid.get((gx + dx, gy + dy), ()):
+                        if near_m(fac.lon, fac.lat, other.lon, other.lat) <= 250.0:
+                            dup = other
+                            break
+                    if dup:
+                        break
+            if dup is not None:
+                dup.has_restaurant = dup.has_restaurant or fac.has_restaurant
+                dup.has_fuel = dup.has_fuel or fac.has_fuel
+                dup.has_toilets = dup.has_toilets or fac.has_toilets
+                if not dup.name and fac.name:
+                    dup.name = fac.name
+                continue
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for poi in poi_grid.get((gx + dx, gy + dy), ()):
+                        if near_m(fac.lon, fac.lat, poi.lon, poi.lat) <= 350.0:
+                            if poi.ctgy == 0x1080:
+                                fac.has_restaurant = True
+                            elif poi.ctgy == 0x3200:
+                                fac.has_fuel = True
+            rest_grid.setdefault((gx, gy), []).append(fac)
+        deduped.append(fac)
+
+    # Also add motorway-adjacent parking POIs not already covered by a rest area / services
+    if mway_pts:
+        mgrid: dict[tuple[int, int], list[tuple[float, float]]] = {}
+        for mlon, mlat in mway_pts:
+            mgrid.setdefault((int(mlon / cell), int(mlat / cell)), []).append((mlon, mlat))
+        for poi in ds.pois:
+            if poi.ctgy != 0x3100:
+                continue
+            gx, gy = int(poi.lon / cell), int(poi.lat / cell)
+            near_mway = False
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for mlon, mlat in mgrid.get((gx + dx, gy + dy), ()):
+                        if near_m(poi.lon, poi.lat, mlon, mlat) <= 140.0:
+                            near_mway = True
+                            break
+                    if near_mway:
+                        break
+            if not near_mway:
+                continue
+            covered = any(
+                near_m(poi.lon, poi.lat, other.lon, other.lat) <= 300.0
+                for dx in (-1, 0, 1)
+                for dy in (-1, 0, 1)
+                for other in rest_grid.get((gx + dx, gy + dy), ())
+            )
+            if not covered:
+                pfac = HighwayFacility(poi.lon, poi.lat, "parking", None, poi.name)
+                rest_grid.setdefault((gx, gy), []).append(pfac)
+                deduped.append(pfac)
+
+    ds.highway_facilities = deduped
 
 
 def _point_key(lon: float, lat: float) -> int:

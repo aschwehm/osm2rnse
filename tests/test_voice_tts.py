@@ -87,10 +87,10 @@ def test_normalize_text(text: str, lang: str, expected: str) -> None:
 
 def test_phrase_presets() -> None:
     core = vt.select_phrases("core", "de")
-    assert 100 <= len(core) <= 140
-    for key in (0x140001, 0x151001, 0x164001, 0x181000, 0x1C20AB):
+    assert 240 <= len(core) <= 300
+    for key in (0x140001, 0x151001, 0x164001, 0x181000, 0x193000, 0x19403C, 0x1C2098, 0x1C20AB):
         assert key in core
-    assert 0x163064 not in core and 0x194000 not in core
+    assert 0x163064 not in core and 0x1B0201 not in core
     assert len(vt.select_phrases("full", "en")) == 597
 
 

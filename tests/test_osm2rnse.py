@@ -571,10 +571,10 @@ def test_4a_routable_multilink_addl6_country_and_density_guard() -> None:
     assert base_lid == 0x00010001
     assert span == len(rlinks) - 1
 
-    # Major road class lattr in DC[10]
+    # Major road class lattr in DC[10] (bit 0x0400 set for main rtype<=2 MultiLinks carrying Highway/RG data)
     dc10_off_w, _ = struct.unpack_from(">HH", rframe, 8 + 10 * 4)
     ml0_off = dc10_off_w * 2 + 2
-    assert struct.unpack_from(">H", rframe, ml0_off + 14)[0] == ((1 << 12) | 0x08D0)
+    assert struct.unpack_from(">H", rframe, ml0_off + 14)[0] == ((1 << 12) | 0x0CD0)
 
     # Density guard must only emit links from final accepted pass
     many_roads = [
