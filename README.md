@@ -2,7 +2,7 @@
 
 [English](README.md) | [Deutsch](README.de.md)
 
-![Version 0.0.9a (Alpha)](https://img.shields.io/badge/version-0.0.9a%20(Alpha)-red)
+![Version 0.1.0](https://img.shields.io/badge/version-0.1.0-blue)
 [![CI](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml)
 [![Release](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
@@ -36,16 +36,16 @@ On-screen menus and controls belong to that firmware and its rights holders.*
 > `v0.0.3b` passed a **live real-car road test on an Audi RNS-E 193** (`pcbbc 0310` firmware, SD Slot 2 `0x96`):
 > 2D/3D maps, search, routing, roundabout exit announcements, one-way icons, 3–4 s rerouting, clean zoomed-out
 > overview labels, and **spoken `VOICEDAT.KWI` voice guidance over car speakers** all worked.
-> **`v0.0.9a` (Alpha)** brings two headline RNS-E 193 features requested from real-car testing:
-> **Highway Mode splitscreen** (`ALLDATA.KWI` `mhr[18]` + L0 `frame[4]`: upcoming motorway exits with exit
-> numbers, parking `P`, rest areas, fuel & restaurants, and live **`Xmin` ETA timers** along the motorway)
-> plus **spoken motorway numbers & Route Guidance signposts** (`A60`, `0x1C2098` "Richtung", Piper/Qwen3
-> signpost destination clips in `VOICEDAT.KWI` + L0 `RG` frames), AND **Custom POIs with custom coloured
-> icons** (import `.csv`, `.gpx`, or `.geojson` with 14 built-in coloured circle/glyph presets or your own
-> `.png`/`.bmp` icon quantized into `VERPARA.KWI`, selectable in *Sonderziele* and rendered directly on the
-> 2D/3D map alongside a fix that restores all built-in map POI icons too!).
-> Built on top of `v0.0.8a` (Europe-wide district-under-city search, left/right arrival announcements, clean
-> motorway ramps), 5-platform apps, Geofabrik downloads, SD Partition 2 updates, and clean-room RDS-TMC.
+> **`v0.1.0`** completes the first full feature milestone driven by real-car Audi RNS-E 193 road testing —
+> adding **clean-room SDS (Speech Dialogue System) spelling lists (`/SDS/SML/`)** so spoken commands like
+> *"Zielort eingeben"* and *"Straße eingeben"* load the unit's flash-resident letter-by-letter speller cleanly
+> instead of aborting with *"Abbruch"* (`SMLFILE.CSV`, per-country `CT_<PLATE>.SML`, and prebuilt large-city
+> `ST_*.SML`, uncompressed, zero proprietary acoustic models).
+> Built on top of **Highway Mode splitscreen** (upcoming exits with numbers, `P` parking, rest/service areas,
+> live `Xmin` timers, spoken motorway refs & `RG` signposts), **Custom POIs with custom coloured icons**
+> (`.csv`/`.gpx`/`.geojson` + 14 presets or `.png`/`.bmp` quantized into `VERPARA.KWI`), **Europe-wide
+> district-under-city search**, **left/right house-number arrival announcements**, **5-platform standalone
+> apps**, **Geofabrik downloads**, **non-destructive SD Partition 2 updates**, and **clean-room RDS-TMC**.
 > Use at your own risk and do **not** modify the unit's firmware.
 
 If you own an RNS-E 193 and want to try a disc, please
@@ -77,6 +77,7 @@ Failures are as useful as successes. Read [hardware testing](docs/HARDWARE_TESTI
 | Yellow and blue road shields (`VERPARA`), turn & roundabout boxes (`EXPCTVGA` / `PCTVGA`), and on-screen speed-limit signs (`SPW.CFG` + MultiLink limits) | ✅ |
 | Live driving map-matching, junction zoom, continuation-aware maneuvers, and Level 0/2/4/6/8 multi-region routing (`maxspeed`, one-way, roundabouts, car access filtering) | ✅ |
 | Search: city, street, house number (incl. left/right side-of-street arrival announcements), intersection (Europe-wide district-to-parent-city indexing, OEM `ZONESEL` IDs, umlauts/accents in `LISTE`, `SRAL` city disambiguation) | ✅ |
+| Clean-room SDS speech spelling lists (`/SDS/SML/SMLFILE.CSV`, `CT_<PLATE>.SML`, large-city `ST_*.SML`, uncompressed; boot-time load by firmware `0x0200fc76` verified in emulator) | ✅ |
 | Highway Mode splitscreen (`mhr[18]` + L0 `frame[4]`): upcoming motorway exits with numbers, `P` parking, rest/service areas, fuel & restaurants, live `Xmin` timers, plus L0 `RG` motorway signposts & spoken motorway refs (`A60` etc.) | ✅ |
 | Quality-filtered built-in POIs + **Custom POIs with custom coloured icons** (`.csv`/`.gpx`/`.geojson` + 14 coloured circle/glyph presets or `.png`/`.bmp` upload quantized into `VERPARA.KWI`, rendered on 2D/3D map & searchable in *Sonderziele*) | ✅ |
 | 8 European countries: DE/AT/CH/LI verified; FR/NL/BE/LU codes derived | ✅ |
@@ -89,6 +90,7 @@ Failures are as useful as successes. Read [hardware testing](docs/HARDWARE_TESTI
 
 | Not yet / untested | |
 |---|---|
+| Real-car SDS voice dialogue test (`"Zielort eingeben"` / `"Straße eingeben"`) & real-car Highway Mode `RG` signpost destination-city clip playback | 🚧 |
 | Physical DVD-R / DVD+R burn test & stock firmware test | 🚧 |
 | TMC map overlay ("Show on map") & dynamic traffic detours (parcel frame 3 documented in `docs/formats/TMC.md`, planned next) + live car FM RDS-TMC reception test | 🚧 |
 | Physical SD card raw-device `--update-sd` tests on Windows & macOS (verified on `.img` + mocked device enumeration) | 🚧 |
@@ -117,6 +119,7 @@ Byte layouts of every file, starting at the [format overview](docs/formats/READM
 [REGION.KWI](docs/formats/REGION_KWI.md) ·
 [Address and intersection search](docs/formats/ADDRESS_AND_INTERSECTION_IDX.md) ·
 [POI search](docs/formats/POI_IDX.md) ·
+[SDS speech spelling](docs/formats/SDS.md) ·
 [VERPARA and road shields](docs/formats/VERPARA_AND_SHIELDS.md)
 
 ## AI development disclaimer

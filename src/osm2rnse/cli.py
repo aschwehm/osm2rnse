@@ -112,6 +112,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Disable the clean-room RDS-TMC traffic database in ALLDATA.KWI",
     )
     parser.add_argument(
+        "--no-sds",
+        action="store_true",
+        help="Disable clean-room SDS speech spelling lists (/SDS/SML/)",
+    )
+    parser.add_argument(
         "--tmc-lcl",
         type=Path,
         default=None,
@@ -151,7 +156,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--compress",
         action="store_true",
-        help="Enable 05.CMP EXPBPE block compression for ALLDATA.KWI, REGION.KWI, INDEXDAT.KWI, and IDX/*.IDX",
+        help="Enable 05.CMP EXPBPE block compression for ALLDATA.KWI, REGION.KWI, INDEXDAT.KWI, VOICEDAT.KWI, and IDX/*.IDX",
     )
     parser.add_argument(
         "--iso-backend",
@@ -438,6 +443,7 @@ def _build(
     routing = not args.no_routing
     pois = not args.no_pois
     enable_tmc = not args.no_tmc
+    enable_sds = not args.no_sds
     tiled = tile_dataset(dataset, split_junctions=routing, pool=pool)
     dataset.bg_lines, dataset.polygons = [], []  # the parcels have their own copies
     t2 = time.perf_counter()
@@ -464,6 +470,7 @@ def _build(
         pool=pool,
         enable_tmc=enable_tmc,
         tmc_lcl_path=args.tmc_lcl,
+        enable_sds=enable_sds,
         signpost_voice_map=signpost_voice_map,
     )
     t3 = time.perf_counter()
@@ -492,6 +499,13 @@ def _build(
                 f", highway={hwy_total} facilities ({hs.n_exits} exits, "
                 f"{hs.n_rest_areas} rest, {hs.n_parking} park), {hs.n_signposts} signposts"
             )
+    if stats.sds_stats is not None:
+        ss = stats.sds_stats
+        reg_info += (
+            f", sds={ss.countries} ctry/{ss.cities} cities"
+            + (f"/{ss.street_files} st-lists" if ss.street_files else "")
+            + f" ({ss.total_bytes:,} B)"
+        )
     print(
         f"[3/4] Built KIWI binaries in {t3 - t2:.2f}s: "
         f"ALLDATA.KWI={stats.alldata_bytes:,} B across {stats.total_parcels} parcels "

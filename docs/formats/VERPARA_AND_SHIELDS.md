@@ -73,7 +73,7 @@ Offsets count words from the start of the table.
 | `0x1003` | u16 |
 | `width << 8 \| height` | u16 |
 | `palette << 8 \| palette` | u16 |
-| Shields only: text colour index, `0xFFFF`, text box `14, 11, width, 24` | 6 × u16 |
+| Shields only: text colour index, `0xFFFF`, text box `14, 11, width - 32, 24` (`52` for 84 px, `80` for 112 px) | 6 × u16 |
 | Pixel data offset, length | 2 × u32 |
 | Sprite count `n`, `n` codes | u16 |
 | Marker: `2` icon, `3` shield | u16 |

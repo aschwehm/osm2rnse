@@ -17,6 +17,7 @@ so you can read the table and then jump to working code in [`src/osm2rnse`](../.
 | [POI search](POI_IDX.md) | `ARGSR`, `ARSSR`, `POIDT`, `POISR`, `ZNPOISRC` | `poi_writer.py` |
 | [Road shields and icons](VERPARA_AND_SHIELDS.md) | `VERPARA.KWI`, `PCT2MNG.KWI` | `verpara_writer.py` |
 | [Spoken guidance](VOICEDAT_KWI.md) | `VOICEDAT.KWI`: phrase table and ADPCM clips | `voice_writer.py`, `voice_phrases.py` |
+| [SDS speech spelling](SDS.md) | `/SDS/SML/SMLFILE.CSV`, `CT_*.SML`, `ST_*.SML` | `sds_writer.py` |
 
 ## How much to trust a field
 
@@ -26,8 +27,11 @@ so you can read the table and then jump to working code in [`src/osm2rnse`](../.
 | **Inferred** | Copied from reference media or derived by analogy; the effect of the value is not proven |
 | **Partial** | The structure works, but some values or ranges are unexplored |
 
-Nothing here has been tested on a physical unit yet. Fields without a mark belong to a structure that loads
-and works in the emulator as a whole; that does not prove the meaning of every single byte.
+Core map, routing, address search, POI, spoken `VOICEDAT.KWI` guidance, and `0x96` SD image formats have been
+road-tested on a physical Audi RNS-E 193 (`pcbbc 0310`); physical DVD-R burns, stock firmware, live FM TMC
+reception, live SDS voice dialogue, and Highway Mode RG signpost city-clip playback remain pending real-car
+verification. Fields without a mark belong to a structure that loads and works in the emulator as a whole;
+that does not prove the meaning of every single byte.
 
 ## Common primitives
 

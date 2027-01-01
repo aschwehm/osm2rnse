@@ -25,8 +25,10 @@ Read [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`docs/formats/README.md`](docs/fo
 | `src/osm2rnse/kiwi_writer.py` | `ALLDATA.KWI` builder (sector 0 `DATA VERSION`, MultiLinks, `conn_info` rings, continuation & speed-limit trailers, dense-parcel thinning, `SPW.CFG`, `EXPCTVGA`/`PCTVGA` maneuver symbols) |
 | `src/osm2rnse/region_writer.py` | `REGION.KWI` hierarchical routing graph (L2/L4/L6/L8), strong connectivity, one-way reachability, rounded coordinate nudging |
 | `src/osm2rnse/index_writer.py` | `INDEXDAT.KWI` & `IDX/*.IDX` (city/street/house-number/intersection search, dual ASCII+Latin-1 `LISTE` records, `SRAL` city lists, metric snapping) |
-| `src/osm2rnse/poi_writer.py` | `POISR`/`POIDT`/`ARSSR` POI indexes and city list (`POISR` also backs the `"Ort/PLZ"` city speller) |
-| `src/osm2rnse/verpara_writer.py` | `VERPARA.KWI` road shields / POI icons and `PCT2MNG.KWI` management table |
+| `src/osm2rnse/poi_writer.py`, `custom_pois.py` | `POISR`/`POIDT`/`ARSSR` POI indexes, city list (`POISR` backs `"Ort/PLZ"`), and custom CSV/GPX/GeoJSON POI & PNG/BMP icon importer |
+| `src/osm2rnse/highway_writer.py` | Highway Mode splitscreen (`mhr[18]`, L0 `frame[4]`) and L0 Route Guidance (`RG`) signpost frames |
+| `src/osm2rnse/sds_writer.py` | Clean-room SDS speech spelling lists (`/SDS/SML/SMLFILE.CSV`, `CT_<PLATE>.SML`, large-city `ST_*.SML`, uncompressed) |
+| `src/osm2rnse/verpara_writer.py` | `VERPARA.KWI` road shields, built-in & quantized custom POI icons (palette slots `6..255`), and `PCT2MNG.KWI` |
 | `src/osm2rnse/compress_bpe.py` | Pure-Python `EXPBPE` / `BCMP` block compressor and `05.CMP` table |
 | `src/osm2rnse/voice_writer.py`, `voice_tts.py`, `voice_phrases.py` | `VOICEDAT.KWI` spoken guidance synthesis (WAV folder, Piper CPU, Qwen3-TTS) |
 | `src/osm2rnse/tmc_writer.py` | Clean-room RDS-TMC database (`ALLDATA.KWI` record `27`, `0xaf50`) from OSM `TMC:*` tags and optional ISO 14819-3 location lists |
@@ -47,7 +49,7 @@ Breaking any of these causes real-hardware crashes, silent routing failures, or 
 ### Disc, ISO & SD Layout (`docs/formats/DISC_AND_SD_LAYOUT.md`, `05_CMP.md`)
 - **ISO 9660 Level 1 only** — never emit Rock Ridge or Joliet (`xorriso` requires `--norock -iso-level 1`).
 - **`05.CMP` LBA ordering:** In compressed builds, `05.CMP` must sit at the **lowest LBA** (before every compressed file); `PAD.BIN` sits at the highest LBA.
-- **`SPW.CFG`, `PCT2MNG.KWI`, `EXPCTVGA.KWI`, `PCTVGA.KWI`, `VERPARA.KWI`** stay **uncompressed** alongside `05.CMP`.
+- **`SPW.CFG`, `PCT2MNG.KWI`, `EXPCTVGA.KWI`, `PCTVGA.KWI`, `VERPARA.KWI`, and `/SDS/SML/*`** stay **uncompressed** alongside `05.CMP`.
 - **DVD threshold vs `--sd-fit-data`:** Optical drives / emulators require `> 450,000` sectors (~879 MiB via `PAD.BIN`) to detect a DVD; `--sd-fit-data` omits `PAD.BIN` for SD Partition 2 (`0x96`) only.
 - **MBR disk signature:** Write a deterministic non-zero 32-bit disk ID at MBR offset `0x1B8` so Windows does not collide multiple SD images.
 - **Non-destructive SD Partition 2 updater (`sd_updater.py`):** Never bypass removable-device checks, never write any byte below `part2_start_lba * 512` except MBR bytes `462..478` (last, after `fsync`), verify card MBR fingerprint against swap, and perform full SHA-256 read-back across the whole ISO range.

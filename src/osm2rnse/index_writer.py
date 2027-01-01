@@ -1809,6 +1809,7 @@ def build_address_index_files(
     dataset: OsmDataset,
     countries: tuple[str, ...],
     links=(),
+    sds_collector: dict[str, tuple[list[bytes], dict[bytes, list[bytes]]]] | None = None,
 ) -> tuple[dict[str, bytes], AddressIndexStats]:
     """Build ZNSADSRC.IDX, ZNPOISRC.IDX, ZNITSSRC.IDX, FMCDT001.IDX, and SADSR/ITSSR/ITSDTnnn.IDX per country."""
     stats = AddressIndexStats(zones=len(countries), sadsr_bytes={}, szcd=COUNTRIES[countries[0]].zone)
@@ -1824,6 +1825,13 @@ def build_address_index_files(
         cities = [(i, *c[1:]) for i, c in enumerate(cities)]
         finder = CityFinder(cities, part)
         streets = collect_streets(part, finder)
+        if sds_collector is not None:
+            city_st_map: dict[bytes, list[bytes]] = {}
+            for c in cities:
+                st_entries = streets[1].get(c[0])
+                if st_entries:
+                    city_st_map.setdefault(c[2], []).extend(disp for _kych, disp in st_entries)
+            sds_collector[iso] = ([c[2] for c in cities], city_st_map)
         sadsr_path = f"IDX\\SADSR{zone:03d}.IDX"
         sadsr_bytes, n_cities, n_streets, n_links, n_hn_ranges, _names = build_sadsr_idx(
             part, rel_path=sadsr_path, country_code=code, links=part_links, cities=cities, streets=streets, finder=finder

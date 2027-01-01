@@ -177,4 +177,5 @@ Starts with `u16 0x0004, u16 0x0001, u16 0x0004, u16 n_unique_items`, followed b
       (via standard phrase IDs) rather than invoking direct DSA playback (`0x0F000000` / `0x1c19b74`) for the
       `RG` frame's Piper destination city clip (`MAINZ`); additionally, the 193 emulator does not yet model
       the second SSI channel (`0xff985000`, IRQ `0xcc0`) used by `VOT0` for 18.9 kHz voice PCM output, so
-      real-car playback verification remains for hardware testing.
+      real-car playback verification of `RG` signpost destination-city clips remains for hardware testing
+      (standard `VOICEDAT.KWI` turn-by-turn guidance has already passed in-car testing).

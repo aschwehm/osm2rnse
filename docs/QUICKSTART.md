@@ -97,15 +97,21 @@ On Windows use `.venv\Scripts\osm2rnse`.
 .venv/bin/osm2rnse region.osm.pbf -o out/bk.iso --no-tmc
 
 # 6) Custom POIs with custom coloured icons (.csv / .gpx / .geojson + preset or .png / .bmp)
+#    CSV columns: name,lat,lon[,category][,phone][,street] | GPX: <wpt> | GeoJSON: Point FeatureCollection
+#    Icon presets: purple-circle, blue-circle, yellow-circle, red-circle, green-circle, orange-circle,
+#                  cyan-circle, pink-circle, circle:#RRGGBB, pin, star, camera, charger, flag, warning
 .venv/bin/osm2rnse region.osm.pbf -o out/bk.iso --custom-poi favorites.csv:Favorites:purple-circle
 .venv/bin/osm2rnse region.osm.pbf -o out/bk.iso --custom-pois chargers.gpx --custom-poi-name "EV Chargers" --custom-poi-icon charger.png
+
+# 7) Clean-room SDS speech spelling lists (/SDS/SML/ — ON by default with address search; disable with --no-sds)
+.venv/bin/osm2rnse region.osm.pbf -o out/bk.iso --no-sds
 
 # DVD-ISO plus SD card image in one run
 .venv/bin/osm2rnse region.osm.pbf -o out/bk.iso --sd-image out/bk.img --sd-card-gb 32
 ```
 
 **SD Partition 2 update tips:**
-- Keep a backup of important MP3s before testing raw card updates (Alpha).
+- Keep a backup of important MP3s before testing raw card updates.
 - If you originally created the card with `--sd-fit-data`, Partition 2 has no extra headroom beyond that initial map — a significantly larger future map may not fit without re-flashing the card.
 - To unmount a physical SD card **without ejecting** it: on macOS run `diskutil unmountDisk /dev/diskN` (then `sudo` for the write), on Linux run `umount /media/...` (and use `sudo` or `disk` group membership), and on Windows right-click the app/terminal and choose **Run as administrator**.
 

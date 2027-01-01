@@ -7,11 +7,14 @@
 osm2rnse has passed **live real-car road tests** on a physical Audi RNS-E 193 (`pcbbc 0310` firmware,
 SD Slot 2 `0x96` image): boot, 2D/3D maps, city/street/house-number search, POIs, routing, roundabout
 exit announcements, one-way icons, 3–4 s rerouting, and **spoken `VOICEDAT.KWI` voice guidance** over the
-car speakers all worked. `v0.0.4a`–`v0.0.7a` add straight-on maneuver fixes, on-screen speed-limit signs,
-content-hashed `DATA VERSION` for saved address-book destinations, full OSRM/emulator QA fixes, 5-platform
-standalone apps, one-click Geofabrik downloads, a non-destructive SD Partition 2 (`0x96`) updater, and a
-clean-room RDS-TMC traffic database (`Info` list + detail view). Physical DVD-R/DVD+R burns, stock firmware,
-physical Windows/macOS SD raw writes, and live car FM RDS-TMC reception remain untested so far.
+car speakers all worked. Through **`v0.1.0`**, osm2rnse adds clean-room SDS speech spelling lists
+(`/SDS/SML/`), Highway Mode splitscreen (upcoming exits, parking, rest areas & live `Xmin` timers) plus
+spoken motorway refs & `RG` signposts, Custom POIs with custom coloured icons (`.csv`/`.gpx`/`.geojson` +
+`.png`/`.bmp`), Europe-wide district-under-city search, left/right house-number arrival announcements,
+on-screen speed-limit signs, 5-platform standalone apps, Geofabrik downloads, a non-destructive SD Partition
+2 (`0x96`) updater, and a clean-room RDS-TMC traffic database (`Info` list + detail view). Physical
+DVD-R/DVD+R burns, stock firmware, physical Windows/macOS SD raw writes, live car FM RDS-TMC reception,
+live SDS voice dialogue, and Highway Mode RG signpost city-clip playback remain pending real-car verification.
 
 ### Why a pure map disc or SD card cannot brick an RNS-E 193
 
@@ -79,10 +82,12 @@ or copy this:
 | 2D map | | |
 | 3D birdview | | |
 | Routing | | |
-| Search (city, street, house number, intersection) | | |
-| POIs | | |
+| Search (city, district, street, house number left/right, intersection) | | |
+| POIs & Custom POIs / custom coloured icons | | |
+| Highway Mode splitscreen (exits, parking, rest areas, `Xmin` timers) | | |
 | Road shields & speed-limit signs | | |
-| Voice guidance (`VOICEDAT.KWI`, if enabled) | | |
+| Voice guidance (`VOICEDAT.KWI`, incl. motorway refs & signposts) | | |
+| SDS voice spelling (`"Zielort eingeben"` / `"Straße eingeben"`) | | |
 | SD Partition 2 updater (`--update-sd`, MP3s preserved) | | |
 | RDS-TMC `Info` list / live FM reception | | |
 

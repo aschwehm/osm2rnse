@@ -55,6 +55,7 @@ from osm2rnse.region_writer import (
     partition_l0_parcels,
 )
 from osm2rnse.countries import COUNTRIES, country_at, map_countries
+from osm2rnse.sds_writer import SdsStats, build_sds_files
 from osm2rnse.highway_writer import (
     HWY_MHR_INDEX,
     HWY_WINDOW_BYTES,
@@ -149,6 +150,7 @@ class BuildStats:
     poi_stats: PoiIndexStats | None = None
     tmc_stats: TmcBuildStats | None = None
     highway_stats: HighwayBuildStats | None = None  # None: built without highway mode
+    sds_stats: SdsStats | None = None  # None: built without SDS spelling lists
 
 
 def detect_country_code(lon: float, lat: float, country: str = "auto") -> int:
@@ -2154,6 +2156,7 @@ def build_kiwi_disc_files(
     tmc_lcl_path: str | Path | None = None,
     address_search: bool = True,
     enable_highway_mode: bool = True,
+    enable_sds: bool = True,
     signpost_voice_map: Mapping[str, tuple[int, int]] | None = None,
 ) -> tuple[bytes, dict[str, bytes], BuildStats]:
     """Build ALLDATA.KWI plus routing/index/VERPARA sidecar files (REGION.KWI, INDEXDAT.KWI, IDX/*.IDX, VERPARA.KWI).
@@ -2211,10 +2214,19 @@ def build_kiwi_disc_files(
         if include_addr_idx or include_poi_idx:
             region_links = main_network([lnk for lst in links_by_region.values() for lnk in lst])
             if include_addr_idx:
-                addr_files, addr_stats = build_address_index_files(dataset, countries, links=region_links)
+                sds_collector: dict[str, tuple[list[bytes], dict[bytes, list[bytes]]]] | None = (
+                    {} if enable_sds else None
+                )
+                addr_files, addr_stats = build_address_index_files(
+                    dataset, countries, links=region_links, sds_collector=sds_collector
+                )
                 extra_files.update(addr_files)
                 stats.address_stats = addr_stats
                 itsdt_paths = tuple(f.replace("/", "\\") for f in addr_files if f.startswith("IDX/ITSDT"))
+                if enable_sds:
+                    sds_files, sds_stats = build_sds_files(dataset, countries, precollected=sds_collector)
+                    extra_files.update(sds_files)
+                    stats.sds_stats = sds_stats
             if include_poi_idx:
                 poi_files, poi_stats = build_poi_index_files(
                     dataset, links=region_links, countries=countries, poig=len(itsdt_paths) + 1

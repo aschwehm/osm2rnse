@@ -2,7 +2,7 @@
 
 [English](README.md) | [Deutsch](README.de.md)
 
-![Version 0.0.9a (Alpha)](https://img.shields.io/badge/version-0.0.9a%20(Alpha)-red)
+![Version 0.1.0](https://img.shields.io/badge/version-0.1.0-blue)
 [![CI](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml)
 [![Release](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
@@ -36,16 +36,16 @@ Menüs und Bedienelemente gehören zu dieser Firmware und ihren Rechteinhabern.*
 > `v0.0.3b` hat die **Live-Testfahrt auf einem echten Audi RNS-E 193** (`pcbbc 0310`, SD-Slot 2 `0x96`) bestanden:
 > 2D/3D-Karte, Zielsuche, Routing, Kreisverkehr-Ausfahrtsansagen, Einbahn-Symbole, 3–4-s-Rerouting, saubere
 > Übersichtskarte und **gesprochene `VOICEDAT.KWI`-Sprachausgabe über die Autolautsprecher** liefen stabil.
-> **`v0.0.9a` (Alpha)** bringt zwei große Wünsche aus den echten RNS-E-193-Testfahrten:
-> **Autobahn-Splitscreen (Highway Mode)** (`ALLDATA.KWI` `mhr[18]` + L0 `frame[4]`: kommende Ausfahrten mit
-> Ausfahrtsnummer, Parkplätze `P`, Raststätten, Tankstellen & Restaurants inkl. **`Xmin`-Minuten-Timer**
-> unten rechts) sowie **gesprochene Autobahnnummern & Route-Guidance-Richtungsschilder** (`A60`, `0x1C2098`
-> „Richtung“, Piper/Qwen3-Zielclips in `VOICEDAT.KWI` + L0-`RG`-Frames) UND **eigene POIs mit eigenen
-> farbigen Symbolen** (`.csv`, `.gpx` oder `.geojson` mit 14 farbigen Kreis-/Symbol-Presets oder eigenem
-> `.png`/`.bmp`-Icon in `VERPARA.KWI`, wählbar unter *Sonderziele* und direkt auf der 2D/3D-Karte gerendert —
-> inklusive Fix, der nun auch alle Standard-POI-Icons sichtbar auf der Karte zeichnet!).
-> Aufbauend auf `v0.0.8a` (europaweite Stadtteil-Suche, Links-/Rechts-Ankunftsansage, bereinigte Ausfahrten),
-> 5-Plattform-Apps, Geofabrik-Downloader, SD-Partition-2-Updater und Clean-Room RDS-TMC.
+> **`v0.1.0`** schließt den ersten großen Meilenstein aus dem echten Audi-RNS-E-193-Praxisfeedback ab —
+> neu hinzu kommen **Clean-Room SDS-Sprach-Buchstabierlisten (`/SDS/SML/`)**, damit Sprachbefehle wie
+> *„Zielort eingeben“* und *„Straße eingeben“* sauber in das Flash-Buchstabieren starten statt sofort mit
+> *„Abbruch“* abzubrechen (`SMLFILE.CSV`, länderspezifische `CT_<PLATE>.SML` und vorberechnete Großstadt-`ST_*.SML`,
+> unkomprimiert, null proprietäre Akustikmodelle).
+> Aufbauend auf **Autobahn-Splitscreen (Highway Mode)** (kommende Ausfahrten mit Nummer, `P`-Parkplätze,
+> Raststätten, Live-`Xmin`-Timer, gesprochene Autobahnnummern & `RG`-Richtungsschilder), **eigenen POIs mit
+> eigenen farbigen Icons** (`.csv`/`.gpx`/`.geojson` + 14 Presets oder `.png`/`.bmp` in `VERPARA.KWI`),
+> **europaweiter Stadtteil-Suche**, **Links-/Rechts-Ankunftsansage bei Hausnummern**, **5-Plattform-Apps**,
+> **Geofabrik-Downloader**, **nicht-destruktivem SD-Partition-2-Updater** und **Clean-Room RDS-TMC**.
 > Nutzung auf eigenes Risiko, die Gerätefirmware **nicht** verändern.
 
 Du hast ein RNS-E 193 und willst eine Disc ausprobieren? Dann
@@ -78,6 +78,7 @@ oder kopiere diese Tabelle:
 | Gelbe/blaue Straßenschilder (`VERPARA`), Abbiege-/Kreisverkehr-Symbole (`EXPCTVGA` / `PCTVGA`) und Tempolimit-Schilder (`SPW.CFG` + MultiLink-Limits) | ✅ |
 | Live-Map-Matching, Kreuzungszoom, saubere Fortsetzungs-Manöver und Level-0/2/4/6/8-Routing (`maxspeed`, Einbahn, Kreisverkehre, Pkw-Zugangsfilter) | ✅ |
 | Suche: Ort, Straße, Hausnummer (inkl. Links-/Rechts-Seitenansage bei Ankunft), Kreuzung (europaweite Stadtteil-Zuordnung zur Hauptstadt, OEM-`ZONESEL`-IDs, Umlaute/Akzente in `LISTE`, `SRAL`-Ortsauswahl) | ✅ |
+| Clean-Room SDS-Sprach-Buchstabierlisten (`/SDS/SML/SMLFILE.CSV`, `CT_<PLATE>.SML`, Großstadt-`ST_*.SML`, unkomprimiert; Boot-Laden durch Firmware `0x0200fc76` im Emulator geprüft) | ✅ |
 | Autobahn-Splitscreen / Highway Mode (`mhr[18]` + L0 `frame[4]`): kommende Ausfahrten mit Nummer, `P`-Parkplätze, Raststätten, Tankstellen & Restaurants, Live-`Xmin`-Timer sowie L0-`RG`-Richtungsschilder & gesprochene Autobahnnummern (`A60` usw.) | ✅ |
 | Qualitätsgefilterte Standard-POIs + **eigene POIs mit eigenen farbigen Icons** (`.csv`/`.gpx`/`.geojson` + 14 Kreis-/Symbol-Presets oder `.png`/`.bmp` in `VERPARA.KWI`, sichtbar auf 2D/3D-Karte & suchbar unter *Sonderziele*) | ✅ |
 | 8 europäische Länder: DE/AT/CH/LI geprüft; Codes für FR/NL/BE/LU abgeleitet | ✅ |
@@ -90,6 +91,7 @@ oder kopiere diese Tabelle:
 
 | Noch nicht / ungetestet | |
 |---|---|
+| Live-SDS-Sprachdialog im Auto („Zielort eingeben“ / „Straße eingeben“) & Live-Wiedergabe der `RG`-Richtungsschild-Ortsclips im Auto | 🚧 |
 | Physischer DVD-R/DVD+R-Brenntest & Stock-Firmware | 🚧 |
 | TMC-Kartenanzeige („Meldung auf der Karte zeigen“) & dynamische Stauumfahrung (Parcel-Frame 3 in `docs/formats/TMC.md` dokumentiert, nächster Schritt) + Live-FM-TMC-Empfang im Auto | 🚧 |
 | Physische SD-Karten-Direktschreibtests (`--update-sd`) unter Windows & macOS (auf `.img` und mit gemockter Geräteerkennung geprüft) | 🚧 |
@@ -118,6 +120,7 @@ Byte-Aufbau aller Dateien, Einstieg über die [Format-Übersicht](docs/formats/R
 [REGION.KWI](docs/formats/REGION_KWI.md) ·
 [Adress- und Kreuzungssuche](docs/formats/ADDRESS_AND_INTERSECTION_IDX.md) ·
 [Sonderzielsuche](docs/formats/POI_IDX.md) ·
+[SDS-Sprach-Buchstabieren](docs/formats/SDS.md) ·
 [VERPARA und Straßenschilder](docs/formats/VERPARA_AND_SHIELDS.md)
 
 ## Hinweis zur KI-Entwicklung

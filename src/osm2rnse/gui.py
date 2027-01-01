@@ -504,6 +504,7 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
         bbox: BBox | None = cfg["bbox"]
         routing: bool = cfg["routing"]
         address_search: bool = cfg["address_search"] and routing
+        sds: bool = bool(cfg.get("sds", True)) and address_search
         pois: bool = bool(cfg.get("pois", True))
         custom_poi_raw: list[dict[str, Any]] = list(cfg.get("custom_pois") or [])
         tmc: bool = bool(cfg.get("tmc", True))
@@ -523,7 +524,7 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
         resolved_backend = resolve_iso_backend(iso_backend)
         job.log(
             f"Starting build: input={input_path.name}, format={out_fmt}, "
-            f"routing={routing}, search={address_search}, pois={pois}, tmc={tmc}, compress={compress}, "
+            f"routing={routing}, search={address_search}, sds={sds}, pois={pois}, tmc={tmc}, compress={compress}, "
             f"iso_backend={resolved_backend}"
         )
 
@@ -627,6 +628,7 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
             enable_tmc=tmc,
             tmc_lcl_path=tmc_lcl_path,
             address_search=address_search,
+            enable_sds=sds,
             signpost_voice_map=signpost_voice_map,
         )
         te3 = time.perf_counter()
@@ -649,6 +651,9 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
             hwy_total = hs.n_exits + hs.n_rest_areas + hs.n_parking + hs.n_interchanges
             if hwy_total or hs.n_signposts:
                 reg_msg += f", highway={hwy_total} facilities, {hs.n_signposts} signposts"
+        if stats.sds_stats is not None:
+            ss = stats.sds_stats
+            reg_msg += f", sds={ss.countries} ctry/{ss.cities:,} cities ({ss.total_bytes:,} B)"
         job.log(
             f"[{stage_idx}/{total_stages}] Built KIWI binaries in {te3 - ts3:.2f}s: "
             f"ALLDATA.KWI={stats.alldata_bytes:,} B across {stats.total_parcels} parcels"
@@ -803,6 +808,17 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
                     "voiced_signposts": stats.highway_stats.n_voiced_signposts,
                 }
                 if stats.highway_stats
+                else None
+            ),
+            "sds": (
+                {
+                    "countries": stats.sds_stats.countries,
+                    "cities": stats.sds_stats.cities,
+                    "street_files": stats.sds_stats.street_files,
+                    "streets": stats.sds_stats.streets,
+                    "bytes": stats.sds_stats.total_bytes,
+                }
+                if stats.sds_stats
                 else None
             ),
         }
@@ -1310,6 +1326,7 @@ def _make_handler(state: GuiState) -> type[BaseHTTPRequestHandler]:
 
                     routing = bool(body.get("routing", True))
                     address_search = bool(body.get("address_search", True))
+                    sds = bool(body.get("sds", True))
                     pois = bool(body.get("pois", True))
                     custom_pois_raw = body.get("custom_pois") or []
                     if pois and custom_pois_raw:
@@ -1346,6 +1363,7 @@ def _make_handler(state: GuiState) -> type[BaseHTTPRequestHandler]:
                             "bbox": bbox,
                             "routing": routing,
                             "address_search": address_search,
+                            "sds": sds,
                             "pois": pois,
                             "custom_pois": list(custom_pois_raw) if (pois and custom_pois_raw) else [],
                             "tmc": tmc,
@@ -3074,6 +3092,14 @@ _INDEX_HTML = r"""<!DOCTYPE html>
           </div>
           <div class="toggle-row">
             <label class="dot-toggle">
+              <input type="checkbox" id="opt-sds" checked>
+              <span class="dot-toggle-label" data-i18n="tog_sds">SDS Speech Spelling</span>
+              <span class="dot-toggle-sub">(/SDS/SML/)</span>
+            </label>
+            <button type="button" class="help-tip" data-tip="tip_sds" aria-label="Help: SDS Speech Spelling">?</button>
+          </div>
+          <div class="toggle-row">
+            <label class="dot-toggle">
               <input type="checkbox" id="opt-tmc" checked aria-controls="tmc-lcl-wrap">
               <span class="dot-toggle-label" data-i18n="tog_tmc">TMC Traffic Database</span>
               <span class="dot-toggle-sub">(RDS-TMC Info)</span>
@@ -3458,6 +3484,7 @@ const I18N = {
     tog_routing: "Routing Graph",
     tog_search: "Address Search",
     tog_pois: "POIs & Road Shields",
+    tog_sds: "SDS Speech Spelling",
     tog_tmc: "TMC Traffic Database",
     tmc_lcl_label: "TMC Location List (optional)",
     tmc_lcl_ph: "Browse ZIP/CSV/DAT or paste LCL folder path",
@@ -3510,6 +3537,7 @@ const I18N = {
     tip_routing: "Generates the multi-level routing graph (REGION.KWI) with speed limits, one-ways, and roundabouts. Uncheck for a map-only view.",
     tip_search: "Builds city, street, and house-number search indexes (IDX) for the RNS-E destination entry menu. Requires Routing Graph.",
     tip_pois: "Adds highway/federal road shields (e.g. A61, B41) and Special Destinations (fuel, parking, hospitals, restaurants, hotels, etc.).",
+    tip_sds: "Generates clean-room /SDS/SML/ city and street spelling lists so RNS-E Speech Dialogue System commands (Enter City / Enter Street) prompt letter-by-letter spelling instead of aborting. Requires Address Search.",
     tip_tmc: "Builds a clean-room RDS-TMC traffic database in ALLDATA.KWI from OSM TMC tags (and an optional Location Code List) so your car's FM RDS-TMC tuner displays traffic alerts in the RNS-E Info list and detail screen. Note: OSM tags alone cover ~2% of German TMC codes — supply an ISO 14819-3 LCL for full coverage.",
     tip_tmc_lcl: "Optional ISO 14819-3 Location Code List (use Browse… for a ZIP/CSV/DAT file, or paste an unpacked folder path) merged with OSM TMC tags. No official LCL is bundled due to redistribution restrictions.",
     tip_cpoi: "Add up to 16 custom POI sets from CSV, GPX, or GeoJSON files. Each set gets its own category under Custom / Eigene Ziele and a coloured circle, glyph, or custom PNG/BMP icon quantized into VERPARA.KWI.",
@@ -3620,6 +3648,7 @@ const I18N = {
     tog_routing: "Routing-Graph",
     tog_search: "Adresssuche",
     tog_pois: "POIs & Stra\u00dfenschilder",
+    tog_sds: "SDS-Sprach-Buchstabieren",
     tog_tmc: "TMC-Verkehrsdatenbank",
     tmc_lcl_label: "TMC-Location-Code-Liste (optional)",
     tmc_lcl_ph: "ZIP/CSV/DAT wählen oder LCL-Ordnerpfad einfügen",
@@ -3672,6 +3701,7 @@ const I18N = {
     tip_routing: "Erzeugt den mehrstufigen Routing-Graphen (REGION.KWI) inkl. Tempolimits, Einbahnstraßen und Kreisverkehren. Ohne Haken entsteht eine reine Anzeigekarte.",
     tip_search: "Erstellt Orts-, Straßen- und Hausnummern-Suchindizes (IDX) für die RNS-E-Zieleingabe. Benötigt den Routing-Graph.",
     tip_pois: "Fügt Autobahn-/Bundesstraßenschilder (z. B. A61, B41) sowie Sonderziele (Tankstellen, Parkplätze, Kliniken, Restaurants, Hotels usw.) hinzu.",
+    tip_sds: "Erzeugt Clean-Room /SDS/SML/-Buchstabierlisten für Orte und Straßen, damit die RNS-E-Sprachbedienung („Zielort eingeben“ / „Straße eingeben“) direkt zum Buchstabieren auffordert statt abzubrechen. Benötigt Adresssuche.",
     tip_tmc: "Erstellt eine Clean-Room RDS-TMC-Datenbank in ALLDATA.KWI aus OSM-TMC-Tags (und optional einer Location-Code-Liste), damit der FM-TMC-Tuner im Auto Verkehrsmeldungen in der RNS-E-Info-Liste und Detailansicht zeigt. Hinweis: Reine OSM-Tags decken in DE nur ~2 % der TMC-Codes ab — für volle Abdeckung eine ISO-14819-3-LCL angeben.",
     tip_tmc_lcl: "Optionale ISO-14819-3 Location-Code-Liste (per Durchsuchen… als ZIP/CSV/DAT wählen oder entpackten Ordnerpfad einfügen). Aus Lizenzgründen wird keine offizielle LCL mitgeliefert.",
     tip_cpoi: "Bis zu 16 eigene POI-Listen aus CSV, GPX oder GeoJSON einbinden. Jede Liste erhält eine eigene Kategorie unter Eigene Ziele und ein farbiges Kreis-, Symbol- oder eigenes PNG/BMP-Icon in VERPARA.KWI.",
@@ -3719,6 +3749,7 @@ function updateReadyPreview() {
   const mods = [];
   if ($("opt-routing").checked) mods.push("Routing");
   if ($("opt-search").checked && $("opt-routing").checked) mods.push("Search + House Nr.");
+  if ($("opt-sds").checked && $("opt-search").checked && $("opt-routing").checked) mods.push("SDS");
   if ($("opt-pois").checked) {
     mods.push(customPoiSets.length ? `POIs & Shields (+${customPoiSets.length} custom)` : "POIs & Shields");
   }
@@ -4809,6 +4840,7 @@ function updateJobUI(snap) {
       ["Parcels", `${st.parcels} (max ${fmtBytes(st.max_parcel_bytes)})`],
       ["Routing", st.regions ? `${st.regions} Regions / ${st.nodes.toLocaleString()} Nodes` : "Disabled"],
       ["Address Search", (st.cities || st.streets) ? `${st.cities} Cities / ${st.streets.toLocaleString()} Streets` : "Disabled"],
+      ["SDS Spelling", st.sds ? `${st.sds.countries} Ctry / ${st.sds.cities.toLocaleString()} Cities (${fmtBytes(st.sds.bytes)})` : "Disabled"],
       ["POIs & Shields", st.pois ? `${st.pois.toLocaleString()} POIs / ${st.poi_meshes || 0} Meshes` : "Disabled"],
       ["TMC Traffic", st.tmc && st.tmc.bytes ? `${st.tmc.locations.toLocaleString()} Locations (${fmtBytes(st.tmc.bytes)})` : (st.tmc ? "0 OSM TMC tags" : "Disabled")],
       ["05.CMP EXPBPE", st.compression ? `${st.compression.ratio_pct}% (${fmtBytes(st.compression.after_bytes)})` : `Uncompressed (${st.iso_backend})`]
@@ -4902,6 +4934,7 @@ async function startBuild() {
     bbox: $("bbox-input").value.trim(),
     routing: $("opt-routing").checked,
     address_search: $("opt-search").checked,
+    sds: $("opt-sds").checked,
     pois: $("opt-pois").checked,
     custom_pois: $("opt-pois").checked ? customPoisPayload() : [],
     tmc: $("opt-tmc").checked,
@@ -5175,12 +5208,24 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!$("opt-routing").checked) {
       $("opt-search").checked = false;
       $("opt-search").disabled = true;
+      $("opt-sds").checked = false;
+      $("opt-sds").disabled = true;
     } else {
       $("opt-search").disabled = false;
+      $("opt-sds").disabled = !$("opt-search").checked;
     }
     updateReadyPreview();
   });
-  $("opt-search").addEventListener("change", updateReadyPreview);
+  $("opt-search").addEventListener("change", () => {
+    if (!$("opt-search").checked) {
+      $("opt-sds").checked = false;
+      $("opt-sds").disabled = true;
+    } else {
+      $("opt-sds").disabled = false;
+    }
+    updateReadyPreview();
+  });
+  $("opt-sds").addEventListener("change", updateReadyPreview);
   $("opt-pois").addEventListener("change", () => {
     $("cpoi-wrap").classList.toggle("hidden", !$("opt-pois").checked);
     updateReadyPreview();
