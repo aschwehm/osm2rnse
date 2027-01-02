@@ -511,8 +511,10 @@ def test_alldata_points_to_the_database(tmp_path: Path) -> None:
 
     plain, _, no_tmc = build_kiwi_disc_files(tiles, bbox=ds.bbox, dataset=ds, enable_tmc=False)
     assert _record(plain, 27) == (NONE32, 0) and no_tmc.tmc_stats is None
-    assert len(alldata) - len(plain) == stats.tmc_stats.bytes
-    assert plain[4096:] == alldata[4096 : len(plain)]  # map, routes and their offsets stay the same
+    assert stats.tmc_stats.stretches >= 1
+    assert stats.tmc_stats.frame3_parcels >= 1
+    assert stats.tmc_stats.frame3_bytes > 0
+    assert len(alldata) > len(plain)
 
     bare = OsmDataset(roads=ds.roads, places=ds.places, bbox=ds.bbox)
     empty, _, none_found = build_kiwi_disc_files(tiles, bbox=ds.bbox, dataset=bare)
@@ -634,3 +636,208 @@ def test_review_fixes_m1_m2_l1_l2(tmp_path: Path) -> None:
     # L2: non-Latin digits in road ref must never raise UnicodeEncodeError
     db, tmc_stats = build_tmc_database(None, [_point(77, ref="A١٢٣", name="Test")])
     assert db and tmc_stats.points == 1
+
+
+def _decode_frame3(f3: bytes) -> dict:
+    """Clean-room binary decoder for ALLDATA.KWI parcel Frame 3 (TMC link table)."""
+    assert len(f3) >= 16 + 234
+    assert f3[:12] == b"\x00" * 12
+    magic0, magic1, hw, nc, u0, u1, u2, nsec = struct.unpack_from(">8H", f3, 12)
+    assert (magic0, magic1) == (0x0031, 0x0108)
+    assert (u0, u1, u2, nsec) == (0x8000, 0x0021, 0x0006, 3)
+    sec_sz = 6 + nc * 66
+    assert hw * 2 == 18 + 3 * sec_sz
+    ll_off, ll_sz = struct.unpack_from(">IH", f3, 28)
+    assert 16 + ll_off * 2 + ll_sz * 2 == len(f3)
+    assert ll_sz % 6 == 0
+    links = [struct.unpack_from(">HHHIH", f3, 16 + ll_off * 2 + i * 12) for i in range(ll_sz // 6)]
+
+    # Section 0 and 2 must be empty; Section 1 carries entries
+    s0_o, s0_s = struct.unpack_from(">IH", f3, 34)
+    s1_o, s1_s = struct.unpack_from(">IH", f3, 34 + sec_sz)
+    s2_o, s2_s = struct.unpack_from(">IH", f3, 34 + 2 * sec_sz)
+    assert s0_o == NONE32 and s0_s == 0
+    assert s2_o == NONE32 and s2_s == 0
+    assert s1_o == hw and s1_o + s1_s == ll_off
+
+    entries: list[dict] = []
+    ep = 16 + s1_o * 2
+    countries = []
+    for ci in range(nc):
+        cb = 34 + sec_sz + 6 + ci * 66
+        cc, ltn = struct.unpack_from(">BB", f3, cb)
+        counts = struct.unpack_from(">32H", f3, cb + 2)
+        countries.append((cc, ltn))
+        for g in range(8):
+            for k in range(4):
+                prev_lcd = -1
+                for _ in range(counts[g * 4 + k]):
+                    if k == 0:
+                        ek, ln, nrec, idx, lcd = struct.unpack_from(">HHHHI", f3, ep)
+                        dists: tuple[int, ...] = ()
+                        ep += 12
+                    elif k in (1, 2):
+                        ek, ln, nrec, idx, d1, lcd = struct.unpack_from(">HHHHHI", f3, ep)
+                        dists = (d1,)
+                        ep += 14
+                    else:
+                        ek, ln, nrec, idx, d1, d2, lcd = struct.unpack_from(">HHHHHHI", f3, ep)
+                        dists = (d1, d2)
+                        ep += 16
+                    assert (ek >> 12) == k
+                    assert lcd > prev_lcd
+                    prev_lcd = lcd
+                    assert idx + nrec <= len(links)
+                    entries.append(
+                        {
+                            "cc": cc,
+                            "ltn": ltn,
+                            "group": g,
+                            "kind": k,
+                            "len_10m": ln,
+                            "dists": dists,
+                            "lcd": lcd,
+                            "links": links[idx : idx + nrec],
+                        }
+                    )
+    assert ep == 16 + ll_off * 2
+    return {"nc": nc, "countries": countries, "entries": entries, "links": links}
+
+
+def test_tmc_frame3_dual_carriageway_and_all_levels() -> None:
+    """Dual-carriageway motorway traces group 0/1 onto opposing one-way carriageways and emits Frame 3 on L0/L2/L4/L6."""
+    from osm2rnse.kiwi_geo import LEVEL_BY_ID
+
+    # Two parallel opposing one-way carriageways spanning multiple L0 parcels (~4 km)
+    pos_coords = [(7.85 + i * 0.008, 49.9000) for i in range(9)]  # west -> east (oneway=+1)
+    neg_coords = [(7.85 + i * 0.008, 49.8996) for i in range(9)]  # east -> west (oneway=-1)
+    ds = OsmDataset(
+        roads=[
+            RoadFeature(pos_coords, "motorway", ref="A 61", oneway=1, routable=True),
+            RoadFeature(neg_coords, "motorway", ref="A 61", oneway=-1, routable=True),
+            # Connectors so routing graph is strongly connected
+            RoadFeature([pos_coords[0], neg_coords[0]], "primary", ref="B 50", routable=True),
+            RoadFeature([pos_coords[-1], neg_coords[-1]], "primary", ref="B 50", routable=True),
+        ],
+        places=[PlaceFeature(7.88, 49.90, "Bingen", "town")],
+        tmc=[
+            _point(1001, lon=7.854, lat=49.8998, name="AS Nord", ref="A 61", positive=1002),
+            _point(1002, lon=7.882, lat=49.8998, name="AS Mitte", ref="A 61", negative=1001, positive=1003),
+            _point(1003, lon=7.910, lat=49.8998, name="AS Sued", ref="A 61", negative=1002),
+        ],
+        bbox=(7.84, 49.89, 7.92, 49.91),
+    )
+    tiles = tile_dataset(ds, split_junctions=True)
+    alldata, _extras, stats = build_kiwi_disc_files(tiles, bbox=ds.bbox, routing=True, dataset=ds, enable_tmc=True)
+    assert stats.tmc_stats is not None
+    assert stats.tmc_stats.stretches >= 4
+    assert stats.tmc_stats.frame3_parcels >= 2
+    assert stats.tmc_stats.frame3_bytes > 0
+
+    # Walk ALLDATA PDMDH/PARMAN across L0, L2, L4, L6 and decode every Frame 3 parcel found
+    mhr0_dsa, mhr0_sz32 = struct.unpack_from(">IH", alldata, 2048)
+    pdmdh = alldata[(mhr0_dsa >> 8) * 2048 : (mhr0_dsa >> 8) * 2048 + mhr0_sz32 * 32]
+    f3_by_level: dict[int, list[dict]] = {0: [], 2: [], 4: [], 6: []}
+    for lvl in (0, 2, 4, 6):
+        spec = LEVEL_BY_ID[lvl]
+        for b_i in range(spec.bsmr_count):
+            bsmr_off = 30 + 7 * 170 + (spec.bsmr_base + b_i) * 10
+            _bh, boff_w, bsz_w = struct.unpack_from(">HII", pdmdh, bsmr_off)
+            if boff_w == NONE32 or bsz_w == 0:
+                continue
+            for blk_i in range(spec.blocks_per_bset):
+                bdsa, bsz32 = struct.unpack_from(">IH", pdmdh, boff_w * 2 + blk_i * 6)
+                if bdsa == NONE32 or bsz32 == 0:
+                    continue
+                pm_off = (bdsa >> 8) * 2048 + (bdsa & 0xFF) * 32
+                pm = alldata[pm_off : pm_off + bsz32 * 32]
+                for j in range(spec.parcels_per_block):
+                    pdsa, psz32 = struct.unpack_from(">IH", pm, 4 + j * 6)
+                    if pdsa == NONE32 or psz32 == 0:
+                        continue
+                    poff = (pdsa >> 8) * 2048 + (pdsa & 0xFF) * 32
+                    pb = alldata[poff : poff + psz32 * 32]
+                    nreg = struct.unpack_from(">H", pb, 34)[0]
+                    f0_o, f0_s = struct.unpack_from(">IH", pb, 36 + 4 * nreg)
+                    f3_o, f3_s = struct.unpack_from(">IH", pb, 36 + 4 * nreg + 18)
+                    if f3_o != NONE32 and f3_s > 0:
+                        dec = _decode_frame3(pb[f3_o * 2 : (f3_o + f3_s) * 2])
+                        # Verify every link-list ml_w points to a real MultiLink in frame[0]!
+                        f0 = pb[f0_o * 2 : (f0_o + f0_s) * 2]
+                        for ml_w, dir_idx, n1, lid, n2 in dec["links"]:
+                            assert ml_w * 2 + 22 <= len(f0)
+                            ml_lid = struct.unpack_from(">I", f0, ml_w * 2 + 16)[0]
+                            assert ml_lid > 0 and lid >= ml_lid
+                            assert n2 >= n1
+                        f3_by_level[lvl].append(dec)
+
+    # Frame 3 must appear on L0 AND upper overview levels (L2, L4, L6)
+    assert len(f3_by_level[0]) >= 1
+    assert len(f3_by_level[2]) >= 1
+    assert len(f3_by_level[4]) >= 1
+    assert len(f3_by_level[6]) >= 1
+
+    # Verify both group 0 (positive) and group 1 (negative) entries exist for LCD 1002 on L0
+    l0_entries = [e for d in f3_by_level[0] for e in d["entries"]]
+    g0_1002 = [e for e in l0_entries if e["lcd"] == 1002 and e["group"] == 0]
+    g1_1002 = [e for e in l0_entries if e["lcd"] == 1002 and e["group"] == 1]
+    assert g0_1002 and g1_1002
+    # Opposing carriageways must map to disjoint link IDs
+    g0_lids = {r[3] for e in g0_1002 for r in e["links"]}
+    g1_lids = {r[3] for e in g1_1002 for r in e["links"]}
+    assert g0_lids.isdisjoint(g1_lids)
+    # Every parcel entry for 1002 group 0 must report the identical total stretch length
+    assert len({e["len_10m"] for e in g0_1002}) == 1
+    # Multi-parcel stretch must include boundary kinds (1, 2, or 3) with non-zero distances
+    if len(g0_1002) >= 2:
+        assert any(e["kind"] in (1, 2, 3) and all(d > 0 for d in e["dists"]) for e in g0_1002)
+
+
+def test_tmc_frame3_multicountry_and_reverse_dir_idx() -> None:
+    """Multi-country Frame 3 header (nc=2, hw=0xd8) and reverse dir_idx (0x8000 | end_node) encode cleanly."""
+    from osm2rnse.kiwi_geo import ClippedRoad
+    from osm2rnse.kiwi_writer import build_road_frame_with_links
+    from osm2rnse.tmc_writer import TmcStretch, build_parcel_frame3
+
+    # Map-only L2 MultiLink with 3 segments (nodes=4: lids 100..102, 103..105, 106..107 -> span=7)
+    pts = [(100, 100), (500, 100), (900, 100), (1300, 100)]
+    road = ClippedRoad(
+        pts, dc=12, rtype=0, oneway=0, tunnel=False, bridge=False, link_id=100, span=7, nodes=((1, 3), (2, 6))
+    )
+    f0, _, _ = build_road_frame_with_links([road], lvl_planning=2 << 10, routable=False)
+
+    # Two countries: CH (cc=0x04, ltn=9) and DE (cc=0x0D, ltn=1), with forward, reverse, and partial stretches
+    st_ch = TmcStretch(
+        cc=0x04,
+        ltn=9,
+        group=0,
+        lcd=501,
+        total_len_10m=120,
+        steps=((100, True, 400.0), (103, True, 400.0), (106, True, 400.0)),
+        l0_parcels=frozenset(),
+    )
+    st_de_rev = TmcStretch(
+        cc=0x0D,
+        ltn=1,
+        group=1,
+        lcd=900,
+        total_len_10m=200,
+        steps=((999, False, 500.0), (106, False, 400.0), (103, False, 400.0), (998, False, 700.0)),
+        l0_parcels=frozenset(),
+    )
+    f3 = build_parcel_frame3(f0, [st_de_rev, st_ch])
+    dec = _decode_frame3(f3)
+    assert dec["nc"] == 2
+    assert dec["countries"] == [(0x04, 9), (0x0D, 1)]  # sorted by (cc, ltn)
+    e_ch, e_de = dec["entries"]
+    assert e_ch["cc"] == 0x04 and e_ch["kind"] == 0 and e_ch["dists"] == ()
+    assert len(e_ch["links"]) == 1
+    _ml_w, dir_idx, n1, lid, n2 = e_ch["links"][0]
+    assert dir_idx == 0x0000 and n1 == 2 and lid == 100 and n2 == 7
+
+    # DE reverse stretch: starts outside (500m=50) and ends outside (700m=70) -> kind=3, covers segs 2 then 1!
+    assert e_de["cc"] == 0x0D and e_de["kind"] == 3 and e_de["dists"] == (50, 70)
+    assert len(e_de["links"]) == 1
+    _ml_w2, dir_idx2, n1_2, lid2, n2_2 = e_de["links"][0]
+    # Reverse over segs 1..2 (j0=1, count=2): dir_idx = 0x8000 | (1 + 2) = 0x8003, n1=1, lid=103 (lowest!), n2=107-103=4!
+    assert dir_idx2 == 0x8003 and n1_2 == 1 and lid2 == 103 and n2_2 == 4

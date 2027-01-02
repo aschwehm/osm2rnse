@@ -490,7 +490,8 @@ def _build(
         reg_info += f", pois={ps.pois}/{ps.meshes} meshes"
     if stats.tmc_stats is not None and stats.tmc_stats.bytes:
         ts = stats.tmc_stats
-        reg_info += f", tmc={ts.locations} locs ({ts.bytes:,} B)"
+        f3_info = f", {ts.stretches} stretches/{ts.frame3_parcels} parcels" if ts.frame3_parcels else ""
+        reg_info += f", tmc={ts.locations} locs{f3_info} ({ts.bytes:,} B)"
     if stats.highway_stats is not None:
         hs = stats.highway_stats
         hwy_total = hs.n_exits + hs.n_rest_areas + hs.n_parking + hs.n_interchanges

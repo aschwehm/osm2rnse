@@ -19,8 +19,8 @@ are explained in the [format index](README.md#how-much-to-trust-a-field).
 | A received message appears in the *Info* list with road sign, direction, warning sign and text | **Verified** (emulator, message groups placed in the memory of the unit) |
 | Detail page with the affected section between two junctions | **Verified** for locations with a neighbour code |
 | Reception of real broadcasts | **Not tested**: needs a car with FM reception and a station that sends TMC |
-| *Show message on map* | **Not available**: the menu item stays grey, because the map lacks the [link table](#link-table-of-the-map-follow-up) |
-| Detours around a jam | **Not available**, most likely for the same reason (**Inferred**) |
+| *Show message on map* & map overlay | **Implemented (`v0.1.2`)**: parcel [Frame 3](#link-table-of-the-map-frame-3) emitted across L0, L2, L4, L6; live car FM test pending |
+| Detours around a jam | **Implemented (`v0.1.2`)**: directional stretches traced onto L0–L6 links in Frame 3; live car FM test pending |
 
 Two limits come from the data, not from the format:
 
@@ -140,7 +140,7 @@ The unit reads the details of a whole block with one access, so they have to fol
 | 25 | u16 | Class of road: `0101` motorway, `0102` federal road, `0103` other numbered road, `0500` street, `FFFF` area |
 
 The block has no link numbers. Which roads a location covers is stored in the
-[map parcels](#link-table-of-the-map-follow-up).
+[map parcels](#link-table-of-the-map-frame-3).
 
 What the *Info* list shows (**Verified**):
 
@@ -228,56 +228,52 @@ type: `u16` ID (`0190` + type for 0–5, `01FA` + type − 6 for 6–12), `u32` 
 
 Types 0–5 have 5 bits; 32 is stored as value 0.
 
-## Link table of the map (follow-up)
+## Link table of the map (Frame 3)
 
-**`osm2rnse` does not write this table yet.** It is documented here because it is what the display on the map needs:
-with a map that lacks it, *show message on map* is grey no matter which TMC block is on the medium (**Verified**).
-
-A map parcel of level 0, 2, 4 or 6 can carry it as frame 3 of its [header](ALLDATA_KWI.md#parcel). It ties the location
-codes to the roads of this parcel. The layout is **Verified** by decoding 107 parcels of all four levels completely;
-parcels that carry tables of two countries have a longer header and are **Partial**.
+A map parcel of level 0, 2, 4 or 6 carries it as frame 3 of its [header](ALLDATA_KWI.md#parcel). It ties the location
+codes to the roads of this parcel (emitted by `trace_tmc_stretches()` and `build_parcel_frame3()` in `tmc_writer.py`).
+The layout is **Verified** across single- and multi-country parcels of all four levels:
 
 | Offset | Size | Type | Field |
 |---|---|---|---|
-| `0x00` | 12 | | Media ID |
+| `0x00` | 12 | | Media ID (`0`) |
 | `0x0C` | 4 | u16 × 2 | `0x0031`, `0x0108` |
-| `0x10` | 2 | u16 | Words of the header from here, `0x75` with one country |
-| `0x12` | 2 | u16 | Number of countries (**Inferred**) |
-| `0x14` | 6 | u16 × 3 | `0x8000`, `0x0021`, `0x0006` (**Partial**) |
-| `0x1A` | 2 | u16 | Number of sections, 3 |
+| `0x10` | 2 | u16 | Words of the header from here: `(18 + 3 × (6 + nc × 66)) / 2` (`0x75` for `nc = 1`, `0xD8` for `nc = 2`) |
+| `0x12` | 2 | u16 | Number of country tables `nc` |
+| `0x14` | 6 | u16 × 3 | `0x8000`, `0x0021`, `0x0006` |
+| `0x1A` | 2 | u16 | Number of sections (`3`) |
 | `0x1C` | 4, 2 | u32, u16 | Offset and size of the link list, in words from `0x10` |
-| `0x22` | 3 × 72 | | Sections; only the second one was in use |
+| `0x22` | 3 × (6 + `nc` × 66) | | Three sections; section 1 carries active entries, sections 0 and 2 are `FFFFFFFF, 0` |
 
-Section: `u32` offset in words from `0x10` (`FFFFFFFF` = empty), `u16` words, `u8` country code, `u8` LTN, then 8 × 4
-`u16` numbers of entries, for 8 groups with 4 kinds each. The entries follow in this order, sorted by location code.
+Each section header holds `u32` offset in words from `0x10` (`FFFFFFFF` = empty), `u16` words, then `nc` country
+blocks sorted by `(cc, ltn)`: `u8` RDS country code, `u8` LTN, and 8 × 4 `u16` entry counts (8 groups × 4 kinds).
+In section 1, entries follow country by country, group by group, kind by kind, sorted by ascending location code.
 
 | Group | Roads |
 |---|---|
-| 0, 1 | From the previous location up to this one, in positive and in negative direction |
-| 2, 3 | Inside the location, for example between the ramps of a junction, in both directions |
-| 4–7 | Ramps (**Inferred**) |
+| 0, 1 | From the previous location up to this one, in positive (`neg → P`) and negative (`pos → P`) direction |
+| 2, 3 | Inside/at the location `P` itself, in positive and negative direction (supports extent-0 point messages) |
+| 4–7 | Ramps (optional) |
 
 Entry, 12 to 16 bytes:
 
 | Size | Type | Field |
 |---|---|---|
-| 2 | u16 | Kind << 12: 0 = complete, 1 or 2 = one end lies outside the parcel, 3 = both |
-| 2 | u16 | Length of the whole stretch in 10 m, the same in all parcels and levels |
-| 2, 2 | u16 | Number of link list records, index of the first |
-| 0, 2, 2, 4 | u16 | For kinds 1, 2 and 3: one, one and two distances in 10 m to the ends (**Partial**) |
+| 2 | u16 | `kind << 12`: `0` = complete inside parcel, `1` = starts outside (`d_before`), `2` = ends outside (`d_after`), `3` = both |
+| 2 | u16 | Length of the whole stretch in 10 m units (identical in all parcels and levels) |
+| 2, 2 | u16 | Number of link-list records, index of the first |
+| 0, 2, 2, 4 | u16 | For kinds 1, 2, 3: `d_before` (`k=1`), `d_after` (`k=2`), or `(d_before, d_after)` (`k=3`) in 10 m units |
 | 4 | u32 | Location code |
 
-Link list record, 12 bytes, a run of consecutive links of one MultiLink:
+Link-list record, 12 bytes, a consecutive run of segments in one MultiLink:
 
 | Size | Type | Field |
 |---|---|---|
 | 2 | u16 | Word offset of the MultiLink in the [road frame](ALLDATA_KWI.md#road-frame) |
-| 2 | u16 | Bit 15: against the direction of the points. Rest: number of the first link within the MultiLink |
-| 2 | u16 | Number of links − 1 |
-| 4 | u32 | ID of the first link |
-| 2 | u16 | Number of links − 1 again |
-
-To write it, the roads between neighbouring locations have to be traced through the road network, per direction and level.
+| 2 | u16 | Forward: starting segment index `j0`. Backward: `0x8000 \| (j0 + count)` (starting node index in reverse) |
+| 2 | u16 | Number of MultiLink segments in the run − 1 (`n1`) |
+| 4 | u32 | Lowest L0 link ID in the run |
+| 2 | u16 | Total L0 link ID span − 1 (`n2`; equals `n1` on L0, may exceed `n1` on collapsed L2/L4/L6 MultiLinks) |
 
 ## Where the data comes from
 

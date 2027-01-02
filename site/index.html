@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>osm2rnse: OpenStreetMap navigation discs for RNS-E 193</title>
-<meta name="description" content="Build navigation maps for the RNS-E 193 from OpenStreetMap. v0.1.1, real-car road-tested with live voice guidance.">
+<meta name="description" content="Build navigation maps for the RNS-E 193 from OpenStreetMap. v0.1.2, real-car road-tested with live voice guidance.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%2307080a'/%3E%3Cpath d='M3 4h6l4 4-4 4H3l3-4z' fill='%23dcdfe4'/%3E%3C/svg%3E">
 <link rel="preload" href="./assets/fonts/oxanium-latin.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="./styles.css">
@@ -38,7 +38,7 @@
   <div class="intro">
     <div>
       <h1 id="hero-title"><span lang="en">Your own maps for the RNS-E 193, built from OpenStreetMap.</span><span lang="de">Eigene Karten für das RNS-E 193, gebaut aus OpenStreetMap.</span></h1>
-      <p class="pill"><span lang="en">v0.1.1 · real-car road-tested with live voice guidance (RNS-E 193)</span><span lang="de">v0.1.1 · straßenerprobt mit Live-Sprachausgabe (RNS-E 193)</span></p>
+      <p class="pill"><span lang="en">v0.1.2 · real-car road-tested with live voice guidance (RNS-E 193)</span><span lang="de">v0.1.2 · straßenerprobt mit Live-Sprachausgabe (RNS-E 193)</span></p>
     </div>
     <div>
       <p class="lead"><span lang="en">osm2rnse turns an .osm.pbf or .gpkg extract into a routable DVD-ISO or SD card image with map, Highway Mode splitscreen, road shields, custom POIs, SDS speech spelling, voice guidance, and RDS-TMC traffic info. Pure Python — Linux, macOS, and Windows.</span><span lang="de">osm2rnse macht aus einem .osm.pbf- oder .gpkg-Auszug ein routingfähiges DVD-ISO oder SD-Image mit Karte, Autobahn-Splitscreen, Straßenschildern, eigenen POIs, SDS-Buchstabieren, Sprachausgabe und RDS-TMC-Verkehrsdaten. Reines Python — Linux, macOS und Windows.</span></p>
@@ -56,7 +56,7 @@
   <aside class="plate" aria-labelledby="rel-title">
     <div class="plate-head"><h2 id="rel-title"><span class="dot" aria-hidden="true"></span><span lang="en">Latest Release</span><span lang="de">Neueste Version</span><span id="rel-live" hidden> · Live</span></h2><span class="micro">v0.1</span></div>
     <dl>
-      <div><dt>Tag</dt><dd id="rel-tag">v0.1.1</dd></div>
+      <div><dt>Tag</dt><dd id="rel-tag">v0.1.2</dd></div>
       <div><dt><span lang="en">Published</span><span lang="de">Veröffentlicht</span></dt><dd id="rel-date"><span lang="en">see releases</span><span lang="de">siehe Releases</span></dd></div>
     </dl>
     <ul class="downloads">
@@ -142,7 +142,7 @@
   <header class="sec-head"><span class="num">03</span><h2 id="testing-title"><span lang="en">Real-hardware testers wanted</span><span lang="de">Tester mit echter Hardware gesucht</span></h2></header>
   <div class="deck">
     <div>
-      <p><span lang="en">Real-car road tests on an RNS-E 193 (SD Slot 2, pcbbc 0310) shaped v0.1.1 (fixing long-distance L8→L10 guidance &amp; roundabout dropouts, on top of clean-room /SDS/SML/ speech spelling lists, Highway Mode splitscreen with upcoming exits, parking, rest areas &amp; minute timers, spoken motorway refs &amp; signposts, Custom POIs with custom coloured icons, Europe-wide district search, left/right arrival announcements, 5-platform apps, Geofabrik downloads, SD Partition 2 updates, and clean-room TMC). Real-car reports decide what gets refined next. Failures count.</span><span lang="de">Echte Testfahrten auf einem RNS-E 193 (SD-Slot 2, pcbbc 0310) haben v0.1.1 geprägt (Fix für Langstrecken-L8→L10-Zielführungs- &amp; Kreisverkehr-Abbrüche, aufbauend auf Clean-Room /SDS/SML/-Sprach-Buchstabierlisten, Autobahn-Splitscreen mit kommenden Ausfahrten, Parkplätzen, Raststätten &amp; Minuten-Timern, gesprochenen Autobahnnummern &amp; Richtungsschildern, eigenen POIs mit farbigen Icons, europaweiter Stadtteil-Suche, Links-/Rechts-Ankunftsansage, 5-Plattform-Apps, Geofabrik-Download, SD-Partition-2-Updater und Clean-Room-TMC). Weitere Berichte entscheiden über die nächsten Schritte. Auch Fehlschläge zählen.</span></p>
+      <p><span lang="en">Real-car road tests on an RNS-E 193 (SD Slot 2, pcbbc 0310) shaped v0.1.2 (Live-TMC parcel Frame 3 map overlay &amp; dynamic detour link tables across L0–L6, L8→L10 guidance fix, clean-room /SDS/SML/ speech spelling lists, Highway Mode splitscreen, Custom POIs with custom coloured icons, Europe-wide district search, left/right arrival announcements, 5-platform apps, Geofabrik downloads, SD Partition 2 updates, and clean-room TMC). Real-car reports decide what gets refined next. Failures count.</span><span lang="de">Echte Testfahrten auf einem RNS-E 193 (SD-Slot 2, pcbbc 0310) haben v0.1.2 geprägt (Live-TMC Parcel-Frame-3-Kartenmarkierung &amp; dynamische Umfahrung über L0–L6, L8→L10-Zielführungs-Fix, Clean-Room /SDS/SML/-Sprach-Buchstabierlisten, Autobahn-Splitscreen, eigene POIs mit farbigen Icons, europaweite Stadtteil-Suche, Links-/Rechts-Ankunftsansage, 5-Plattform-Apps, Geofabrik-Download, SD-Partition-2-Updater und Clean-Room-TMC). Weitere Berichte entscheiden über die nächsten Schritte. Auch Fehlschläge zählen.</span></p>
       <ul class="safety">
         <li><span lang="en">At your own risk; never modify the firmware.</span><span lang="de">Auf eigenes Risiko; die Firmware nie verändern.</span></li>
         <li><span lang="en">Test while parked and keep your original media.</span><span lang="de">Im Stand testen und das Originalmedium aufheben.</span></li>

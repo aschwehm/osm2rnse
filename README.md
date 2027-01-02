@@ -2,7 +2,7 @@
 
 [English](README.md) | [Deutsch](README.de.md)
 
-![Version 0.1.1](https://img.shields.io/badge/version-0.1.1-blue)
+![Version 0.1.2](https://img.shields.io/badge/version-0.1.2-blue)
 [![CI](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml)
 [![Release](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
@@ -36,15 +36,14 @@ On-screen menus and controls belong to that firmware and its rights holders.*
 > `v0.0.3b` passed a **live real-car road test on an Audi RNS-E 193** (`pcbbc 0310` firmware, SD Slot 2 `0x96`):
 > 2D/3D maps, search, routing, roundabout exit announcements, one-way icons, 3–4 s rerouting, clean zoomed-out
 > overview labels, and **spoken `VOICEDAT.KWI` voice guidance over car speakers** all worked.
-> **`v0.1.1`** fixes a critical real-car long-distance routing bug where active voice guidance, roundabout
-> announcements, and the blue route line disappeared on regional/highway routes (e.g. B50 Kommen → Belginum):
-> `ALLDATA.KWI` now emits `L10`/`L12` overview parcels with exact per-level `PARMAN` tables and guarantees
-> `REGION R → ALLDATA R+2` (`L8 → L10`) ancestor parcel coverage for every `L0` parcel.
-> Built on **`v0.1.0`** (**clean-room SDS speech spelling lists `/SDS/SML/`** for *"Zielort eingeben"* /
-> *"Straße eingeben"*, **Highway Mode splitscreen** with upcoming exits, `P` parking, rest/service areas,
-> live `Xmin` timers, spoken motorway refs & `RG` signposts, **Custom POIs with custom coloured icons**,
-> **Europe-wide district-under-city search**, **left/right house-number arrival announcements**, **5-platform
-> standalone apps**, **Geofabrik downloads**, **non-destructive SD Partition 2 updates**, and **clean-room RDS-TMC**).
+> **`v0.1.2`** adds **Live-TMC map overlay & dynamic route detour tables (`ALLDATA.KWI` parcel Frame 3)** across
+> `L0`, `L2`, `L4`, and `L6`: directed TMC location stretches are traced onto opposing motorway carriageways and
+> regional roads (supporting single- and multi-country border parcels) so received RDS-TMC traffic events can be
+> shown directly on the 2D/3D map and factored into dynamic rerouting.
+> Built on **`v0.1.1`** (full `L10`/`L12` overview parcels & `L8→L10` guidance fix) and **`v0.1.0`** (**clean-room
+> SDS speech spelling lists `/SDS/SML/`**, **Highway Mode splitscreen**, **Custom POIs with custom coloured icons**,
+> **Europe-wide district-under-city search**, **left/right arrival announcements**, **5-platform standalone apps**,
+> **Geofabrik downloads**, **non-destructive SD Partition 2 updates**, and **clean-room RDS-TMC**).
 > Use at your own risk and do **not** modify the unit's firmware.
 
 If you own an RNS-E 193 and want to try a disc, please
@@ -83,7 +82,7 @@ Failures are as useful as successes. Read [hardware testing](docs/HARDWARE_TESTI
 | `05.CMP` `EXPBPE` compression (about 50% smaller) | ✅ |
 | Pure-Python ISO 9660, `0x96` SD images (FAT16 + FAT32, 4/8/16/32 GB presets, `--sd-fit-data`) & non-destructive Partition 2 updater (`--update-sd`, keeps MP3s bit-identical; verified on `.img`, real physical card writes need testing) | ✅ |
 | Built-in Geofabrik region downloader (`--list-regions`, `--download`, resumable HTTPS + MD5 check) in CLI & GUI | ✅ |
-| Clean-room RDS-TMC traffic database (`ALLDATA.KWI` record `27` from OSM `TMC:*` tags + optional `--tmc-lcl`): `Info` list, detail view, road shields & hazard icons (emulator-verified; OSM-only covers ~2% of DE codes — supply an ISO 14819-3 LCL for full coverage) | ✅ |
+| Clean-room RDS-TMC traffic database (`ALLDATA.KWI` record `27` + parcel `Frame 3` link tables across L0/L2/L4/L6 from OSM `TMC:*` tags + optional `--tmc-lcl`): `Info` list, detail view, map overlay & dynamic detour link tables (OSM-only covers ~2% of DE codes — supply an ISO 14819-3 LCL for full coverage) | ✅ |
 | Standalone GUI & CLI across Linux (`x86_64` AppImage), macOS (`arm64` & `x86_64` `.app`), and Windows (`x64` & `arm64` `.exe`) with map area selector & Voice Studio | ✅ |
 | Spoken voice guidance (`VOICEDAT.KWI`: WAV folder, Piper CPU, Qwen3-TTS GPU) — verified in real car | ✅ |
 

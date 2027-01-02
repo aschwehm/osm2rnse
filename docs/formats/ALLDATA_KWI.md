@@ -70,8 +70,8 @@ PDMDH -> level record (LMR) -> block set record -> block table -> parcel table -
 | 36 + 4·nreg | 6 × (u32, u16) | Frame table: word offset from parcel start, size in words (`FFFFFFFF, 0` for omitted frames, e.g. frame 0 on L10/L12) |
 | 72 + 4·nreg | 8 × (u32, u16) | Neighbour parcels (clockwise from north), `FFFFFFFF, 0` where absent |
 
-Frames 0..2 are road, background and name data; frame 3 is the TMC location-to-link table (documented in
-[TMC.md](TMC.md), not yet emitted by `kiwi_writer.py`); frame 4 (`EXT[1]`, magic `0xAF540100`) links L0 motorway
+Frames 0..2 are road, background and name data; frame 3 is the TMC location-to-link table (emitted across L0, L2, L4,
+and L6 by `tmc_writer.py`, documented in [TMC.md](TMC.md)); frame 4 (`EXT[1]`, magic `0xAF540100`) links L0 motorway
 MultiLinks to `mhr[18]` for [Highway Mode splitscreen](HIGHWAY_AND_SIGNPOSTS.md); frame 5 is unused. A parcel is kept below 115,000 bytes
 (dense parcels are thinned: labels first, then minor roads).
 

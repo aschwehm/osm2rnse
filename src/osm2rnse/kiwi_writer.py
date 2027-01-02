@@ -76,7 +76,17 @@ from osm2rnse.index_writer import (
 )
 from osm2rnse.osm_reader import HighwayFacility, OsmDataset
 from osm2rnse.poi_writer import PoiIndexStats, build_poi_index_files, build_poi_indexdat_kwi
-from osm2rnse.tmc_writer import MHR_INDEX, WINDOW_BYTES, TmcBuildStats, build_tmc_database, read_location_list
+from osm2rnse.tmc_writer import (
+    MHR_INDEX,
+    TMC_FRAME3_LEVELS,
+    WINDOW_BYTES,
+    TmcBuildStats,
+    TmcStretch,
+    build_parcel_frame3,
+    build_tmc_database_with_tables,
+    read_location_list,
+    trace_tmc_stretches,
+)
 from osm2rnse.verpara_writer import MID_BYTES, build_pct2mng_kwi, build_verpara_kwi, shield_code
 
 SECTOR_SIZE = 2048
@@ -1087,6 +1097,7 @@ def _assemble_parcel_binary(
     name_bytes: bytes,
     region_keys: tuple[int, ...],
     country_code: int | None = None,
+    frame3_bytes: bytes = b"",
     frame4_bytes: bytes = b"",
 ) -> bytes:
     spec = LEVEL_BY_ID[pdata.level]
@@ -1100,10 +1111,16 @@ def _assemble_parcel_binary(
     off0 = hdr_size
     off1 = off0 + len(road_bytes)
     off2 = off1 + len(bkgd_bytes)
-    off4 = off2 + len(name_bytes)
+    off3 = off2 + len(name_bytes)
+    off4 = off3 + len(frame3_bytes)
     f0_entry = (
         struct.pack(">IH", off0 // 2, _u16_words(len(road_bytes)))
         if road_bytes
+        else struct.pack(">IH", 0xFFFFFFFF, 0)
+    )
+    f3_entry = (
+        struct.pack(">IH", off3 // 2, _u16_words(len(frame3_bytes)))
+        if frame3_bytes
         else struct.pack(">IH", 0xFFFFFFFF, 0)
     )
     f4_entry = (
@@ -1115,7 +1132,7 @@ def _assemble_parcel_binary(
         f0_entry
         + struct.pack(">IH", off1 // 2, _u16_words(len(bkgd_bytes)))
         + struct.pack(">IH", off2 // 2, _u16_words(len(name_bytes)))
-        + struct.pack(">IH", 0xFFFFFFFF, 0)
+        + f3_entry
         + f4_entry
         + struct.pack(">IH", 0xFFFFFFFF, 0)
     )
@@ -1142,7 +1159,7 @@ def _assemble_parcel_binary(
         + mfde
         + neighbors
     )
-    parcel = bytearray(fixed + road_bytes + bkgd_bytes + name_bytes + frame4_bytes)
+    parcel = bytearray(fixed + road_bytes + bkgd_bytes + name_bytes + frame3_bytes + frame4_bytes)
     while len(parcel) % LOG_SIZE:
         parcel.append(0)
     return bytes(parcel)
@@ -1254,6 +1271,7 @@ def _assemble_parcel(
     region_keys: tuple[int, ...],
     cross: Mapping[RoadEnd, int] | None = None,
     encoded_mls_out: list[EncodedMultiLinkInfo] | None = None,
+    frame3_bytes: bytes = b"",
     frame4_bytes: bytes = b"",
 ) -> tuple[bytes, list[RoutableLink], int]:
     """Serialize a parcel as it is; raise ParcelTooLarge if it does not fit."""
@@ -1284,6 +1302,7 @@ def _assemble_parcel(
         name_frame,
         region_keys,
         country_codes[0] if country_codes else None,
+        frame3_bytes=frame3_bytes,
         frame4_bytes=frame4_bytes,
     )
     if len(raw) > MAX_PARCEL_BYTES:
@@ -1707,13 +1726,23 @@ def _prepare_l0_blob(task: tuple[Any, tuple[str, ...]]) -> tuple[int, bool, byte
     return code, trimmed, pickle.dumps(fitted), rows
 
 
+def _extract_road_frame(pbytes: bytes) -> bytes:
+    """Return frame[0] (road frame) bytes from an assembled parcel binary."""
+    nreg = struct.unpack_from(">H", pbytes, 34)[0]
+    f0_off_w, f0_sz_w = struct.unpack_from(">IH", pbytes, 36 + 4 * nreg)
+    if f0_off_w == 0xFFFFFFFF or f0_sz_w == 0:
+        return b""
+    return pbytes[f0_off_w * 2 : (f0_off_w + f0_sz_w) * 2]
+
+
 def _encode_l0_parcel(
     task: tuple[Any, ...],
-) -> tuple[bytes, list[HighwayEntry], bytes, int, int]:
-    """Serialize a parcel of _number_links() with its final link IDs, optional frame[4] and RG frame."""
+) -> tuple[bytes, list[HighwayEntry], bytes, int, int, int]:
+    """Serialize a parcel of _number_links() with its final link IDs, optional frame[3], frame[4], and RG frame."""
     blob, code, region_key, ids, backs, cross = task[:6]
     facs: list[HighwayFacility] = task[6] if len(task) > 6 else []
     voice_map: dict[str, tuple[int, int]] | None = task[7] if len(task) > 7 else None
+    tmc_stretches: Sequence[TmcStretch] = task[8] if len(task) > 8 else ()
     pdata: ParcelData = pickle.loads(blob)
     for road, link_id, back in zip(pdata.roads, array("I", ids), backs):
         road.link_id, road.routable = link_id, link_id != 0  # 0: cut off from the network, only drawn
@@ -1727,22 +1756,36 @@ def _encode_l0_parcel(
     else:
         raw = _assemble_parcel(pdata, True, 0, (code,), (region_key,), cross)[0]
 
+    f4 = b""
     hwy_entries: list[HighwayEntry] = []
     if facs:
         hwy_entries, hwy_links, _ = match_highway_facilities_to_parcel(pdata, encoded_mls, facs, next_fid=1)
         if hwy_links:
             f4 = build_parcel_frame4(hwy_links)
-            try:
-                raw = _assemble_parcel(
-                    pdata, True, 0, (code,), (region_key,), cross, frame4_bytes=f4
-                )[0]
-            except ParcelTooLarge:
+
+    f3 = build_parcel_frame3(_extract_road_frame(raw), tmc_stretches) if tmc_stretches else b""
+    f3_bytes = 0
+    if f3 or f4:
+        try:
+            raw = _assemble_parcel(
+                pdata, True, 0, (code,), (region_key,), cross, frame3_bytes=f3, frame4_bytes=f4
+            )[0]
+            f3_bytes = len(f3)
+        except ParcelTooLarge:
+            if f3 and f4:
+                try:
+                    raw = _assemble_parcel(
+                        pdata, True, 0, (code,), (region_key,), cross, frame4_bytes=f4
+                    )[0]
+                except ParcelTooLarge:
+                    hwy_entries = []
+            elif f4:
                 hwy_entries = []
 
     sp_stats = HighwayBuildStats()
     signposts = extract_parcel_signposts(pdata, encoded_mls, voice_map=voice_map, facilities=facs, stats=sp_stats)
     rg_bytes = build_rg_frame(pdata, signposts, country_code=code) if signposts else b""
-    return raw, hwy_entries, rg_bytes, sp_stats.n_signposts, sp_stats.n_voiced_signposts
+    return raw, hwy_entries, rg_bytes, sp_stats.n_signposts, sp_stats.n_voiced_signposts, f3_bytes
 
 
 def _quarter_of(pdata: ParcelData, column: int, row: int) -> ParcelData:
@@ -1773,13 +1816,14 @@ def _quarter_of(pdata: ParcelData, column: int, row: int) -> ParcelData:
 
 
 def _encode_map_parcel(
-    task: tuple[Any, tuple[str, ...] | None, tuple[int, ...], list[tuple[bool, bytes]] | None, tuple[int, int] | None],
-) -> tuple[bytes, bool]:
-    """Serialize a parcel, or a quarter of it, without own links.
+    task: tuple[Any, ...],
+) -> tuple[bytes, bool, int]:
+    """Serialize a parcel, or a quarter of it, without own links (plus optional TMC frame 3).
 
     ``linked`` are its roads from _linked_map_roads(), if any.
     """
-    packed, countries, region_keys, linked, quarter = task
+    packed, countries, region_keys, linked, quarter = task[:5]
+    tmc_stretches: Sequence[TmcStretch] = task[5] if len(task) > 5 else ()
     pdata = unpack_parcel(packed)
     codes = (_parcel_country_code(pdata, countries),) if countries else None
     if quarter is not None:
@@ -1790,7 +1834,16 @@ def _encode_map_parcel(
             roads += [r if has_ids else replace(r, link_id=0, span=0, nodes=()) for r in pickle.loads(blob)]
         pdata = replace(pdata, roads=roads)
     fitted, raw, _links, _next = _fit_parcel(pdata, False, 1, codes, region_keys)
-    return raw, fitted is not pdata
+    f3_bytes = 0
+    if tmc_stretches and fitted.level in TMC_FRAME3_LEVELS:
+        f3 = build_parcel_frame3(_extract_road_frame(raw), tmc_stretches)
+        if f3:
+            try:
+                raw = _assemble_parcel(fitted, False, 1, codes, region_keys, frame3_bytes=f3)[0]
+                f3_bytes = len(f3)
+            except ParcelTooLarge:
+                pass
+    return raw, fitted is not pdata, f3_bytes
 
 
 def _map_roads_of_region(task: tuple[int, int, list[tuple]]) -> dict[tuple[int, int], bytes]:
@@ -1900,6 +1953,8 @@ def _assemble_alldata_internal(
     tmc: bytes = b"",
     highway_facilities: Sequence[HighwayFacility] = (),
     signpost_voice_map: Mapping[str, tuple[int, int]] | None = None,
+    tmc_tables: Mapping[tuple[int, int], Sequence[Any]] | None = None,
+    tmc_stats: TmcBuildStats | None = None,
 ) -> tuple[bytes, BuildStats, list[Level], list[RegionPartition]]:
     """Build ALLDATA.KWI; also return the routing graph (Level 2 first) and the regions for REGION.KWI.
 
@@ -1937,11 +1992,33 @@ def _assemble_alldata_internal(
     all_parcel_blobs: list[tuple[tuple[int, int, int], int, int, tuple[int, int | None], bytes]] = []
     hierarchy: list[Level] = []
     numbered = _NumberedParcels()
+    tmc_stretches_all: list[TmcStretch] = []
+    tmc_by_l0: dict[tuple[int, int], list[TmcStretch]] = {}
     if routing and l0_parcels:
         numbered = _number_links(l0_parcels, parcel_to_region, countries, pool)
         links_by_region = {p.region_idx: numbered.links.get(p.region_idx, []) for p in partitions}
         stats.routable_links = sum(len(x) for x in links_by_region.values())
         hierarchy = build_hierarchy(links_by_region, *l0_metric_scales(0.5 * (overall[1] + overall[3])))
+        if tmc_tables:
+            tmc_stretches_all = trace_tmc_stretches(tmc_tables, links_by_region, 0.5 * (overall[1] + overall[3]))
+            for st in tmc_stretches_all:
+                for pkey in st.l0_parcels:
+                    tmc_by_l0.setdefault(pkey, []).append(st)
+            if tmc_stats is not None:
+                tmc_stats.stretches = len(tmc_stretches_all)
+
+    def _tmc_buckets_for_level(level: int, parts: int) -> dict[tuple[int, int], list[TmcStretch]]:
+        if not tmc_stretches_all or level not in TMC_FRAME3_LEVELS:
+            return {}
+        buckets: dict[tuple[int, int], list[TmcStretch]] = {}
+        for st in tmc_stretches_all:
+            cells_seen: set[tuple[int, int]] = set()
+            for gx0, gy0 in st.l0_parcels:
+                cell = ((gx0 * parts) >> level, (gy0 * parts) >> level)
+                if cell not in cells_seen:
+                    cells_seen.add(cell)
+                    buckets.setdefault(cell, []).append(st)
+        return buckets
 
     def encode_map_level(
         pmap: Mapping[tuple[int, int], ParcelData],
@@ -1949,16 +2026,18 @@ def _assemble_alldata_internal(
         keys: list[tuple[int, int]],
         regions: dict[tuple[int, int], int],
         parts: int,
-    ) -> list[tuple[bytes, bool]]:
+    ) -> list[tuple[bytes, bool, int]]:
         """Serialize the parcels of a level without own links; with parts = 2 every one as four quarters."""
         has_regions = LEVEL_BY_ID[level].nrsize_words > 0
         linked = _linked_map_roads(level, hierarchy, numbered.style, pool, parts) if (hierarchy and has_regions) else {}
+        tmc_buckets = _tmc_buckets_for_level(level, parts)
 
         def tasks() -> Iterator[tuple]:
             for key in keys:
                 for row in range(parts):
                     for column in range(parts):
-                        found, roads = linked.get((key[0] * parts + column, key[1] * parts + row), ((), None))
+                        cell = (key[0] * parts + column, key[1] * parts + row)
+                        found, roads = linked.get(cell, ((), None))
                         if has_regions:
                             found = found or (_region_above(regions[key], level, hierarchy),)
                             region_keys = tuple(max(level, 2) << 26 | region for region in found)
@@ -1970,6 +2049,7 @@ def _assemble_alldata_internal(
                             region_keys,
                             roads,
                             None if parts == 1 else (column, row),
+                            tmc_buckets.get(cell, ()),
                         )
 
         return list(pool.map(_encode_map_parcel, tasks()))
@@ -1993,18 +2073,28 @@ def _assemble_alldata_internal(
         stats.total_parcels += len(keys)
         regions = {key: _region_for_parcel(level, key, parcel_to_region, partitions) for key in keys}
         level_bits = max(level, 2) << 26
-        encoded: Iterator[tuple[bytes, bool]]
+        encoded: Iterator[tuple[bytes, bool, int]]
         if level == 0 and numbered.parcels:
 
             def l0_tasks() -> Iterator[tuple]:
                 for key in keys:
                     code, _trimmed, blob, ids, backs, cross = numbered.parcels[key]
-                    yield blob, code, level_bits | regions[key], ids, backs, cross, facs_by_l0.get(key, []), vmap_dict
+                    yield (
+                        blob,
+                        code,
+                        level_bits | regions[key],
+                        ids,
+                        backs,
+                        cross,
+                        facs_by_l0.get(key, []),
+                        vmap_dict,
+                        tmc_by_l0.get(key, ()),
+                    )
 
             trims = [numbered.parcels[key][1] for key in keys]
             l0_results = list(pool.map(_encode_l0_parcel, l0_tasks()))
-            patched_l0: list[tuple[bytes, bool]] = []
-            for key, (raw_p, local_entries, rg_bytes, n_sp, n_vsp), trimmed in zip(keys, l0_results, trims):
+            patched_l0: list[tuple[bytes, bool, int]] = []
+            for key, (raw_p, local_entries, rg_bytes, n_sp, n_vsp, f3_sz), trimmed in zip(keys, l0_results, trims):
                 if local_entries:
                     fid_offset = len(all_hwy_entries)
                     raw_p = _patch_frame4_fids(raw_p, fid_offset)
@@ -2026,20 +2116,23 @@ def _assemble_alldata_internal(
                     hwy_stats.n_signposts += n_sp
                     hwy_stats.n_voiced_signposts += n_vsp
                     hwy_stats.rg_bytes += len(rg_bytes)
-                patched_l0.append((raw_p, trimmed))
+                patched_l0.append((raw_p, trimmed, f3_sz))
             encoded = iter(patched_l0)
         else:
             encoded = iter(encode_map_level(pmap, level, keys, regions, 1))
         parts = 1
         results = list(encoded)
-        if level >= DIVIDED_LEVEL and any(trimmed for _pbytes, trimmed in results):
+        if level >= DIVIDED_LEVEL and any(trimmed for _pbytes, trimmed, _f3 in results):
             # As on the reference disc. All parcels of the level, so that the quarters only have quarters as neighbours
             parts = 2
             results = encode_map_level(pmap, level, keys, regions, parts)
         cells = [(gx * parts + i, gy * parts + j) for gx, gy in keys for j in range(parts) for i in range(parts)]
-        for (cx, cy), (pbytes, trimmed) in zip(cells, results):
+        for (cx, cy), (pbytes, trimmed, f3_sz) in zip(cells, results):
             stats.trimmed_parcels += trimmed
             stats.max_parcel_bytes = max(stats.max_parcel_bytes, len(pbytes))
+            if f3_sz and tmc_stats is not None:
+                tmc_stats.frame3_parcels += 1
+                tmc_stats.frame3_bytes += f3_sz
             bsmr_idx, blk_idx, par_idx = locate_parcel(cx // parts, cy // parts, LEVEL_BY_ID[level])[:3]
             quarter = None if parts == 1 else 2 * (cy % 2) + cx % 2
             all_parcel_blobs.append(((level, cx, cy), bsmr_idx, blk_idx, (par_idx, quarter), pbytes))
@@ -2207,10 +2300,10 @@ def build_kiwi_disc_files(
     """
     overall_bbox = _overall_parcel_bbox(tiled_parcels, bbox)
     countries = map_countries(dataset, overall_bbox, country)
-    tmc, tmc_stats = b"", None
+    tmc, tmc_stats, tmc_tables = b"", None, {}
     if enable_tmc:
         listed = read_location_list(tmc_lcl_path) if tmc_lcl_path else []
-        tmc, tmc_stats = build_tmc_database(dataset, listed)
+        tmc, tmc_stats, tmc_tables = build_tmc_database_with_tables(dataset, listed)
     hwy_facs = dataset.highway_facilities if (enable_highway_mode and dataset is not None) else ()
     alldata, stats, hierarchy, partitions = _assemble_alldata_internal(
         tiled_parcels,
@@ -2223,6 +2316,8 @@ def build_kiwi_disc_files(
         tmc=tmc,
         highway_facilities=hwy_facs,
         signpost_voice_map=signpost_voice_map,
+        tmc_tables=tmc_tables if tmc else None,
+        tmc_stats=tmc_stats,
     )
     stats.tmc_stats = tmc_stats
     extra_files: dict[str, bytes] = {}

@@ -2,7 +2,7 @@
 
 [English](README.md) | [Deutsch](README.de.md)
 
-![Version 0.1.1](https://img.shields.io/badge/version-0.1.1-blue)
+![Version 0.1.2](https://img.shields.io/badge/version-0.1.2-blue)
 [![CI](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml)
 [![Release](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
@@ -36,15 +36,14 @@ Menüs und Bedienelemente gehören zu dieser Firmware und ihren Rechteinhabern.*
 > `v0.0.3b` hat die **Live-Testfahrt auf einem echten Audi RNS-E 193** (`pcbbc 0310`, SD-Slot 2 `0x96`) bestanden:
 > 2D/3D-Karte, Zielsuche, Routing, Kreisverkehr-Ausfahrtsansagen, Einbahn-Symbole, 3–4-s-Rerouting, saubere
 > Übersichtskarte und **gesprochene `VOICEDAT.KWI`-Sprachausgabe über die Autolautsprecher** liefen stabil.
-> **`v0.1.1`** behebt einen kritischen Langstrecken-Routing-Bug aus dem echten Auto, bei dem ab einer
-> Kachelgrenze (z. B. B50 Kommen → Kreisel Belginum) Sprachansagen, Kreisverkehr-Erkennung und blaue
-> Routenlinie abbrachen: `ALLDATA.KWI` schreibt jetzt `L10`/`L12`-Übersichts-Parcels mit exakter
-> `PARMAN`-Größe je Ebene und garantiert durchgehende `REGION R → ALLDATA R+2` (`L8 → L10`)-Abdeckung.
-> Aufbauend auf **`v0.1.0`** (**Clean-Room SDS-Sprach-Buchstabierlisten `/SDS/SML/`** für *„Zielort eingeben“* /
-> *„Straße eingeben“*, **Autobahn-Splitscreen / Highway Mode** mit kommenden Ausfahrten, `P`-Parkplätzen,
-> Raststätten, Live-`Xmin`-Timern, gesprochenen Autobahnnummern & `RG`-Richtungsschildern, **eigenen POIs mit
-> eigenen farbigen Icons**, **europaweiter Stadtteil-Suche**, **Links-/Rechts-Ankunftsansage bei Hausnummern**,
-> **5-Plattform-Apps**, **Geofabrik-Downloader**, **nicht-destruktivem SD-Partition-2-Updater** und **Clean-Room RDS-TMC**).
+> **`v0.1.2`** ergänzt **Live-TMC-Kartenmarkierung & dynamische Stau-Umfahrung (`ALLDATA.KWI` Parcel Frame 3)**
+> über `L0`, `L2`, `L4` und `L6`: gerichtete TMC-Abschnitte werden auf getrennte Autobahn-Richtungsfahrbahnen und
+> Bundes-/Landesstraßen (inkl. Mehrländer-Grenz-Parcels) abgebildet, sodass empfangene RDS-TMC-Meldungen direkt
+> auf der 2D/3D-Karte angezeigt und für dynamische Umleitungen berücksichtigt werden können.
+> Aufbauend auf **`v0.1.1`** (`L10`/`L12`-Overview-Parcels & `L8→L10`-Zielführungs-Fix) und **`v0.1.0`**
+> (**Clean-Room SDS-Sprach-Buchstabierlisten `/SDS/SML/`**, **Autobahn-Splitscreen / Highway Mode**, **eigene POIs
+> mit farbigen Icons**, **europaweite Stadtteil-Suche**, **Links-/Rechts-Ankunftsansage**, **5-Plattform-Apps**,
+> **Geofabrik-Downloader**, **nicht-destruktiver SD-Partition-2-Updater** und **Clean-Room RDS-TMC**).
 > Nutzung auf eigenes Risiko, die Gerätefirmware **nicht** verändern.
 
 Du hast ein RNS-E 193 und willst eine Disc ausprobieren? Dann
@@ -84,7 +83,7 @@ oder kopiere diese Tabelle:
 | `05.CMP`-`EXPBPE`-Kompression (etwa 50 % kleiner) | ✅ |
 | ISO 9660 in reinem Python, `0x96`-SD-Images (FAT16 + FAT32, 4/8/16/32-GB-Presets, `--sd-fit-data`) & nicht-destruktiver Partition-2-Updater (`--update-sd`, MP3s bleiben bit-identisch; auf `.img` geprüft, echte Rohkarten-Tests gesucht) | ✅ |
 | Eingebauter Geofabrik-Regions-Downloader (`--list-regions`, `--download`, HTTPS mit Resume & MD5-Prüfung) in CLI & GUI | ✅ |
-| Clean-Room RDS-TMC-Datenbank (`ALLDATA.KWI` Record `27` aus OSM-`TMC:*`-Tags + optional `--tmc-lcl`): `Info`-Liste, Detailansicht, Straßenschilder & Warnsymbole (im Emulator geprüft; reine OSM-Tags decken in DE nur ~2 % ab — für volle Abdeckung eigene ISO-14819-3-LCL einbinden) | ✅ |
+| Clean-Room RDS-TMC-Datenbank (`ALLDATA.KWI` Record `27` + Parcel-`Frame 3`-Linktabellen über L0/L2/L4/L6 aus OSM-`TMC:*`-Tags + optional `--tmc-lcl`): `Info`-Liste, Detailansicht, Kartenanzeige & dynamische Umfahrung (reine OSM-Tags decken in DE nur ~2 % ab — für volle Abdeckung eigene ISO-14819-3-LCL einbinden) | ✅ |
 | Standalone-GUI & CLI für Linux (`x86_64` AppImage), macOS (`arm64` & `x86_64` `.app`) und Windows (`x64` & `arm64` `.exe`) mit Ausschnittwahl & Voice Studio | ✅ |
 | Sprachausgabe (`VOICEDAT.KWI`: WAV-Ordner, Piper CPU, Qwen3-TTS GPU) — im echten Auto geprüft | ✅ |
 

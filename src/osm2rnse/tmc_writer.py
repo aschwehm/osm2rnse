@@ -8,20 +8,24 @@ Layout: docs/formats/TMC.md.
 
 from __future__ import annotations
 
+import bisect
 import csv
+import heapq
 import io
 import math
 import re
 import struct
 import zipfile
 import zlib
-from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from osm2rnse.countries import COUNTRIES
+from osm2rnse.kiwi_geo import KIWI_LAT_MIN, KIWI_LON_MIN, LEVEL_BY_ID, LINK_RAMP
 from osm2rnse.osm_reader import MAX_TMC_CODE, OsmDataset, RoadFeature, TmcLocation
+from osm2rnse.region_writer import RoutableLink, l0_metric_scales
 from osm2rnse.verpara_writer import shield_code
 
 SECTOR = 2048
@@ -1460,6 +1464,9 @@ class TmcBuildStats:
     from_list: int = 0  # locations that a location code list supplied
     events: int = 0
     bytes: int = 0
+    stretches: int = 0  # traced directed stretches for parcel frame 3 (map overlay & detours)
+    frame3_parcels: int = 0  # number of map parcels (L0/L2/L4/L6) carrying TMC frame 3
+    frame3_bytes: int = 0  # total bytes of TMC frame 3 across all map parcels
 
 
 def _latin1(text: str) -> bytes:
@@ -1627,11 +1634,10 @@ def _event_frame(events: list[TmcEvent], texts: _Texts) -> bytes:
     return b"".join((head, part1, part2, part3))
 
 
-def build_tmc_database(dataset: OsmDataset | None, extra: Iterable[TmcLocation] = ()) -> tuple[bytes, TmcBuildStats]:
-    """Build the TMC database from the tags of a dataset and the locations of a list, which come first.
-
-    Returns b"" when there is no usable location: the unit then runs without TMC.
-    """
+def build_tmc_database_with_tables(
+    dataset: OsmDataset | None, extra: Iterable[TmcLocation] = ()
+) -> tuple[bytes, TmcBuildStats, dict[tuple[int, int], list[TmcLocation]]]:
+    """Build the TMC database and also return the merged location tables for parcel frame 3."""
     stats = TmcBuildStats()
     listed = [replace(loc) for loc in extra]
     from_list = {(loc.cid, loc.table, loc.code) for loc in listed}
@@ -1650,7 +1656,7 @@ def build_tmc_database(dataset: OsmDataset | None, extra: Iterable[TmcLocation] 
         tables.setdefault(key[:2], []).append(loc)
         stats.from_list += key in from_list
     if not tables:
-        return b"", stats
+        return b"", stats, {}
     kinds = Counter(loc.kind if loc.code not in OWN_ROAD_CODES else "own" for rows in tables.values() for loc in rows)
     stats.points, stats.linears, stats.areas = kinds["P"], kinds["L"], kinds["A"]
     stats.own_roads = kinds.pop("own", 0)
@@ -1672,4 +1678,600 @@ def build_tmc_database(dataset: OsmDataset | None, extra: Iterable[TmcLocation] 
     out = b"".join((media_id, struct.pack(">HH", 0xAF50, 0), head, *frames))
     out += b"\0" * (max(WINDOW_BYTES, -(-len(out) // SECTOR) * SECTOR) - len(out))
     stats.bytes = len(out)
+    return out, stats, tables
+
+
+def build_tmc_database(dataset: OsmDataset | None, extra: Iterable[TmcLocation] = ()) -> tuple[bytes, TmcBuildStats]:
+    """Build the TMC database from the tags of a dataset and the locations of a list, which come first.
+
+    Returns b"" when there is no usable location: the unit then runs without TMC.
+    """
+    out, stats, _tables = build_tmc_database_with_tables(dataset, extra)
     return out, stats
+
+
+# ---------------------------------------------------------------------------
+# Parcel Frame 3: TMC location-to-road link table (L0, L2, L4, L6)
+# Enables "Show message on map" and dynamic TMC route detours.
+# Layout: docs/formats/TMC.md#link-table-of-the-map-frame-3
+# ---------------------------------------------------------------------------
+
+TMC_FRAME3_LEVELS = (0, 2, 4, 6)
+_TMC_SNAP_RADIUS_M = 350.0
+_TMC_MAX_STRETCH_M = 40_000.0
+_TMC_MAX_ASTAR_POP = 6000
+
+
+@dataclass(frozen=True)
+class TmcStretch:
+    """One directed TMC stretch traced onto L0 routable link IDs."""
+
+    cc: int  # RDS country code (e.g. 0x0D for Germany)
+    ltn: int  # Location table number
+    group: int  # 0=pos (neg->P), 1=neg (pos->P), 2=pos at P, 3=neg at P
+    lcd: int  # TMC location code
+    total_len_10m: int  # stretch length in 10 m units (1..65535)
+    steps: tuple[tuple[int, bool, float], ...]  # (link_id, forward_along_points, length_m)
+    l0_parcels: frozenset[tuple[int, int]]  # L0 parcels touched by this stretch
+
+
+def _lonlat_to_l0_units(lon: float, lat: float) -> tuple[float, float]:
+    spec = LEVEL_BY_ID[0]
+    return (lon - KIWI_LON_MIN) / spec.dlon * 4096.0, (lat - KIWI_LAT_MIN) / spec.dlat * 4096.0
+
+
+def _preferred_rtypes(road_type_code: int) -> frozenset[int]:
+    if road_type_code == 0x0101:
+        return frozenset({0})  # motorway
+    if road_type_code == 0x0102:
+        return frozenset({1, 2})  # trunk / primary
+    if road_type_code == 0x0103:
+        return frozenset({1, 2, 3, 4})  # numbered regional roads
+    return frozenset({0, 1, 2, 3, 4, 6})
+
+
+def _point_to_polyline(
+    ux: float, uy: float, pts: Sequence[tuple[int, int]], mx: float, my: float
+) -> tuple[float, float, float]:
+    """Return (perp_dist_m, along_m, total_m) projecting (ux, uy) onto polyline ``pts``."""
+    best_d2 = math.inf
+    best_along = 0.0
+    acc = 0.0
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+        dx = (x1 - x0) * mx
+        dy = (y1 - y0) * my
+        seg2 = dx * dx + dy * dy
+        seg_len = math.sqrt(seg2)
+        if seg2 > 0.0:
+            t = ((ux - x0) * mx * dx + (uy - y0) * my * dy) / seg2
+            t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+        else:
+            t = 0.0
+        px = (x0 - ux) * mx + t * dx
+        py = (y0 - uy) * my + t * dy
+        d2 = px * px + py * py
+        if d2 < best_d2:
+            best_d2 = d2
+            best_along = acc + t * seg_len
+        acc += seg_len
+    return math.sqrt(best_d2), best_along, max(acc, 1.0)
+
+
+def trace_tmc_stretches(
+    tables: Mapping[tuple[int, int], Sequence[TmcLocation]],
+    links_by_region: Mapping[int, Sequence[RoutableLink]],
+    lat_center: float,
+) -> list[TmcStretch]:
+    """Trace directed TMC location stretches onto the numbered L0 routing graph.
+
+    For each TMC point P:
+      - group 0: shortest directed path from P.negative -> P (positive direction)
+      - group 1: shortest directed path from P.positive -> P (negative direction)
+      - group 2 / 3: single road link at P itself (for extent-0 / point messages)
+    """
+    if not tables or not links_by_region:
+        return []
+
+    mx, my = l0_metric_scales(lat_center)
+
+    # Directed adjacency: node (x, y) -> list[(far_node, link_id, forward, len_m, rtype, is_ramp, link_parcels)]
+    adj: dict[tuple[int, int], list[tuple[tuple[int, int], int, bool, float, int, bool, tuple[tuple[int, int], ...]]]] = (
+        defaultdict(list)
+    )
+    # Spatial buckets of links by L0 parcel for accurate point-to-polyline snapping (even on long unsplit motorways)
+    # Entry: (link_id, a, b, pts, seg_m, oneway, rtype, is_ramp, p_set)
+    LinkRec = tuple[int, tuple[int, int], tuple[int, int], Sequence[tuple[int, int]], float, int, int, bool, tuple[tuple[int, int], ...]]
+    parcel_links: dict[tuple[int, int], list[LinkRec]] = defaultdict(list)
+
+    for lnks in links_by_region.values():
+        for lnk in lnks:
+            if lnk.rtype > 6:
+                continue
+            pts = lnk.points
+            if len(pts) < 2:
+                continue
+            a = (int(pts[0][0]), int(pts[0][1]))
+            b = (int(pts[-1][0]), int(pts[-1][1]))
+            if a == b:
+                continue
+            seg_m = sum(
+                math.hypot((q[0] - p[0]) * mx, (q[1] - p[1]) * my) for p, q in zip(pts, pts[1:])
+            )
+            seg_m = max(seg_m, 1.0)
+            is_ramp = lnk.link_type == LINK_RAMP
+            p_set = tuple(
+                {
+                    (
+                        max(0, (int(p[0]) - (1 if int(p[0]) % 4096 == 0 and int(p[0]) > 0 else 0)) >> 12),
+                        max(0, (int(p[1]) - (1 if int(p[1]) % 4096 == 0 and int(p[1]) > 0 else 0)) >> 12),
+                    )
+                    for p in (a, b)
+                }
+                | {(int(a[0]) >> 12, int(a[1]) >> 12), (int(b[0]) >> 12, int(b[1]) >> 12)}
+            )
+            if lnk.oneway >= 0:
+                adj[a].append((b, lnk.link_id, True, seg_m, lnk.rtype, is_ramp, p_set))
+            if lnk.oneway <= 0:
+                adj[b].append((a, lnk.link_id, False, seg_m, lnk.rtype, is_ramp, p_set))
+            lrec: LinkRec = (lnk.link_id, a, b, pts, seg_m, lnk.oneway, lnk.rtype, is_ramp, p_set)
+            for pk in p_set:
+                parcel_links[pk].append(lrec)
+
+    if not adj:
+        return []
+
+    def snap_links(
+        ux: float, uy: float, pref_rtypes: frozenset[int], radius_m: float = _TMC_SNAP_RADIUS_M
+    ) -> list[tuple[float, float, LinkRec]]:
+        """Return up to 8 closest links (perp_m, along_m, LinkRec) whose polyline passes within radius_m."""
+        gx, gy = int(ux) >> 12, int(uy) >> 12
+        seen_lids: set[int] = set()
+        cands: list[tuple[float, float, float, LinkRec]] = []
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                for lrec in parcel_links.get((gx + dx, gy + dy), ()):
+                    lid = lrec[0]
+                    if lid in seen_lids:
+                        continue
+                    seen_lids.add(lid)
+                    perp_m, along_m, _tot_m = _point_to_polyline(ux, uy, lrec[3], mx, my)
+                    if perp_m <= radius_m:
+                        rtype, is_ramp = lrec[6], lrec[7]
+                        penalty = (0.0 if rtype in pref_rtypes else (80.0 if rtype <= 4 else 220.0)) + (
+                            60.0 if is_ramp else 0.0
+                        )
+                        cands.append((perp_m + penalty, perp_m, along_m, lrec))
+        cands.sort(key=lambda c: (c[0], c[1], c[3][0]))
+        return [(perp_m, along_m, lrec) for _sc, perp_m, along_m, lrec in cands[:8]]
+
+    def astar_trace(
+        start_snaps: list[tuple[float, float, LinkRec]],
+        goal_snaps: list[tuple[float, float, LinkRec]],
+        goal_xy: tuple[float, float],
+        pref_rtypes: frozenset[int],
+        max_cost: float,
+    ) -> tuple[list[tuple[int, bool, float]], set[tuple[int, int]], tuple[int, int]] | None:
+        """Bounded directed A* over snapped links returning (steps, touched_l0_parcels, end_node)."""
+        if not start_snaps or not goal_snaps:
+            return None
+
+        # Fast-path: both points snap onto the same link in a valid driving direction
+        goal_by_lid = {lrec[0]: (perp_m, along_m, lrec) for perp_m, along_m, lrec in goal_snaps}
+        for s_perp, s_along, lrec in start_snaps:
+            lid, a, b, _pts, seg_m, oneway, _rt, _ramp, p_set = lrec
+            if lid in goal_by_lid:
+                _g_perp, g_along, _ = goal_by_lid[lid]
+                if g_along > s_along and oneway >= 0:
+                    return [(lid, True, seg_m)], set(p_set), b
+                if g_along < s_along and oneway <= 0:
+                    return [(lid, False, seg_m)], set(p_set), a
+
+        # Build start node seeds: node -> (initial_cost, optional_init_step_tuple)
+        StepOpt = tuple[int, bool, float, tuple[tuple[int, int], ...]] | None
+        init_steps: dict[tuple[int, int], StepOpt] = {}
+        best_g: dict[tuple[int, int], float] = {}
+        parent: dict[tuple[int, int], tuple[tuple[int, int], int, bool, float, tuple[tuple[int, int], ...]]] = {}
+        heap: list[tuple[float, float, tuple[int, int]]] = []
+        gux, guy = goal_xy
+
+        def seed_start(node: tuple[int, int], cost: float, step: StepOpt) -> None:
+            if cost < best_g.get(node, math.inf):
+                best_g[node] = cost
+                init_steps[node] = step
+                h = math.hypot((node[0] - gux) * mx, (node[1] - guy) * my)
+                heapq.heappush(heap, (cost + h, cost, node))
+
+        for perp_m, along_m, (lid, a, b, _pts, seg_m, oneway, _rt, _ramp, p_set) in start_snaps:
+            if oneway >= 0:
+                seed_start(b, perp_m + (seg_m - along_m), (lid, True, seg_m, p_set))
+                if along_m <= 120.0:
+                    seed_start(a, perp_m + along_m, None)
+            if oneway <= 0:
+                seed_start(a, perp_m + along_m, (lid, False, seg_m, p_set))
+                if seg_m - along_m <= 120.0:
+                    seed_start(b, perp_m + (seg_m - along_m), None)
+
+        # Build goal node penalties: node -> (extra_cost, optional_end_step_tuple, final_node)
+        goal_opts: dict[tuple[int, int], tuple[float, StepOpt, tuple[int, int]]] = {}
+
+        def seed_goal(node: tuple[int, int], cost: float, step: StepOpt, end_node: tuple[int, int]) -> None:
+            prev = goal_opts.get(node)
+            if prev is None or cost < prev[0]:
+                goal_opts[node] = (cost, step, end_node)
+
+        for perp_m, along_m, (lid, a, b, _pts, seg_m, oneway, _rt, _ramp, p_set) in goal_snaps:
+            if oneway >= 0:
+                seed_goal(a, perp_m + along_m, (lid, True, seg_m, p_set), b)
+                if seg_m - along_m <= 120.0:
+                    seed_goal(b, perp_m + (seg_m - along_m), None, b)
+            if oneway <= 0:
+                seed_goal(b, perp_m + (seg_m - along_m), (lid, False, seg_m, p_set), a)
+                if along_m <= 120.0:
+                    seed_goal(a, perp_m + along_m, None, a)
+
+        pops = 0
+        best_goal: tuple[float, tuple[int, int]] | None = None
+        while heap and pops < _TMC_MAX_ASTAR_POP:
+            f_val, g_val, u = heapq.heappop(heap)
+            if f_val > max_cost:
+                break
+            if best_goal is not None and f_val >= best_goal[0]:
+                break
+            if g_val > best_g.get(u, math.inf):
+                continue
+            pops += 1
+            if u in goal_opts and (u in parent or init_steps.get(u) is not None or goal_opts[u][1] is not None):
+                tot = g_val + goal_opts[u][0]
+                if best_goal is None or tot < best_goal[0]:
+                    best_goal = (tot, u)
+                continue
+            for v, lid, fwd, seg_m, rtype, is_ramp, p_set in adj.get(u, ()):
+                mult = (
+                    1.0
+                    if (rtype in pref_rtypes and not is_ramp)
+                    else (1.35 if is_ramp else (1.25 if rtype <= 4 else 2.2))
+                )
+                ng = g_val + seg_m * mult
+                if ng >= max_cost or ng >= best_g.get(v, math.inf):
+                    continue
+                best_g[v] = ng
+                parent[v] = (u, lid, fwd, seg_m, p_set)
+                h = math.hypot((v[0] - gux) * mx, (v[1] - guy) * my)
+                if ng + h <= max_cost:
+                    heapq.heappush(heap, (ng + h, ng, v))
+
+        if best_goal is None:
+            return None
+        hit_node = best_goal[1]
+        steps: list[tuple[int, bool, float]] = []
+        parcels: set[tuple[int, int]] = set()
+        cur = hit_node
+        seen = {cur}
+        while cur in parent:
+            prev, lid, fwd, seg_m, p_set = parent[cur]
+            steps.append((lid, fwd, seg_m))
+            parcels.update(p_set)
+            if prev in seen:
+                break
+            seen.add(prev)
+            cur = prev
+        steps.reverse()
+        init_opt = init_steps.get(cur)
+        if init_opt is not None and (not steps or steps[0][0] != init_opt[0]):
+            steps.insert(0, (init_opt[0], init_opt[1], init_opt[2]))
+            parcels.update(init_opt[3])
+        _gcost, end_opt, final_node = goal_opts[hit_node]
+        if end_opt is not None and (not steps or steps[-1][0] != end_opt[0]):
+            steps.append((end_opt[0], end_opt[1], end_opt[2]))
+            parcels.update(end_opt[3])
+        if not steps:
+            return None
+        return steps, parcels, final_node
+
+    def continuation_step(
+        node: tuple[int, int],
+        used_lids: set[int],
+        pref_rtypes: frozenset[int],
+    ) -> tuple[list[tuple[int, bool, float]], set[tuple[int, int]]] | None:
+        """Pick one outgoing link at ``node`` continuing the carriageway (for group 2/3 at point P)."""
+        cands = []
+        for _v, lid, fwd, seg_m, rtype, is_ramp, p_set in adj.get(node, ()):
+            if lid in used_lids:
+                continue
+            rank = (0 if (rtype in pref_rtypes and not is_ramp) else 1, is_ramp, rtype, seg_m)
+            cands.append((rank, lid, fwd, seg_m, p_set))
+        if not cands:
+            return None
+        cands.sort()
+        _rank, lid, fwd, seg_m, p_set = cands[0]
+        return [(lid, fwd, seg_m)], set(p_set)
+
+    out: list[TmcStretch] = []
+    for (cid, table), locs in sorted(tables.items()):
+        if cid not in TMC_COUNTRIES:
+            continue
+        cc = TMC_COUNTRIES[cid][1]
+        linears = {loc.code: loc for loc in locs if loc.kind == "L"}
+        pts_by_code = {loc.code: loc for loc in locs if loc.kind == "P" and loc.lon is not None and loc.lat is not None}
+        if not pts_by_code:
+            continue
+        coords_by_code = {code: _lonlat_to_l0_units(loc.lon, loc.lat) for code, loc in pts_by_code.items()}  # type: ignore[arg-type]
+        snaps_cache: dict[tuple[int, frozenset[int]], list[tuple[float, float, LinkRec]]] = {}
+
+        def get_snaps(code: int, pref: frozenset[int]) -> list[tuple[float, float, LinkRec]]:
+            k = (code, pref)
+            if k not in snaps_cache:
+                ux, uy = coords_by_code[code]
+                snaps_cache[k] = snap_links(ux, uy, pref)
+            return snaps_cache[k]
+
+        for code, loc in sorted(pts_by_code.items()):
+            pref = _preferred_rtypes(_road_type(loc, linears))
+            g_xy = coords_by_code[code]
+            g_snaps = get_snaps(code, pref)
+            if not g_snaps:
+                continue
+
+            # Group 0: negative -> P (positive direction); Group 1: positive -> P (negative direction)
+            for group, nbr_code in ((0, loc.negative), (1, loc.positive)):
+                traced = None
+                if nbr_code and nbr_code in pts_by_code and nbr_code != code:
+                    s_xy = coords_by_code[nbr_code]
+                    d_direct = math.hypot((g_xy[0] - s_xy[0]) * mx, (g_xy[1] - s_xy[1]) * my)
+                    if 10.0 <= d_direct <= _TMC_MAX_STRETCH_M:
+                        s_snaps = get_snaps(nbr_code, pref)
+                        max_cost = max(2.5 * d_direct + 1500.0, 4000.0)
+                        traced = astar_trace(s_snaps, g_snaps, g_xy, pref, max_cost)
+                if traced is not None:
+                    steps, parcels, end_node = traced
+                    tot_m = sum(s[2] for s in steps)
+                    out.append(
+                        TmcStretch(
+                            cc=cc,
+                            ltn=table,
+                            group=group,
+                            lcd=code,
+                            total_len_10m=max(1, min(65535, round(tot_m / 10.0))),
+                            steps=tuple(steps),
+                            l0_parcels=frozenset(parcels),
+                        )
+                    )
+                    # Group 2 (pos) / Group 3 (neg): inside/at P itself
+                    at_p = continuation_step(end_node, {s[0] for s in steps}, pref)
+                    if at_p is not None:
+                        p_steps, p_parcels = at_p
+                        p_len = max(1, min(65535, round(sum(s[2] for s in p_steps) / 10.0)))
+                        out.append(
+                            TmcStretch(
+                                cc=cc,
+                                ltn=table,
+                                group=group + 2,
+                                lcd=code,
+                                total_len_10m=p_len,
+                                steps=tuple(p_steps),
+                                l0_parcels=frozenset(p_parcels),
+                            )
+                        )
+            # Isolated point (neither negative nor positive): emit group 2 (and 3 if bidirectional) on nearest link
+            if not loc.negative and not loc.positive:
+                lid, _a, _b, _pts, seg_m, oneway, _rt, _ramp, p_set = g_snaps[0][2]
+                p_len = max(1, min(65535, round(seg_m / 10.0)))
+                if oneway >= 0:
+                    out.append(
+                        TmcStretch(
+                            cc=cc,
+                            ltn=table,
+                            group=2,
+                            lcd=code,
+                            total_len_10m=p_len,
+                            steps=((lid, True, seg_m),),
+                            l0_parcels=frozenset(p_set),
+                        )
+                    )
+                if oneway <= 0:
+                    out.append(
+                        TmcStretch(
+                            cc=cc,
+                            ltn=table,
+                            group=3 if oneway == 0 else 2,
+                            lcd=code,
+                            total_len_10m=p_len,
+                            steps=((lid, False, seg_m),),
+                            l0_parcels=frozenset(p_set),
+                        )
+                    )
+    return out
+
+
+def _road_frame_segments(road_frame: bytes) -> tuple[list[tuple[int, int, int, int]], dict[int, list[tuple[int, int]]]]:
+    """Index every link-ID-bearing MultiLink segment in a parcel's road frame.
+
+    Returns:
+      - sorted intervals ``[(start_lid, end_lid, ml_w, seg_idx), ...]`` for fast L0 link-ID lookup
+      - ``ml_segs[ml_w] = [(seg_lid, seg_span), ...]`` indexed by ``seg_idx``
+    """
+    if len(road_frame) < 100:
+        return [], {}
+    ndc = road_frame[4]
+    intervals: list[tuple[int, int, int, int]] = []
+    ml_segs: dict[int, list[tuple[int, int]]] = {}
+    for dc in range(min(ndc, 16)):
+        dc_off_w, n_mls = struct.unpack_from(">HH", road_frame, 8 + 4 * dc)
+        if dc_off_w == 0xFFFF or n_mls == 0:
+            continue
+        ml_w = dc_off_w + 1  # skip 0xF000 display-class flags
+        for _ in range(n_mls & 0x0FFF):
+            pos = ml_w * 2
+            if pos + 22 > len(road_frame):
+                break
+            hdr, nn, shw, adw = struct.unpack_from(">IHHH", road_frame, pos)
+            ml_words = (hdr >> 16) & 0x0FFF
+            if ml_words == 0 or pos + ml_words * 2 > len(road_frame):
+                break
+            ml_lid = struct.unpack_from(">I", road_frame, pos + 16)[0]
+            if ml_lid:
+                n_nodes = nn & 0x0FFF
+                n_segs = max(n_nodes - 1, 1)
+                if road_frame[pos + 2]:  # routable L0 MultiLink
+                    segs = [(ml_lid + j, 0) for j in range(n_segs)]
+                else:  # map-only L2/L4/L6 MultiLink
+                    ml_span = struct.unpack_from(">H", road_frame, pos + 20)[0]
+                    addl_pos = pos + 22 + shw * 2 + n_nodes * 8
+                    if n_segs == 1 or adw < 2 * n_segs + 1 or addl_pos + 4 * n_segs > pos + ml_words * 2:
+                        segs = [(ml_lid, ml_span)]
+                    else:
+                        offs = [0]
+                        for i in range(1, n_segs):
+                            offs.append(struct.unpack_from(">H", road_frame, addl_pos + (2 * i + 1) * 2)[0])
+                        offs.append(ml_span + 1)
+                        segs = [(ml_lid + a, max(b - a - 1, 0)) for a, b in zip(offs, offs[1:])]
+                ml_segs[ml_w] = segs
+                for j, (s_lid, s_span) in enumerate(segs):
+                    intervals.append((s_lid, s_lid + s_span, ml_w, j))
+            ml_w += ml_words
+    intervals.sort()
+    return intervals, ml_segs
+
+
+def build_parcel_frame3(road_frame: bytes, stretches: Sequence[TmcStretch]) -> bytes:
+    """Build ALLDATA.KWI parcel Frame 3 (TMC location-to-road link table) for one parcel.
+
+    Matches every ``TmcStretch`` against the MultiLink segments encoded in ``road_frame`` (L0, L2, L4, or L6).
+    Returns ``b""`` if no stretch overlaps any road in this parcel.
+    """
+    if not road_frame or not stretches:
+        return b""
+    intervals, ml_segs = _road_frame_segments(road_frame)
+    if not intervals:
+        return b""
+    starts = [iv[0] for iv in intervals]
+
+    def find_seg(lid: int) -> tuple[int, int] | None:
+        i = bisect.bisect_right(starts, lid) - 1
+        if i >= 0 and intervals[i][0] <= lid <= intervals[i][1]:
+            return intervals[i][2], intervals[i][3]
+        return None
+
+    # Deduplicate by (cc, ltn, group, lcd)
+    entries_by_ctry: dict[tuple[int, int], dict[tuple[int, int], list[tuple[int, int, tuple[int, ...], list[tuple[int, int, int, int, int]]]]]] = {}
+    seen_keys: set[tuple[int, int, int, int]] = set()
+
+    for st in stretches:
+        ekey = (st.cc, st.ltn, st.group, st.lcd)
+        if ekey in seen_keys:
+            continue
+        matched_idx: list[int] = []
+        matched_segs: list[tuple[int, int, bool]] = []  # (ml_w, seg_idx, fwd)
+        for idx, (lid, fwd, _len_m) in enumerate(st.steps):
+            hit = find_seg(lid)
+            if hit is not None:
+                ml_w, seg_idx = hit
+                matched_idx.append(idx)
+                # Deduplicate consecutive L0 steps that collapse into the same upper-level segment
+                if not matched_segs or matched_segs[-1] != (ml_w, seg_idx, fwd):
+                    matched_segs.append((ml_w, seg_idx, fwd))
+        if not matched_segs:
+            continue
+        seen_keys.add(ekey)
+
+        first_i, last_i = matched_idx[0], matched_idx[-1]
+        d_before_m = sum(st.steps[i][2] for i in range(first_i))
+        d_after_m = sum(st.steps[i][2] for i in range(last_i + 1, len(st.steps)))
+        if d_before_m == 0.0 and d_after_m == 0.0:
+            kind, dists = 0, ()
+        elif d_before_m > 0.0 and d_after_m == 0.0:
+            kind, dists = 1, (max(1, min(65535, round(d_before_m / 10.0))),)
+        elif d_before_m == 0.0 and d_after_m > 0.0:
+            kind, dists = 2, (max(1, min(65535, round(d_after_m / 10.0))),)
+        else:
+            kind = 3
+            dists = (
+                max(1, min(65535, round(d_before_m / 10.0))),
+                max(1, min(65535, round(d_after_m / 10.0))),
+            )
+
+        # Collapse consecutive segments of the same MultiLink in the same direction into 12-byte link records
+        runs: list[tuple[int, int, int, int, int]] = []  # (ml_w, dir_idx, n1, lid, n2)
+        r_ml, r_s0, r_s1, r_fwd = matched_segs[0][0], matched_segs[0][1], matched_segs[0][1], matched_segs[0][2]
+
+        def flush_run(ml_w: int, s0: int, s1: int, fwd: bool) -> None:
+            j0 = min(s0, s1)
+            j1 = max(s0, s1)
+            count = j1 - j0 + 1
+            dir_idx = j0 if fwd else (0x8000 | (j0 + count))
+            segs = ml_segs[ml_w]
+            lid0 = segs[j0][0]
+            end_lid = segs[j1][0] + segs[j1][1]
+            runs.append((ml_w, dir_idx, count - 1, lid0, max(end_lid - lid0, 0)))
+
+        for ml_w, seg_idx, fwd in matched_segs[1:]:
+            expected = r_s1 + 1 if r_fwd else r_s1 - 1
+            if ml_w == r_ml and fwd == r_fwd and seg_idx == expected:
+                r_s1 = seg_idx
+            else:
+                flush_run(r_ml, r_s0, r_s1, r_fwd)
+                r_ml, r_s0, r_s1, r_fwd = ml_w, seg_idx, seg_idx, fwd
+        flush_run(r_ml, r_s0, r_s1, r_fwd)
+
+        ctry_map = entries_by_ctry.setdefault((st.cc, st.ltn), defaultdict(list))
+        ctry_map[(st.group, kind)].append((st.lcd, st.total_len_10m, dists, runs))
+
+    if not entries_by_ctry:
+        return b""
+
+    countries = sorted(entries_by_ctry)
+    nc = len(countries)
+    sec_sz = 6 + nc * 66
+    hw_bytes = 4 + 6 + 2 + 6 + 3 * sec_sz  # 234 (0x75 w) for nc=1, 432 (0xd8 w) for nc=2
+    hw_words = hw_bytes // 2
+
+    sec1_body = bytearray()
+    link_list = bytearray()
+    link_count = 0
+    ctry_counts: list[list[int]] = []
+
+    for ckey in countries:
+        counts = [0] * 32
+        ctry_map = entries_by_ctry[ckey]
+        for group in range(8):
+            for kind in range(4):
+                rows = sorted(ctry_map.get((group, kind), ()), key=lambda r: r[0])
+                counts[group * 4 + kind] = len(rows)
+                for lcd, len_10m, dists, runs in rows:
+                    first_rec = link_count
+                    nrec = len(runs)
+                    if nrec > 0xFFFF or first_rec + nrec > 0xFFFF:
+                        return b""
+                    for ml_w, dir_idx, n1, lid, n2 in runs:
+                        link_list += struct.pack(">HHHIH", ml_w, dir_idx, n1, lid, n2)
+                    link_count += nrec
+                    ek = (kind & 0xF) << 12
+                    if kind == 0:
+                        sec1_body += struct.pack(">HHHHI", ek, len_10m, nrec, first_rec, lcd)
+                    elif kind in (1, 2):
+                        sec1_body += struct.pack(">HHHHHI", ek, len_10m, nrec, first_rec, dists[0], lcd)
+                    else:
+                        sec1_body += struct.pack(">HHHHHHI", ek, len_10m, nrec, first_rec, dists[0], dists[1], lcd)
+        ctry_counts.append(counts)
+
+    sec1_words = len(sec1_body) // 2
+    ll_off_w = hw_words + sec1_words
+    ll_sz_w = len(link_list) // 2
+    if sec1_words > 0xFFFF or ll_sz_w > 0xFFFF or link_count > 0xFFFF or 8 + ll_off_w + ll_sz_w > 0xFFFF:
+        return b""
+
+    def pack_section(off_w: int, sz_w: int, with_counts: bool) -> bytes:
+        buf = bytearray(struct.pack(">IH", off_w, sz_w))
+        for (cc, ltn), counts in zip(countries, ctry_counts):
+            buf += struct.pack(">BB", cc, ltn)
+            buf += struct.pack(">32H", *(counts if with_counts else (0,) * 32))
+        return bytes(buf)
+
+    hdr = (
+        b"\x00" * 12
+        + struct.pack(">HHHHHHHHIH", 0x0031, 0x0108, hw_words, nc, 0x8000, 0x0021, 0x0006, 3, ll_off_w, ll_sz_w)
+        + pack_section(NONE32, 0, False)
+        + pack_section(hw_words, sec1_words, True)
+        + pack_section(NONE32, 0, False)
+    )
+    return bytes(hdr + sec1_body + link_list)

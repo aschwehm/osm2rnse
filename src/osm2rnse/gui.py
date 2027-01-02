@@ -645,7 +645,8 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
             reg_msg += f", pois={stats.poi_stats.pois:,}/{stats.poi_stats.meshes} meshes"
         if stats.tmc_stats is not None and stats.tmc_stats.bytes:
             ts = stats.tmc_stats
-            reg_msg += f", tmc={ts.locations:,} locs ({ts.bytes:,} B)"
+            f3_info = f", {ts.stretches:,} stretches/{ts.frame3_parcels:,} parcels" if ts.frame3_parcels else ""
+            reg_msg += f", tmc={ts.locations:,} locs{f3_info} ({ts.bytes:,} B)"
         if stats.highway_stats is not None:
             hs = stats.highway_stats
             hwy_total = hs.n_exits + hs.n_rest_areas + hs.n_parking + hs.n_interchanges
@@ -792,6 +793,9 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
                     "areas": stats.tmc_stats.areas,
                     "from_list": stats.tmc_stats.from_list,
                     "bytes": stats.tmc_stats.bytes,
+                    "stretches": stats.tmc_stats.stretches,
+                    "frame3_parcels": stats.tmc_stats.frame3_parcels,
+                    "frame3_bytes": stats.tmc_stats.frame3_bytes,
                 }
                 if stats.tmc_stats
                 else None
