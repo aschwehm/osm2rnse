@@ -2,7 +2,7 @@
 
 [English](README.md) | [Deutsch](README.de.md)
 
-![Version 0.1.3](https://img.shields.io/badge/version-0.1.3-blue)
+![Version 0.1.4](https://img.shields.io/badge/version-0.1.4-blue)
 [![CI](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml)
 [![Release](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
@@ -36,12 +36,13 @@ On-screen menus and controls belong to that firmware and its rights holders.*
 > `v0.0.3b` passed a **live real-car road test on an Audi RNS-E 193** (`pcbbc 0310` firmware, SD Slot 2 `0x96`):
 > 2D/3D maps, search, routing, roundabout exit announcements, one-way icons, 3–4 s rerouting, clean zoomed-out
 > overview labels, and **spoken `VOICEDAT.KWI` voice guidance over car speakers** all worked.
-> **`v0.1.3`** adds **seamless Multi-Country Europe Builds** (merge multiple `.osm.pbf`/`.gpkg` extracts or
-> repeatable/comma-separated `--download` Geofabrik regions with automatic border deduplication & cross-border
-> `country=auto` indexing) and **Saved Build Profiles & 1-Click SD Partition 2 Refresh** (`--save-profile` /
-> `--profile` / `--list-profiles` in CLI + Profiles & 1-Click SD Refresh bar in the GUI, keeping Partition 1
-> MP3s bit-identical).
-> Built on **`v0.1.2`** (Live-TMC parcel Frame 3 map overlay & dynamic detours across L0–L6), **`v0.1.1`**
+> **`v0.1.4`** expands support from 8 to **24 European countries** (`DE, AT, CH, LI, FR, NL, BE, LU, IT, ES, PT,
+> DK, SE, NO, FI, GB, IE, PL, CZ, SK, HU, SI, HR, GR` — with firmware codes, left-hand-traffic metadata for
+> `GB`/`IE`, island polygons, TMC tables, `SPW.CFG`, `ZONESEL.IDX`, `/SDS/SML/`, and EU highway shields) and adds
+> a **Pre-Flash Quality Verifier** (`osm2rnse verify <file.iso|file.img> [--json]`, `--verify` build flag, GUI
+> `POST /api/verify`, and automatic Build Summary & pre-flash SD safety checks).
+> Built on **`v0.1.3`** (Multi-Country Europe Builds + Saved Profiles & 1-Click SD Partition 2 Refresh),
+> **`v0.1.2`** (Live-TMC parcel Frame 3 map overlay & dynamic detours across L0–L6), **`v0.1.1`**
 > (`L10`/`L12` overview parcels & `L8→L10` guidance fix), and **`v0.1.0`** (**clean-room SDS `/SDS/SML/`**,
 > **Highway Mode splitscreen**, **Custom POIs with custom coloured icons**, **Europe-wide district search**,
 > **left/right arrival announcements**, **5-platform apps**, **Geofabrik downloads**, and **clean-room RDS-TMC**).
@@ -79,7 +80,9 @@ Failures are as useful as successes. Read [hardware testing](docs/HARDWARE_TESTI
 | Clean-room SDS speech spelling lists (`/SDS/SML/SMLFILE.CSV`, `CT_<PLATE>.SML`, large-city `ST_*.SML`, uncompressed; boot-time load by firmware `0x0200fc76` verified in emulator) | ✅ |
 | Highway Mode splitscreen (`mhr[18]` + L0 `frame[4]`): upcoming motorway exits with numbers, `P` parking, rest/service areas, fuel & restaurants, live `Xmin` timers, plus L0 `RG` motorway signposts & spoken motorway refs (`A60` etc.) | ✅ |
 | Quality-filtered built-in POIs + **Custom POIs with custom coloured icons** (`.csv`/`.gpx`/`.geojson` + 14 coloured circle/glyph presets or `.png`/`.bmp` upload quantized into `VERPARA.KWI`, rendered on 2D/3D map & searchable in *Sonderziele*) | ✅ |
-| 8 European countries: DE/AT/CH/LI verified; FR/NL/BE/LU codes derived | ✅ |
+| **24 European countries** (`DE, AT, CH, LI, FR, NL, BE, LU, IT, ES, PT, DK, SE, NO, FI, GB, IE, PL, CZ, SK, HU, SI, HR, GR`) with firmware codes, left-hand-traffic metadata (`GB`/`IE`), island outlines, TMC tables, EU shields & seamless multi-country merging (`read_osm_multi`) | ✅ |
+| **Pre-flash quality verifier** (`osm2rnse verify <iso|img> [--json]`, `--verify`, GUI auto-verify & pre-SD-flash gate) checking container layout, `05.CMP`, `ALLDATA.KWI`, `L0→L10` parcel coverage, routing, search, SDS, TMC & voice | ✅ |
+| Saved GUI & CLI build profiles (`--save-profile` / `--profile` / `--list-profiles`) & 1-click SD Partition 2 refresh | ✅ |
 | `05.CMP` `EXPBPE` compression (about 50% smaller) | ✅ |
 | Pure-Python ISO 9660, `0x96` SD images (FAT16 + FAT32, 4/8/16/32 GB presets, `--sd-fit-data`) & non-destructive Partition 2 updater (`--update-sd`, keeps MP3s bit-identical; verified on `.img`, real physical card writes need testing) | ✅ |
 | Built-in Geofabrik region downloader (`--list-regions`, `--download`, resumable HTTPS + MD5 check) in CLI & GUI | ✅ |
@@ -91,9 +94,9 @@ Failures are as useful as successes. Read [hardware testing](docs/HARDWARE_TESTI
 |---|---|
 | Real-car SDS voice dialogue test (`"Zielort eingeben"` / `"Straße eingeben"`) & real-car Highway Mode `RG` signpost destination-city clip playback | 🚧 |
 | Physical DVD-R / DVD+R burn test & stock firmware test | 🚧 |
-| TMC map overlay ("Show on map") & dynamic traffic detours (parcel frame 3 documented in `docs/formats/TMC.md`, planned next) + live car FM RDS-TMC reception test | 🚧 |
+| Live car FM RDS-TMC reception & Frame 3 detour road test (binary & emulator verified) | 🚧 |
 | Physical SD card raw-device `--update-sd` tests on Windows & macOS (verified on `.img` + mocked device enumeration) | 🚧 |
-| Cross-border multi-country PBF builds | 🚧 |
+| Real-car hardware tests in the 16 newly added European countries (incl. left-hand-traffic `GB`/`IE`) | 🚧 |
 | RNS-E 192 (non-193PU) | 🚧 |
 
 ## Documentation

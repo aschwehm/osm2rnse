@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import json
 import multiprocessing
 import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
 
-from osm2rnse import geofabrik, profiles, sd_updater, voice_tts
+from osm2rnse import geofabrik, profiles, sd_updater, verifier, voice_tts
 from osm2rnse.countries import COUNTRIES
 from osm2rnse.custom_pois import (
     ALL_ICON_PRESETS,
@@ -39,11 +40,33 @@ def parse_bbox(raw: str) -> BBox:
     return (min_lon, min_lat, max_lon, max_lat)
 
 
+def _run_verify_cli(argv: list[str]) -> int:
+    vparser = argparse.ArgumentParser(
+        prog="osm2rnse verify",
+        description="Run pre-flash quality & KIWI invariant checks on a built RNS-E .iso or SD .img.",
+    )
+    vparser.add_argument("image", type=Path, help="Path to the .iso or SD .img file to verify")
+    vparser.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON report")
+    vargs = vparser.parse_args(argv)
+    report = verifier.verify_disc(vargs.image)
+    if vargs.as_json:
+        print(json.dumps(report.to_dict(), indent=2))
+    else:
+        print(report.format_text())
+    return 0 if report.ok else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     multiprocessing.freeze_support()  # a frozen Windows .exe starts itself again for every worker process
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "verify":
+        return _run_verify_cli(raw_argv[1:])
     parser = argparse.ArgumentParser(
         prog="osm2rnse",
-        description="Compile OpenStreetMap (.osm.pbf or .gpkg) into an Audi RNS-E 193 KIWI DVD-ISO.",
+        description=(
+            "Compile OpenStreetMap (.osm.pbf or .gpkg) into an Audi RNS-E 193 KIWI DVD-ISO "
+            "(or run `osm2rnse verify <file.iso|file.img>` to check a built image before flashing)."
+        ),
     )
     parser.add_argument(
         "input",
@@ -177,6 +200,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Number of worker processes, 1 = none (default: one per CPU thread, at most 16; 1 for small files)",
     )
     parser.add_argument("--keep-dir", type=Path, default=None, help="Optional directory to keep staging files")
+    parser.add_argument(
+        "--verify",
+        action="store_true",
+        help="Run pre-flash quality & KIWI invariant checks on the built .iso / SD .img immediately after building",
+    )
     geo = parser.add_argument_group("Geofabrik download (OpenStreetMap extracts)")
     geo.add_argument(
         "--list-regions", nargs="?", const="", metavar="QUERY", help="List all or the matching regions, and exit"
@@ -221,7 +249,7 @@ def main(argv: list[str] | None = None) -> int:
     voice.add_argument(
         "--voice-setup", choices=voice_tts.TTS_ENGINES, help="Install a voice engine into its own venv and exit"
     )
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
 
     if args.voice_setup:
         try:
@@ -356,7 +384,9 @@ def main(argv: list[str] | None = None) -> int:
     with work_dir((args.output or args.input[0]).parent) as tmpdir:
         card_iso = tmpdir / "map.iso" if args.output is None or args.sd_fit_data else args.output
         with WorkerPool(args.workers, input_bytes) as pool:
-            _build(args, pool, voicedat, card_iso, custom_sets=custom_sets, voice_cfg=voice_cfg)
+            rc = _build(args, pool, voicedat, card_iso, custom_sets=custom_sets, voice_cfg=voice_cfg)
+        if rc != 0:
+            return rc
         return _update_sd(args, card_iso, card_info.mbr_fingerprint if card_info else None)
 
 
@@ -699,6 +729,7 @@ def _build(
         out_fmt = "sd" if args.output is not None and args.output.suffix.lower() == ".img" else "iso"
 
     sd_min_sectors = 0 if args.sd_fit_data else MIN_DVD_SECTORS
+    verify_targets: list[Path] = []
     if out_fmt == "sd":
         with work_dir(args.output.parent) as tmpdir:
             iso_tmp = (args.keep_dir / "disc.iso") if args.keep_dir is not None else (tmpdir / "disc.iso")
@@ -723,6 +754,7 @@ def _build(
                 f"P2 0x{sd_stats.part2_type:02x}@{sd_stats.part2_start_lba} {sd_stats.part2_sectors}s) "
                 f"in {t5 - t4:.2f}s (total {t5 - t0:.2f}s)"
             )
+            verify_targets.append(sd_stats.image_path)
     else:
         if card_iso is not None and card_iso != args.output:
             build_iso(
@@ -735,7 +767,12 @@ def _build(
                 min_sectors=sd_min_sectors,
             )
             print(f"[4/4] Built the map for the card ({card_iso.stat().st_size:,} B)")
+            verify_targets.append(card_iso)
             if args.output is None:
+                if args.verify:
+                    rep = verifier.verify_disc(card_iso)
+                    print(rep.format_text())
+                    return 0 if rep.ok else 1
                 return 0
         iso_path = build_iso(
             alldata,
@@ -746,6 +783,7 @@ def _build(
             voicedat_bytes=voicedat,
         )
         t4 = time.perf_counter()
+        verify_targets.append(iso_path)
         if args.sd_image is not None:
             print(f"[4/5] Built ISO {iso_path} in {t4 - t3:.2f}s")
             if args.sd_fit_data:
@@ -773,8 +811,18 @@ def _build(
                 f"P2 0x{sd_stats.part2_type:02x}@{sd_stats.part2_start_lba} {sd_stats.part2_sectors}s) "
                 f"in {t5 - t4:.2f}s (total {t5 - t0:.2f}s)"
             )
+            verify_targets.append(sd_stats.image_path)
         else:
             print(f"[4/4] Built ISO {iso_path} in {t4 - t3:.2f}s (total {t4 - t0:.2f}s)")
+
+    if args.verify:
+        all_ok = True
+        for vt in verify_targets:
+            rep = verifier.verify_disc(vt)
+            print(rep.format_text())
+            if not rep.ok:
+                all_ok = False
+        return 0 if all_ok else 1
     return 0
 
 

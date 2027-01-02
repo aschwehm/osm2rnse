@@ -302,7 +302,7 @@ def test_countries_and_references() -> None:
         TmcLocation(58, 1, 20, "L", ref="B 41"),
         TmcLocation(4, 1, 7, "P", lon=16.4, lat=48.2, name="Österreich-Ring"),
         TmcLocation(51, 9, 7, "A", name="Genève"),
-        TmcLocation(17, 1, 7, "A", name="not a country of the unit"),
+        TmcLocation(99, 1, 7, "A", name="not a country of the unit"),
         TmcLocation(58, 1, 40, "P", name="no place"),
         TmcLocation(58, 1, 41, "P", lon=7.0, lat=50.0),  # nothing to show
     ]

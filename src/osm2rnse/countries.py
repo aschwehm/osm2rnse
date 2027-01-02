@@ -6,7 +6,7 @@ import math
 from collections import Counter
 from typing import NamedTuple
 
-from osm2rnse.country_borders import COUNTRY_BORDERS
+from osm2rnse.country_borders import COUNTRY_BORDERS, COUNTRY_ISLANDS
 from osm2rnse.osm_reader import OsmDataset
 
 
@@ -19,9 +19,10 @@ class Country(NamedTuple):
 
 # Zone numbers (SZCD) match the OEM EU DVD2 ZONESEL.IDX (AT=1, CH=4, DE=5, LI=9) so destinations
 # stored in the unit's NVRAM on an OEM disc keep their country label on an osm2rnse disc.
-# FR/BE/NL/LU follow the same international plate-code ordering (B=2, F=8, L=13, NL=16) in gaps unused on DVD2.
-# Firmware country codes (VDID) of DE, AT, CH, LI come from ZONESEL.IDX and map polygons;
-# FR, BE, NL, LU follow from the firmware's country list (ita fra deu bel nld lux che aut vat mco lie ...).
+# The other 20 European countries occupy unique zone IDs across 1..24.
+# Firmware country codes (VDID) follow the unit's country table (ita=1, fra=2, deu=3, bel=4, nld=5,
+# lux=6, che=7, aut=8, lie=11, esp=13, swe=14, gbr=15, dnk=19, irl=21, nor=22, fin=23, prt=24,
+# cze=32, grc=33, pol=34, svk=36, hun=37, svn=38, hrv=39).
 COUNTRIES: dict[str, Country] = {
     "DE": Country(5, 3, ("Germany", "Deutschland", "Allemagne", "Alemania", "Germania", "Duitsland", "Tyskland", "Alemanha"), "D"),
     "LI": Country(9, 11, ("Liechtenstein",) * 8, "FL"),
@@ -35,13 +36,67 @@ COUNTRIES: dict[str, Country] = {
     "LU": Country(
         13, 6, ("Luxembourg", "Luxemburg", "Luxembourg", "Luxemburgo", "Lussemburgo", "Luxemburg", "Luxembourg", "Luxemburgo"), "L"
     ),
+    "IT": Country(11, 1, ("Italy", "Italien", "Italie", "Italia", "Italia", "Italië", "Italien", "Itália"), "I"),
+    "ES": Country(7, 13, ("Spain", "Spanien", "Espagne", "España", "Spagna", "Spanje", "Spanien", "Espanha"), "E"),
+    "PT": Country(18, 24, ("Portugal",) * 8, "P"),
+    "DK": Country(6, 19, ("Denmark", "Dänemark", "Danemark", "Dinamarca", "Danimarca", "Denemarken", "Danmark", "Dinamarca"), "DK"),
+    "SE": Country(19, 14, ("Sweden", "Schweden", "Suède", "Suecia", "Svezia", "Zweden", "Sverige", "Suécia"), "S"),
+    "NO": Country(15, 22, ("Norway", "Norwegen", "Norvège", "Noruega", "Norvegia", "Noorwegen", "Norge", "Noruega"), "N"),
+    "FI": Country(10, 23, ("Finland", "Finnland", "Finlande", "Finlandia", "Finlandia", "Finland", "Finland", "Finlândia"), "FIN"),
+    "GB": Country(
+        12,
+        15,
+        ("United Kingdom", "Großbritannien", "Royaume-Uni", "Reino Unido", "Regno Unito", "Verenigd Koninkrijk", "Storbritannien", "Reino Unido"),
+        "GB",
+    ),
+    "IE": Country(14, 21, ("Ireland", "Irland", "Irlande", "Irlanda", "Irlanda", "Ierland", "Irland", "Irlanda"), "IRL"),
+    "PL": Country(17, 34, ("Poland", "Polen", "Pologne", "Polonia", "Polonia", "Polen", "Polen", "Polónia"), "PL"),
+    "CZ": Country(3, 32, ("Czech Republic", "Tschechien", "Tchéquie", "Chequia", "Cechia", "Tsjechië", "Tjekkiet", "Chéquia"), "CZ"),
+    "SK": Country(21, 36, ("Slovakia", "Slowakei", "Slovaquie", "Eslovaquia", "Slovacchia", "Slowakije", "Slovakiet", "Eslováquia"), "SK"),
+    "HU": Country(20, 37, ("Hungary", "Ungarn", "Hongrie", "Hungría", "Ungheria", "Hongarije", "Ungarn", "Hungria"), "H"),
+    "SI": Country(22, 38, ("Slovenia", "Slowenien", "Slovénie", "Eslovenia", "Slovenia", "Slovenië", "Slovenien", "Eslovénia"), "SLO"),
+    "HR": Country(23, 39, ("Croatia", "Kroatien", "Croatie", "Croacia", "Croazia", "Kroatië", "Kroatien", "Croácia"), "HR"),
+    "GR": Country(24, 33, ("Greece", "Griechenland", "Grèce", "Grecia", "Grecia", "Griekenland", "Grækenland", "Grécia"), "GR"),
+}
+
+# ISO code -> (ISO 3166-1 alpha-3 bytes, ISO 639-2 language bytes, left_hand_traffic)
+COUNTRY_METADATA: dict[str, tuple[bytes, bytes, bool]] = {
+    "IT": (b"ita", b"ita", False),
+    "FR": (b"fra", b"fre", False),
+    "DE": (b"deu", b"ger", False),
+    "BE": (b"bel", b"fre", False),
+    "NL": (b"nld", b"dut", False),
+    "LU": (b"lux", b"fre", False),
+    "CH": (b"che", b"ger", False),
+    "AT": (b"aut", b"ger", False),
+    "LI": (b"lie", b"ger", False),
+    "ES": (b"esp", b"spa", False),
+    "SE": (b"swe", b"swe", False),
+    "GB": (b"gbr", b"eng", True),
+    "DK": (b"dnk", b"dan", False),
+    "IE": (b"irl", b"eng", True),
+    "NO": (b"nor", b"nor", False),
+    "FI": (b"fin", b"fin", False),
+    "PT": (b"prt", b"por", False),
+    "CZ": (b"cze", b"cze", False),
+    "GR": (b"grc", b"gre", False),
+    "PL": (b"pol", b"pol", False),
+    "SK": (b"SVK", b"slo", False),
+    "HU": (b"HUN", b"hun", False),
+    "SI": (b"SVN", b"slv", False),
+    "HR": (b"HRV", b"scr", False),
 }
 
 
-_BOUNDS = {
-    iso: (min(x for x, _ in ring), min(y for _, y in ring), max(x for x, _ in ring), max(y for _, y in ring))
-    for iso, ring in COUNTRY_BORDERS.items()
-}
+_ALL_RINGS: tuple[tuple[str, tuple[tuple[float, float], ...]], ...] = (
+    *COUNTRY_BORDERS.items(),
+    *COUNTRY_ISLANDS,
+)
+
+_RING_BOUNDS = [
+    (iso, min(x for x, _ in ring), min(y for _, y in ring), max(x for x, _ in ring), max(y for _, y in ring))
+    for iso, ring in _ALL_RINGS
+]
 
 
 _CELL = 0.05  # degrees
@@ -60,12 +115,12 @@ def _edges_by_row(ring: tuple[tuple[float, float], ...]) -> dict[int, list[tuple
     return out
 
 
-_EDGES = {iso: _edges_by_row(ring) for iso, ring in COUNTRY_BORDERS.items()}
+_RING_EDGES = [_edges_by_row(ring) for _, ring in _ALL_RINGS]
 
 
-def _inside(lon: float, lat: float, iso: str) -> bool:
+def _inside(lon: float, lat: float, edges: dict[int, list[tuple[float, float, float, float]]]) -> bool:
     hit = False
-    for x0, y0, x1, y1 in _EDGES[iso].get(_cell(lon, lat)[1], ()):
+    for x0, y0, x1, y1 in edges.get(_cell(lon, lat)[1], ()):
         if (y0 > lat) != (y1 > lat) and lon < x0 + (lat - y0) * (x1 - x0) / (y1 - y0):
             hit = not hit
     return hit
@@ -74,7 +129,7 @@ def _inside(lon: float, lat: float, iso: str) -> bool:
 def _border_cells() -> set[tuple[int, int]]:
     """Return every grid cell that a border may pass through."""
     out: set[tuple[int, int]] = set()
-    for ring in COUNTRY_BORDERS.values():
+    for _, ring in _ALL_RINGS:
         for (x0, y0), (x1, y1) in zip(ring, ring[1:] + ring[:1]):
             cx0, cy0 = _cell(min(x0, x1), min(y0, y1))
             cx1, cy1 = _cell(max(x0, x1), max(y0, y1))
@@ -91,13 +146,12 @@ def country_at(lon: float, lat: float) -> str:
     cell = _cell(lon, lat)
     if cell in _inland:
         return _inland[cell]
-    for iso in COUNTRY_BORDERS:
-        x0, y0, x1, y1 = _BOUNDS[iso]
-        if x0 <= lon <= x1 and y0 <= lat <= y1 and _inside(lon, lat, iso):
+    for (iso, x0, y0, x1, y1), edges in zip(_RING_BOUNDS, _RING_EDGES):
+        if x0 <= lon <= x1 and y0 <= lat <= y1 and _inside(lon, lat, edges):
             if cell not in _BORDER_CELLS:
                 _inland[cell] = iso
             return iso
-    return min(COUNTRY_BORDERS, key=lambda iso: min((x - lon) ** 2 + (y - lat) ** 2 for x, y in COUNTRY_BORDERS[iso]))
+    return min(_ALL_RINGS, key=lambda item: min((x - lon) ** 2 + (y - lat) ** 2 for x, y in item[1]))[0]
 
 
 def map_countries(

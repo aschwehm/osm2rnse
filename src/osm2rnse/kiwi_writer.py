@@ -54,7 +54,7 @@ from osm2rnse.region_writer import (
     order_links,
     partition_l0_parcels,
 )
-from osm2rnse.countries import COUNTRIES, country_at, map_countries
+from osm2rnse.countries import COUNTRIES, COUNTRY_METADATA, country_at, map_countries
 from osm2rnse.sds_writer import SdsStats, build_sds_files
 from osm2rnse.highway_writer import (
     HWY_MHR_INDEX,
@@ -281,22 +281,17 @@ def build_datavol(
     return bytes(buf)
 
 
-# By firmware country code, as on the reference disc: ISO 3166 country, ISO 639-2 language.
-_COUNTRY_LANGUAGES = {
-    1: (b"ita", b"ita"),
-    2: (b"fra", b"fre"),
-    3: (b"deu", b"ger"),
-    4: (b"bel", b"fre"),
-    5: (b"nld", b"dut"),
-    6: (b"lux", b"fre"),
-    7: (b"che", b"ger"),
-    8: (b"aut", b"ger"),
-    11: (b"lie", b"ger"),
+# By firmware country code: (ISO 3166 alpha-3, ISO 639-2 language, left_hand_traffic).
+_COUNTRY_LANGUAGES: dict[int, tuple[bytes, bytes, bool]] = {
+    COUNTRIES[iso].code: COUNTRY_METADATA[iso]
+    for iso in sorted(COUNTRIES, key=lambda k: COUNTRIES[k].code)
 }
+_META_RHT_MID = bytes.fromhex("01000101ffffffffffffffff000001")
+_META_LHT_MID = bytes.fromhex("00010101ffffffffffffffff000001")
 
 
 def build_metadata() -> bytes:
-    """Build mhr[29] metadata table (ISO-8859-1, countries with their language) passing dvc_chkmetadata.
+    """Build mhr[29] metadata table (ISO-8859-1, countries with their language and driving side) passing dvc_chkmetadata.
 
     The firmware looks up the country code of a parcel here. Without a match it reads no street names and never
     completes the maneuver list ("Berechne...").
@@ -305,9 +300,9 @@ def build_metadata() -> bytes:
     buf.extend(bytes.fromhex("021c0101168448008013000000000116"))
     buf.extend(struct.pack(">BBB", len(_COUNTRY_LANGUAGES), 1, 8))
     buf.extend(b"enggerfrespaitadutdanpor")
-    for code, (country, language) in _COUNTRY_LANGUAGES.items():
+    for code, (country, language, left_hand) in _COUNTRY_LANGUAGES.items():
         buf.append(code)
-        buf.extend(country + bytes.fromhex("01000101ffffffffffffffff000001") + language)
+        buf.extend(country + (_META_LHT_MID if left_hand else _META_RHT_MID) + language)
     while len(buf) < SECTOR_SIZE:
         buf.append(0)
     return bytes(buf)

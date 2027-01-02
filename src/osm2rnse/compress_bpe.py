@@ -72,13 +72,18 @@ def decode_expbpe(src: bytes, expected_len: int | None = None) -> bytes:
         if pos + chunk_len > n:
             raise ValueError(f"Truncated EXPBPE chunk data: need {chunk_len}, have {n - pos}")
         stack: list[int] = []
+        max_out = expected_len if expected_len is not None else BCMP_BLOCK_SIZE * 2
         for b in src[pos : pos + chunk_len]:
             stack.append(b)
             while stack:
+                if len(stack) > MAX_STACK_DEPTH * 2:
+                    raise ValueError("EXPBPE pair table cycle or stack overflow")
                 tok = stack.pop()
                 lt = left[tok]
                 if lt == tok:
                     out.append(tok)
+                    if len(out) > max_out:
+                        raise ValueError("EXPBPE decoded output exceeds block limit")
                 else:
                     stack.append(right[tok])
                     stack.append(lt)

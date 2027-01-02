@@ -2,7 +2,7 @@
 
 [English](README.md) | [Deutsch](README.de.md)
 
-![Version 0.1.3](https://img.shields.io/badge/version-0.1.3-blue)
+![Version 0.1.4](https://img.shields.io/badge/version-0.1.4-blue)
 [![CI](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml)
 [![Release](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
@@ -36,12 +36,13 @@ Menüs und Bedienelemente gehören zu dieser Firmware und ihren Rechteinhabern.*
 > `v0.0.3b` hat die **Live-Testfahrt auf einem echten Audi RNS-E 193** (`pcbbc 0310`, SD-Slot 2 `0x96`) bestanden:
 > 2D/3D-Karte, Zielsuche, Routing, Kreisverkehr-Ausfahrtsansagen, Einbahn-Symbole, 3–4-s-Rerouting, saubere
 > Übersichtskarte und **gesprochene `VOICEDAT.KWI`-Sprachausgabe über die Autolautsprecher** liefen stabil.
-> **`v0.1.3`** ergänzt **nahtlose Mehr-Länder-Europa-Builds** (mehrere `.osm.pbf`/`.gpkg`-Dateien oder
-> wiederholbare/kommagetrennte `--download`-Geofabrik-Regionen mit automatischer Grenz-Deduplizierung &
-> grenzüberschreitendem `country=auto`) sowie **gespeicherte Build-Profile & 1-Klick-SD-Partition-2-Refresh**
-> (`--save-profile` / `--profile` / `--list-profiles` in der CLI + Profilleiste & 1-Klick-SD-Refresh in der GUI,
-> Partition-1-MP3s bleiben bit-identisch).
-> Aufbauend auf **`v0.1.2`** (Live-TMC Parcel Frame 3 über L0–L6), **`v0.1.1`** (`L10`/`L12`-Overview-Parcels &
+> **`v0.1.4`** erweitert die Unterstützung von 8 auf **24 europäische Länder** (`DE, AT, CH, LI, FR, NL, BE, LU,
+> IT, ES, PT, DK, SE, NO, FI, GB, IE, PL, CZ, SK, HU, SI, HR, GR` — inkl. Firmware-Codes, Linksverkehr-Metadaten
+> für `GB`/`IE`, Insel-Umrissen, TMC-Tabellen, `SPW.CFG`, `ZONESEL.IDX`, `/SDS/SML/` und EU-Straßenschildern) und
+> ergänzt einen **Pre-Flash-Qualitätscheck** (`osm2rnse verify <datei.iso|datei.img> [--json]`, `--verify`-Flag,
+> GUI `POST /api/verify` sowie automatische Prüfung im Build Summary & vor jedem SD-Write).
+> Aufbauend auf **`v0.1.3`** (Mehr-Länder-Europa-Builds + gespeicherte Profile & 1-Klick-SD-Partition-2-Refresh),
+> **`v0.1.2`** (Live-TMC Parcel Frame 3 über L0–L6), **`v0.1.1`** (`L10`/`L12`-Overview-Parcels &
 > `L8→L10`-Zielführungs-Fix) und **`v0.1.0`** (**Clean-Room SDS `/SDS/SML/`**, **Autobahn-Splitscreen**,
 > **eigene POIs mit farbigen Icons**, **europaweite Stadtteil-Suche**, **Links-/Rechts-Ankunftsansage**,
 > **5-Plattform-Apps**, **Geofabrik-Downloader** und **Clean-Room RDS-TMC**).
@@ -80,7 +81,9 @@ oder kopiere diese Tabelle:
 | Clean-Room SDS-Sprach-Buchstabierlisten (`/SDS/SML/SMLFILE.CSV`, `CT_<PLATE>.SML`, Großstadt-`ST_*.SML`, unkomprimiert; Boot-Laden durch Firmware `0x0200fc76` im Emulator geprüft) | ✅ |
 | Autobahn-Splitscreen / Highway Mode (`mhr[18]` + L0 `frame[4]`): kommende Ausfahrten mit Nummer, `P`-Parkplätze, Raststätten, Tankstellen & Restaurants, Live-`Xmin`-Timer sowie L0-`RG`-Richtungsschilder & gesprochene Autobahnnummern (`A60` usw.) | ✅ |
 | Qualitätsgefilterte Standard-POIs + **eigene POIs mit eigenen farbigen Icons** (`.csv`/`.gpx`/`.geojson` + 14 Kreis-/Symbol-Presets oder `.png`/`.bmp` in `VERPARA.KWI`, sichtbar auf 2D/3D-Karte & suchbar unter *Sonderziele*) | ✅ |
-| 8 europäische Länder: DE/AT/CH/LI geprüft; Codes für FR/NL/BE/LU abgeleitet | ✅ |
+| **24 europäische Länder** (`DE, AT, CH, LI, FR, NL, BE, LU, IT, ES, PT, DK, SE, NO, FI, GB, IE, PL, CZ, SK, HU, SI, HR, GR`) mit Firmware-Codes, Linksverkehr-Metadaten (`GB`/`IE`), Insel-Umrissen, TMC-Tabellen, EU-Schildern & nahtlosem Mehr-Länder-Merge (`read_osm_multi`) | ✅ |
+| **Pre-Flash-Qualitätscheck** (`osm2rnse verify <iso|img> [--json]`, `--verify`, GUI-Auto-Verify & Pre-Flash-Schutz vor SD-Write): prüft Container, `05.CMP`, `ALLDATA.KWI`, `L0→L10`-Parcel-Abdeckung, Routing, Suche, SDS, TMC & Stimme | ✅ |
+| Gespeicherte GUI- & CLI-Build-Profile (`--save-profile` / `--profile` / `--list-profiles`) & 1-Klick-SD-Partition-2-Refresh | ✅ |
 | `05.CMP`-`EXPBPE`-Kompression (etwa 50 % kleiner) | ✅ |
 | ISO 9660 in reinem Python, `0x96`-SD-Images (FAT16 + FAT32, 4/8/16/32-GB-Presets, `--sd-fit-data`) & nicht-destruktiver Partition-2-Updater (`--update-sd`, MP3s bleiben bit-identisch; auf `.img` geprüft, echte Rohkarten-Tests gesucht) | ✅ |
 | Eingebauter Geofabrik-Regions-Downloader (`--list-regions`, `--download`, HTTPS mit Resume & MD5-Prüfung) in CLI & GUI | ✅ |
@@ -92,9 +95,9 @@ oder kopiere diese Tabelle:
 |---|---|
 | Live-SDS-Sprachdialog im Auto („Zielort eingeben“ / „Straße eingeben“) & Live-Wiedergabe der `RG`-Richtungsschild-Ortsclips im Auto | 🚧 |
 | Physischer DVD-R/DVD+R-Brenntest & Stock-Firmware | 🚧 |
-| TMC-Kartenanzeige („Meldung auf der Karte zeigen“) & dynamische Stauumfahrung (Parcel-Frame 3 in `docs/formats/TMC.md` dokumentiert, nächster Schritt) + Live-FM-TMC-Empfang im Auto | 🚧 |
+| Live-FM-TMC-Empfang & Frame-3-Stauumfahrung im echten Auto (binär & im Emulator geprüft) | 🚧 |
 | Physische SD-Karten-Direktschreibtests (`--update-sd`) unter Windows & macOS (auf `.img` und mit gemockter Geräteerkennung geprüft) | 🚧 |
-| Grenzüberschreitende Builds aus Mehrländer-PBF | 🚧 |
+| Echte Autotests in den 16 neu ergänzten europäischen Ländern (inkl. Linksverkehr `GB`/`IE`) | 🚧 |
 | RNS-E 192 (nicht 193PU) | 🚧 |
 
 ## Dokumentation (Englisch)

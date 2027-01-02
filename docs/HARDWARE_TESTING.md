@@ -7,9 +7,12 @@
 osm2rnse has passed **live real-car road tests** on a physical Audi RNS-E 193 (`pcbbc 0310` firmware,
 SD Slot 2 `0x96` image): boot, 2D/3D maps, city/street/house-number search, POIs, routing, roundabout
 exit announcements, one-way icons, 3–4 s rerouting, and **spoken `VOICEDAT.KWI` voice guidance** over the
-car speakers all worked. Through **`v0.1.3`**, osm2rnse adds multi-country Europe builds (merging multiple
-extracts with border deduplication), saved GUI/CLI build profiles & 1-click SD Partition 2 refresh, Live-TMC
-parcel `Frame 3` road-link tables across `L0–L6`, and long-distance `L8 → L10` route-parcel fixes
+car speakers all worked. Through **`v0.1.4`**, osm2rnse expands coverage to 24 European countries
+(including `GB`/`IE` left-hand-traffic metadata, island outlines, TMC tables, and EU highway shields), adds a
+pre-flash quality verifier (`osm2rnse verify <file.iso|file.img>`, `--verify`, and GUI auto-verify), multi-country
+Europe builds (merging multiple extracts with border deduplication), saved GUI/CLI build profiles & 1-click SD
+Partition 2 refresh, Live-TMC parcel `Frame 3` road-link tables across `L0–L6`, and long-distance `L8 → L10`
+route-parcel fixes
 (emitting `L10`/`L12` overview parcels with exact per-level `PARMAN` tables) on top of clean-room SDS speech spelling lists
 (`/SDS/SML/`), Highway Mode splitscreen (upcoming exits, parking, rest areas & live `Xmin` timers) plus
 spoken motorway refs & `RG` signposts, Custom POIs with custom coloured icons (`.csv`/`.gpx`/`.geojson` +

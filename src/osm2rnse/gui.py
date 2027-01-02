@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from osm2rnse import geofabrik, profiles, sd_updater, voice_tts
+from osm2rnse import geofabrik, profiles, sd_updater, verifier, voice_tts
 from osm2rnse.countries import COUNTRIES
 from osm2rnse.cli import parse_bbox
 from osm2rnse.custom_pois import (
@@ -796,6 +796,14 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
                 )
             if sd_refresh_target:
                 _check_cancel(job)
+                pre_vr = verifier.verify_disc(iso_path)
+                job.log(
+                    f"[verify] Pre-flash check {'PASS' if pre_vr.ok else 'FAIL'}: "
+                    f"{len(pre_vr.checks)} checks, {pre_vr.warnings} warn, {pre_vr.failures} fail"
+                )
+                if not pre_vr.ok:
+                    failed_names = ", ".join(c.name for c in pre_vr.checks if c.status == "fail")
+                    raise RuntimeError(f"Pre-flash verification failed ({failed_names}); aborted SD card write.")
                 stage_idx += 1
                 job.set_progress("Refreshing SD Partition 2 (0x96)", stage_idx, total_stages, 95)
                 with state.sd_lock:
@@ -812,9 +820,27 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
                         f"[{stage_idx}/{total_stages}] Refreshed SD Partition 2 ({sd_res.bytes_written:,} B written & verified; Partition 1 untouched)"
                     )
 
+        verify_report_dict: dict[str, Any] | None = None
+        verify_path: Path | None = None
+        if "sd" in artifacts:
+            verify_path = Path(artifacts["sd"])
+        elif "iso" in artifacts:
+            verify_path = Path(artifacts["iso"])
+        if verify_path is not None and verify_path.is_file():
+            try:
+                vr = verifier.verify_disc(verify_path)
+                verify_report_dict = vr.to_dict()
+                job.log(
+                    f"[verify] {'PASS' if vr.ok else 'FAIL'}: {len(vr.checks)} checks, "
+                    f"{vr.warnings} warn, {vr.failures} fail"
+                )
+            except Exception as vexc:
+                job.log(f"[verify] Skipped ({vexc})")
+
         duration = round(time.perf_counter() - t0, 2)
         summary_stats: dict[str, Any] = {
             "duration_sec": duration,
+            "verify": verify_report_dict,
             "iso_backend": resolved_backend,
             "roads": len(dataset.roads),
             "polygons": n_polygons,
@@ -1324,6 +1350,25 @@ def _make_handler(state: GuiState) -> type[BaseHTTPRequestHandler]:
                             "preview_url": preview_url,
                         },
                     )
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            if path == "/api/verify":
+                if not self._is_json_request():
+                    return
+                try:
+                    body = self._read_json_body()
+                    raw_path = str(body.get("path") or "").strip()
+                    if not raw_path:
+                        raise ValueError("Missing image path (.iso or .img).")
+                    target = Path(raw_path).expanduser()
+                    if target.suffix.lower() not in (".iso", ".img"):
+                        raise ValueError("Expected an .iso or .img file.")
+                    if not target.is_file():
+                        raise FileNotFoundError(f"File not found: {target}")
+                    report = verifier.verify_disc(target)
+                    self._send_json(HTTPStatus.OK, report.to_dict())
                 except Exception as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
@@ -3154,6 +3199,22 @@ _INDEX_HTML = r"""<!DOCTYPE html>
               <option value="NL">Netherlands (NL)</option>
               <option value="BE">Belgium (BE)</option>
               <option value="LU">Luxembourg (LU)</option>
+              <option value="IT">Italy (IT)</option>
+              <option value="ES">Spain (ES)</option>
+              <option value="PT">Portugal (PT)</option>
+              <option value="DK">Denmark (DK)</option>
+              <option value="SE">Sweden (SE)</option>
+              <option value="NO">Norway (NO)</option>
+              <option value="FI">Finland (FI)</option>
+              <option value="GB">United Kingdom (GB)</option>
+              <option value="IE">Ireland (IE)</option>
+              <option value="PL">Poland (PL)</option>
+              <option value="CZ">Czech Republic (CZ)</option>
+              <option value="SK">Slovakia (SK)</option>
+              <option value="HU">Hungary (HU)</option>
+              <option value="SI">Slovenia (SI)</option>
+              <option value="HR">Croatia (HR)</option>
+              <option value="GR">Greece (GR)</option>
             </select>
           </div>
 
@@ -5031,10 +5092,18 @@ function updateJobUI(snap) {
       ["Address Search", (st.cities || st.streets) ? `${st.cities} Cities / ${st.streets.toLocaleString()} Streets` : "Disabled"],
       ["SDS Spelling", st.sds ? `${st.sds.countries} Ctry / ${st.sds.cities.toLocaleString()} Cities (${fmtBytes(st.sds.bytes)})` : "Disabled"],
       ["POIs & Shields", st.pois ? `${st.pois.toLocaleString()} POIs / ${st.poi_meshes || 0} Meshes` : "Disabled"],
-      ["TMC Traffic", st.tmc && st.tmc.bytes ? `${st.tmc.locations.toLocaleString()} Locations (${fmtBytes(st.tmc.bytes)})` : (st.tmc ? "0 OSM TMC tags" : "Disabled")],
+      ["TMC Traffic", st.tmc && st.tmc.bytes ? `${st.tmc.locations.toLocaleString()} Locations${st.tmc.frame3_parcels ? ` / ${st.tmc.stretches || 0} Stretches` : ""} (${fmtBytes(st.tmc.bytes)})` : (st.tmc ? "0 OSM TMC tags" : "Disabled")],
       ["05.CMP EXPBPE", st.compression ? `${st.compression.ratio_pct}% (${fmtBytes(st.compression.after_bytes)})` : `Uncompressed (${st.iso_backend})`]
     ];
     if (st.voice) rows.push(["VOICEDAT.KWI", `${fmtBytes(st.voice.bytes)} / ${st.voice.clips} clips (${st.voice.engine})`]);
+    if (st.verify) {
+      const okCnt = (st.verify.checks || []).filter((c) => c.status === "ok").length;
+      const totCnt = (st.verify.checks || []).length;
+      const vText = st.verify.ok
+        ? `PASS (${okCnt}/${totCnt} ok${st.verify.warnings ? `, ${st.verify.warnings} warn` : ""})`
+        : `FAIL (${st.verify.failures} fail, ${st.verify.warnings} warn)`;
+      rows.push(["Pre-Flash Check", vText]);
+    }
     const grid = $("stats-grid");
     grid.innerHTML = "";
     grid.classList.remove("animate-rows");

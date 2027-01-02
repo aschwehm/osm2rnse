@@ -148,20 +148,22 @@ DEFAULT_POI_ICONS: dict[int, tuple[str, int, int]] = {
 
 
 def shield_code(ref: str | None) -> int | None:
-    """Return RNS-E VERPARA road-shield sprite code for German A/B roads, or None.
+    """Return RNS-E VERPARA road-shield sprite code for European motorway/national roads, or None.
 
-    2112..2115 = yellow B-road shields (2..5 chars, e.g. B6 -> 2112, B41 -> 2113, B420 -> 2114).
-    2132..2134 = blue A-road shields (2..4 chars, e.g. A7 -> 2132, A61 -> 2133, A620 -> 2134).
+    2112..2115 = yellow national/trunk shields (2..5 chars: B, N, SS, DK, E routes).
+    2132..2134 = blue motorway shields (2..4 chars: A, M, S, AP routes).
     """
     if not ref:
         return None
-    primary = ref.split(";")[0].split("/")[0].strip().replace(" ", "").upper()
+    primary = ref.split(";")[0].split("/")[0].strip().replace(" ", "").replace("-", "").upper()
     if len(primary) < 2:
         return None
-    if primary[0] == "A" and primary[1:].isdigit():
-        return 2130 + min(len(primary), 4)
-    if primary[0] == "B" and primary[1:].isdigit():
-        return 2110 + min(len(primary), 5)
+    for prefix in ("AP", "A", "M", "S"):
+        if primary.startswith(prefix) and len(primary) > len(prefix) and primary[len(prefix) :].isdigit():
+            return 2130 + min(len(primary), 4)
+    for prefix in ("SS", "DK", "B", "N", "E"):
+        if primary.startswith(prefix) and len(primary) > len(prefix) and primary[len(prefix) :].isdigit():
+            return 2110 + min(len(primary), 5)
     return None
 
 
