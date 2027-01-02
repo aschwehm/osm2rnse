@@ -1101,13 +1101,18 @@ def _assemble_parcel_binary(
     off1 = off0 + len(road_bytes)
     off2 = off1 + len(bkgd_bytes)
     off4 = off2 + len(name_bytes)
+    f0_entry = (
+        struct.pack(">IH", off0 // 2, _u16_words(len(road_bytes)))
+        if road_bytes
+        else struct.pack(">IH", 0xFFFFFFFF, 0)
+    )
     f4_entry = (
         struct.pack(">IH", off4 // 2, _u16_words(len(frame4_bytes)))
         if frame4_bytes
         else struct.pack(">IH", 0xFFFFFFFF, 0)
     )
     mfde = (
-        struct.pack(">IH", off0 // 2, _u16_words(len(road_bytes)))
+        f0_entry
         + struct.pack(">IH", off1 // 2, _u16_words(len(bkgd_bytes)))
         + struct.pack(">IH", off2 // 2, _u16_words(len(name_bytes)))
         + struct.pack(">IH", 0xFFFFFFFF, 0)
@@ -1257,17 +1262,20 @@ def _assemble_parcel(
     if pdata.road_names is not None:
         names &= pdata.road_names
     name_frame, name_refs = _add_road_names(name_frame, names)
-    road_frame, links, next_lid = build_road_frame_with_links(
-        pdata.roads,
-        lvl_planning=max(pdata.level, 2) << 10,
-        routable=routable,
-        start_link_id=start_link_id,
-        gx=pdata.gx,
-        gy=pdata.gy,
-        cross=cross,
-        name_refs=name_refs,
-        encoded_mls_out=encoded_mls_out,
-    )
+    if pdata.level >= 10 and not pdata.roads and not routable:
+        road_frame, links, next_lid = b"", [], start_link_id
+    else:
+        road_frame, links, next_lid = build_road_frame_with_links(
+            pdata.roads,
+            lvl_planning=max(pdata.level, 2) << 10,
+            routable=routable,
+            start_link_id=start_link_id,
+            gx=pdata.gx,
+            gy=pdata.gy,
+            cross=cross,
+            name_refs=name_refs,
+            encoded_mls_out=encoded_mls_out,
+        )
     bkgd_frame = build_background_frame(pdata.polygons, pdata.bg_lines, country_codes=country_codes)
     raw = _assemble_parcel_binary(
         pdata,
@@ -1518,18 +1526,19 @@ def _overall_parcel_bbox(
 ) -> tuple[float, float, float, float]:
     if fallback is not None:
         return fallback
+    non_empty = [lvl for lvl, pmap in tiled_parcels.items() if pmap]
+    if not non_empty:
+        return (0.0, 0.0, 0.0, 0.0)
+    finest = min(non_empty)
+    spec = LEVEL_BY_ID[finest]
     min_lon, min_lat, max_lon, max_lat = 180.0, 90.0, -180.0, -90.0
-    found = False
-    for lvl, pmap in tiled_parcels.items():
-        spec = LEVEL_BY_ID[lvl]
-        for key in pmap:
-            pdata = new_parcel(lvl, *key)
-            found = True
-            min_lon = min(min_lon, pdata.ll_lon)
-            min_lat = min(min_lat, pdata.ll_lat)
-            max_lon = max(max_lon, pdata.ll_lon + spec.dlon)
-            max_lat = max(max_lat, pdata.ll_lat + spec.dlat)
-    return (min_lon, min_lat, max_lon, max_lat) if found else (0.0, 0.0, 0.0, 0.0)
+    for key in tiled_parcels[finest]:
+        pdata = new_parcel(finest, *key)
+        min_lon = min(min_lon, pdata.ll_lon)
+        min_lat = min(min_lat, pdata.ll_lat)
+        max_lon = max(max_lon, pdata.ll_lon + spec.dlon)
+        max_lat = max(max_lat, pdata.ll_lat + spec.dlat)
+    return (min_lon, min_lat, max_lon, max_lat)
 
 
 def _region_for_parcel(
@@ -1557,7 +1566,9 @@ def _region_for_parcel(
     ).region_idx
 
 
-def _packed_parcel(pmap: Mapping[tuple[int, int], ParcelData], key: tuple[int, int]) -> tuple | ParcelData:
+def _packed_parcel(pmap: Mapping[tuple[int, int], ParcelData], key: tuple[int, int], level: int | None = None) -> tuple | ParcelData:
+    if key not in pmap and level is not None:
+        return new_parcel(level, *key)
     return pmap.packed(key) if isinstance(pmap, ParcelMap) else pmap[key]
 
 
@@ -1940,28 +1951,46 @@ def _assemble_alldata_internal(
         parts: int,
     ) -> list[tuple[bytes, bool]]:
         """Serialize the parcels of a level without own links; with parts = 2 every one as four quarters."""
-        linked = _linked_map_roads(level, hierarchy, numbered.style, pool, parts) if hierarchy else {}
+        has_regions = LEVEL_BY_ID[level].nrsize_words > 0
+        linked = _linked_map_roads(level, hierarchy, numbered.style, pool, parts) if (hierarchy and has_regions) else {}
 
         def tasks() -> Iterator[tuple]:
             for key in keys:
                 for row in range(parts):
                     for column in range(parts):
                         found, roads = linked.get((key[0] * parts + column, key[1] * parts + row), ((), None))
-                        found = found or (_region_above(regions[key], level, hierarchy),)
+                        if has_regions:
+                            found = found or (_region_above(regions[key], level, hierarchy),)
+                            region_keys = tuple(max(level, 2) << 26 | region for region in found)
+                        else:
+                            region_keys = ()
                         yield (
-                            _packed_parcel(pmap, key),
+                            _packed_parcel(pmap, key, level),
                             countries if routing else None,
-                            tuple(max(level, 2) << 26 | region for region in found),
+                            region_keys,
                             roads,
                             None if parts == 1 else (column, row),
                         )
 
         return list(pool.map(_encode_map_parcel, tasks()))
 
-    for level, pmap in sorted(tiled_parcels.items()):
-        stats.parcels_by_level[level] = len(pmap)
-        stats.total_parcels += len(pmap)
-        keys = sorted(pmap)
+    levels_to_encode: dict[int, Mapping[tuple[int, int], ParcelData]] = dict(tiled_parcels)
+    if routing and l0_parcels:
+        # Firmware resolves route-link parcels at ALLDATA level = REGION level + 2
+        # (L2->L4, L4->L6, L6->L8, L8->L10). Ensure every active routing level has a covering map level.
+        for depth, hlevel in enumerate(hierarchy):
+            if any(hlevel.links.values()):
+                req_lvl = 2 * (depth + 1) + 2
+                if req_lvl in LEVEL_BY_ID and req_lvl not in levels_to_encode:
+                    levels_to_encode[req_lvl] = {}
+
+    for level, pmap in sorted(levels_to_encode.items()):
+        if level > 0 and l0_parcels:
+            keys = sorted({*pmap, *((gx0 >> level, gy0 >> level) for gx0, gy0 in l0_parcels)})
+        else:
+            keys = sorted(pmap)
+        stats.parcels_by_level[level] = len(keys)
+        stats.total_parcels += len(keys)
         regions = {key: _region_for_parcel(level, key, parcel_to_region, partitions) for key in keys}
         level_bits = max(level, 2) << 26
         encoded: Iterator[tuple[bytes, bool]]
@@ -2062,6 +2091,12 @@ def _assemble_alldata_internal(
     parman_stream = bytearray()
     active_bmt_slots: dict[int, dict[int, tuple[int, int]]] = {}
 
+    bsmr_to_nparcels = {
+        spec.bsmr_base + i: spec.parcels_per_block
+        for spec in ALL_LEVEL_SPECS
+        for i in range(spec.bsmr_count)
+    }
+
     for (bsmr_idx, blk_idx), items in sorted(block_groups.items()):
         par_entries = {par_idx: (dsa, sz32) for (par_idx, quarter), dsa, sz32 in items if quarter is None}
         quarters: dict[int, list[tuple[int, int]]] = {}
@@ -2069,7 +2104,10 @@ def _assemble_alldata_internal(
             if quarter is not None:
                 quarters.setdefault(par_idx, []).append((dsa, sz32))  # in the order of the quarters
         pm_bytes, pm_sz32 = build_parman(
-            par_entries, n_parcels=4096, quarters=quarters, rg_entries=rg_by_block.get((bsmr_idx, blk_idx))
+            par_entries,
+            n_parcels=bsmr_to_nparcels[bsmr_idx],
+            quarters=quarters,
+            rg_entries=rg_by_block.get((bsmr_idx, blk_idx)),
         )
         active_bmt_slots.setdefault(bsmr_idx, {})[blk_idx] = (cur_sec, pm_sz32)
         parman_stream.extend(pm_bytes)

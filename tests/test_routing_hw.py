@@ -278,3 +278,137 @@ def test_thirds_keep_the_line() -> None:
     # Exact-third vertex must never produce a duplicate consecutive point
     eq = _thirds([(0, 0), (30, 0), (60, 0), (90, 0)])
     assert all(a != b for piece in eq for a, b in zip(piece, piece[1:]))
+
+
+def _parse_alldata_level_parcels(alldata: bytes, level: int) -> tuple[int, list[bytes]]:
+    """Return (parman_sz_bytes, list_of_parcel_bytes) for a single-blockset upper level in ALLDATA.KWI."""
+    from osm2rnse.kiwi_geo import LEVEL_BY_ID
+
+    spec = LEVEL_BY_ID[level]
+    mhr0_dsa, mhr0_sz32 = struct.unpack_from(">IH", alldata, 2048)
+    pdmdh_off = (mhr0_dsa >> 8) * 2048
+    pdmdh = alldata[pdmdh_off : pdmdh_off + mhr0_sz32 * 32]
+    bsmr_off = 30 + 7 * 170 + spec.bsmr_base * 10
+    _bhdr, boff_w, bsz_w = struct.unpack_from(">HII", pdmdh, bsmr_off)
+    if boff_w == 0xFFFFFFFF or bsz_w == 0:
+        return 0, []
+    bmt_dsa, bmt_sz32 = struct.unpack_from(">IH", pdmdh, boff_w * 2)
+    if bmt_dsa == 0xFFFFFFFF or bmt_sz32 == 0:
+        return 0, []
+    pm_off = (bmt_dsa >> 8) * 2048 + (bmt_dsa & 0xFF) * 32
+    pm_sz = bmt_sz32 * 32
+    pm = alldata[pm_off : pm_off + pm_sz]
+    out: list[bytes] = []
+    for j in range(spec.parcels_per_block):
+        pdsa, psz32 = struct.unpack_from(">IH", pm, 4 + j * 6)
+        if pdsa == 0xFFFFFFFF:
+            continue
+        if psz32 == 0:
+            qoff = pdsa * 2
+            for q in range(4):
+                qdsa, qsz32 = struct.unpack_from(">IH", pm, qoff + 4 + q * 6)
+                if qdsa != 0xFFFFFFFF and qsz32:
+                    poff = (qdsa >> 8) * 2048 + (qdsa & 0xFF) * 32
+                    out.append(alldata[poff : poff + qsz32 * 32])
+        else:
+            poff = (pdsa >> 8) * 2048 + (pdsa & 0xFF) * 32
+            out.append(alldata[poff : poff + psz32 * 32])
+    return pm_sz, out
+
+
+def test_upper_level_coverage_and_l10_l12_structure() -> None:
+    """Every L0 parcel must have covering L2..L12 parcels; L10/L12 use exact parman sizes, nreg=0, and no road frame."""
+    from osm2rnse.kiwi_geo import MAP_LEVELS
+
+    assert 10 in MAP_LEVELS and 12 in MAP_LEVELS
+    # Tiny rural dataset: residential road only (no motorways, no cities, no polygons)
+    ds = OsmDataset(
+        roads=[
+            RoadFeature(
+                coords=[(7.12, 49.86), (7.14, 49.86), (7.16, 49.85)],
+                highway="residential",
+                name="Dorfstrasse",
+                routable=True,
+            )
+        ]
+    )
+    tiled = tile_dataset(ds)
+    l0_keys = set(tiled[0])
+    assert l0_keys
+    for lvl in (2, 4, 6, 8, 10, 12):
+        expected = {(gx >> lvl, gy >> lvl) for gx, gy in l0_keys}
+        assert expected <= set(tiled[lvl]), f"L{lvl} missing covering parcels {expected - set(tiled[lvl])}"
+
+    # Overall bbox with fallback=None must stay tight to L0, not expand to L12 (128 deg)
+    bbox = kw._overall_parcel_bbox(tiled, None)
+    assert bbox[2] - bbox[0] < 1.0 and bbox[3] - bbox[1] < 1.0
+
+    alldata, stats = kw.write_alldata(tiled, routing=True)
+    assert stats.parcels_by_level[10] >= 1
+    assert stats.parcels_by_level[12] == 1
+
+    # Exact parman sizes: L8=256 (1540B -> 1568B), L10=16 (100B -> 128B), L12=1 (10B -> 32B)
+    pm8, p8 = _parse_alldata_level_parcels(alldata, 8)
+    pm10, p10 = _parse_alldata_level_parcels(alldata, 10)
+    pm12, p12 = _parse_alldata_level_parcels(alldata, 12)
+    assert pm8 == 1568 and len(p8) >= 1
+    assert pm10 == 128 and len(p10) >= 1
+    assert pm12 == 32 and len(p12) == 1
+
+    for pbytes in (*p10, *p12):
+        nreg = struct.unpack_from(">H", pbytes, 34)[0]
+        assert nreg == 0
+        f0_off, f0_sz = struct.unpack_from(">IH", pbytes, 36)
+        assert f0_off == 0xFFFFFFFF and f0_sz == 0
+
+
+def test_alldata_auto_emits_l10_for_region_l8_when_caller_omits_it() -> None:
+    """Even if a caller tiles only levels=(0, 2, 4), routing=True with REGION L8 must still emit covering L10 parcels."""
+    # Motorway spanning >10 km so REGION hierarchy builds L2, L4, L6, and L8
+    coords = [(7.10 + i * 0.02, 49.86) for i in range(10)]
+    ds = OsmDataset(
+        roads=[
+            RoadFeature(coords=coords, highway="motorway", ref="A 61", routable=True),
+            RoadFeature(coords=[(7.10, 49.85), (7.10, 49.86), (7.10, 49.87)], highway="primary", ref="B 50", routable=True),
+            RoadFeature(coords=[(7.28, 49.85), (7.28, 49.86), (7.28, 49.87)], highway="primary", ref="B 50", routable=True),
+        ]
+    )
+    tiled = tile_dataset(ds, levels=(0, 2, 4))
+    assert 10 not in tiled
+    alldata, stats, hierarchy, _parts = kw._assemble_alldata_internal(tiled, routing=True)
+    # Every active REGION level R (2*(d+1)) must have ALLDATA level R + 2 present
+    for depth, hlevel in enumerate(hierarchy):
+        if any(hlevel.links.values()):
+            req_lvl = 2 * (depth + 1) + 2
+            assert stats.parcels_by_level.get(req_lvl, 0) >= 1, f"missing ALLDATA L{req_lvl} for REGION L{2*(depth+1)}"
+    assert len(hierarchy) >= 4 and any(hierarchy[3].links.values())
+    pm10, p10 = _parse_alldata_level_parcels(alldata, 10)
+    assert pm10 == 128 and len(p10) >= 1
+
+
+def test_parman_quartered_l10_l12_and_empty_routing_off() -> None:
+    """Quartered L10/L12 parmans align cleanly and empty / routing=False datasets serialize cleanly."""
+    q4 = [(0x00010000 + i, 4) for i in range(4)]
+    pm10, sz32_10 = kw.build_parman({}, n_parcels=16, quarters={5: q4})
+    assert sz32_10 == 4  # 100 + 28 = 128 B
+    qoff_w, qsz = struct.unpack_from(">IH", pm10, 4 + 5 * 6)
+    assert qoff_w == 50 and qsz == 0  # 100 // 2
+    assert struct.unpack_from(">HH", pm10, 100) == (0x0100, 0xFFFF)
+
+    pm12, sz32_12 = kw.build_parman({}, n_parcels=1, quarters={0: q4})
+    assert sz32_12 == 2  # 10 + 28 = 38 B -> 64 B
+    qoff_w12, qsz12 = struct.unpack_from(">IH", pm12, 4)
+    assert qoff_w12 == 5 and qsz12 == 0  # 10 // 2
+    assert struct.unpack_from(">HH", pm12, 10) == (0x0100, 0xFFFF)
+
+    # Empty dataset & routing=False smoke tests
+    empty_tiled = tile_dataset(OsmDataset())
+    assert kw._overall_parcel_bbox(empty_tiled, None) == (0.0, 0.0, 0.0, 0.0)
+    raw_empty, stats_empty = kw.write_alldata(empty_tiled, routing=False)
+    assert len(raw_empty) > 0 and stats_empty.total_parcels == 0
+
+    ds = OsmDataset(
+        roads=[RoadFeature(coords=[(7.12, 49.86), (7.14, 49.86)], highway="residential", name="Weg", routable=True)]
+    )
+    raw_noroute, stats_noroute = kw.write_alldata(tile_dataset(ds), routing=False)
+    assert len(raw_noroute) > 0 and stats_noroute.parcels_by_level[10] >= 1 and stats_noroute.parcels_by_level[12] == 1

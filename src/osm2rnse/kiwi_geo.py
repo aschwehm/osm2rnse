@@ -684,7 +684,7 @@ def _allowed_road(hw: str, level: int) -> bool:
         return hw in HIGHWAY_STYLE
     if level == 2:
         return hw in HIGHWAY_STYLE and hw not in ("service", "pedestrian")
-    return hw.removesuffix("_link") in _ROADS_ABOVE_L2[level]
+    return hw.removesuffix("_link") in _ROADS_ABOVE_L2.get(level, ())
 
 
 def _allowed_bgline(kind: str, level: int) -> bool:
@@ -692,6 +692,8 @@ def _allowed_bgline(kind: str, level: int) -> bool:
         return kind in BGLINE_STYLE
     if level == 2:
         return kind in ("railway", "river", "canal")
+    if level >= 10:
+        return False
     return kind in ("railway", "river")
 
 
@@ -738,8 +740,9 @@ def _initial_place_ds(place: str, population: int, level: int) -> int:
     return 0x1E if population >= 150_000 else 0x18
 
 
-# Every level of the routing hierarchy needs map parcels: the firmware looks them up for a route's links
-MAP_LEVELS = (0, 2, 4, 6, 8)
+# Every routing level R (2, 4, 6, 8) requires covering map parcels at ALLDATA level R + 2 (4, 6, 8, 10),
+# and L10/L12 also back the coarsest overview zoom scales.
+MAP_LEVELS = (0, 2, 4, 6, 8, 10, 12)
 
 
 @dataclass
@@ -1117,6 +1120,15 @@ def tile_dataset(
             shields[level] += more_shields
     for level in levels:
         _place_texts(tiled[level], dataset.places, labels.pop(level), shields.pop(level))
+    # Guarantee every L0 parcel is covered by an ancestor parcel at each requested upper level
+    # so firmware route-parcel lookups (ALLDATA level = REGION level + 2) never miss sparse cells.
+    l0_parcels = tiled.get(0)
+    if l0_parcels:
+        for level in levels:
+            if level > 0:
+                pmap = tiled[level]
+                for gx0, gy0 in l0_parcels:
+                    pmap.blobs.setdefault((gx0 >> level, gy0 >> level), [])
     return tiled
 
 

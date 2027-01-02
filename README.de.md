@@ -2,7 +2,7 @@
 
 [English](README.md) | [Deutsch](README.de.md)
 
-![Version 0.1.0](https://img.shields.io/badge/version-0.1.0-blue)
+![Version 0.1.1](https://img.shields.io/badge/version-0.1.1-blue)
 [![CI](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml)
 [![Release](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
@@ -36,16 +36,15 @@ Menüs und Bedienelemente gehören zu dieser Firmware und ihren Rechteinhabern.*
 > `v0.0.3b` hat die **Live-Testfahrt auf einem echten Audi RNS-E 193** (`pcbbc 0310`, SD-Slot 2 `0x96`) bestanden:
 > 2D/3D-Karte, Zielsuche, Routing, Kreisverkehr-Ausfahrtsansagen, Einbahn-Symbole, 3–4-s-Rerouting, saubere
 > Übersichtskarte und **gesprochene `VOICEDAT.KWI`-Sprachausgabe über die Autolautsprecher** liefen stabil.
-> **`v0.1.0`** schließt den ersten großen Meilenstein aus dem echten Audi-RNS-E-193-Praxisfeedback ab —
-> neu hinzu kommen **Clean-Room SDS-Sprach-Buchstabierlisten (`/SDS/SML/`)**, damit Sprachbefehle wie
-> *„Zielort eingeben“* und *„Straße eingeben“* sauber in das Flash-Buchstabieren starten statt sofort mit
-> *„Abbruch“* abzubrechen (`SMLFILE.CSV`, länderspezifische `CT_<PLATE>.SML` und vorberechnete Großstadt-`ST_*.SML`,
-> unkomprimiert, null proprietäre Akustikmodelle).
-> Aufbauend auf **Autobahn-Splitscreen (Highway Mode)** (kommende Ausfahrten mit Nummer, `P`-Parkplätze,
-> Raststätten, Live-`Xmin`-Timer, gesprochene Autobahnnummern & `RG`-Richtungsschilder), **eigenen POIs mit
-> eigenen farbigen Icons** (`.csv`/`.gpx`/`.geojson` + 14 Presets oder `.png`/`.bmp` in `VERPARA.KWI`),
-> **europaweiter Stadtteil-Suche**, **Links-/Rechts-Ankunftsansage bei Hausnummern**, **5-Plattform-Apps**,
-> **Geofabrik-Downloader**, **nicht-destruktivem SD-Partition-2-Updater** und **Clean-Room RDS-TMC**.
+> **`v0.1.1`** behebt einen kritischen Langstrecken-Routing-Bug aus dem echten Auto, bei dem ab einer
+> Kachelgrenze (z. B. B50 Kommen → Kreisel Belginum) Sprachansagen, Kreisverkehr-Erkennung und blaue
+> Routenlinie abbrachen: `ALLDATA.KWI` schreibt jetzt `L10`/`L12`-Übersichts-Parcels mit exakter
+> `PARMAN`-Größe je Ebene und garantiert durchgehende `REGION R → ALLDATA R+2` (`L8 → L10`)-Abdeckung.
+> Aufbauend auf **`v0.1.0`** (**Clean-Room SDS-Sprach-Buchstabierlisten `/SDS/SML/`** für *„Zielort eingeben“* /
+> *„Straße eingeben“*, **Autobahn-Splitscreen / Highway Mode** mit kommenden Ausfahrten, `P`-Parkplätzen,
+> Raststätten, Live-`Xmin`-Timern, gesprochenen Autobahnnummern & `RG`-Richtungsschildern, **eigenen POIs mit
+> eigenen farbigen Icons**, **europaweiter Stadtteil-Suche**, **Links-/Rechts-Ankunftsansage bei Hausnummern**,
+> **5-Plattform-Apps**, **Geofabrik-Downloader**, **nicht-destruktivem SD-Partition-2-Updater** und **Clean-Room RDS-TMC**).
 > Nutzung auf eigenes Risiko, die Gerätefirmware **nicht** verändern.
 
 Du hast ein RNS-E 193 und willst eine Disc ausprobieren? Dann

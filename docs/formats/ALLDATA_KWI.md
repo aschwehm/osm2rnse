@@ -42,7 +42,13 @@ PDMDH -> level record (LMR) -> block set record -> block table -> parcel table -
   **Verified:** without the draw-order tables only roads are drawn.
 - Block-set record (10 bytes): `u16 (level<<10)|index`, `u32` block table word offset, `u32` table words.
 - Block table: `(u32 DSA, u16 size/32)` per block, pointing at a parcel table.
-- Parcel table: `u16 0, u16 0xFFFF`, then 4096 × `(u32 DSA, u16 size/32)`, row-major from south-west.
+- Parcel table: `u16 0, u16 0xFFFF`, then `N` × `(u32 DSA, u16 size/32)`, row-major from south-west, where
+  `N = parcels_per_block` from the level's LMR (`4096` for L0–L6, `256` for L8, `16` for L10, `1` for L12).
+- **Verified routing-level invariant (`REGION R -> ALLDATA R + 2`):** When building a route's parcel-coverage table,
+  the firmware maps every route link at `REGION.KWI` level `R` (`2, 4, 6, 8`) to an `ALLDATA.KWI` parcel at level
+  `R + 2` (`4, 6, 8, 10`). Every `L0` parcel `(gx0, gy0)` must therefore be covered by an ancestor parcel
+  `(gx0 >> L, gy0 >> L)` through `L10` (and `L12` for full overview zoom); omitting `L10` causes every `REGION L8`
+  route link to miss its parcel lookup and drops active guidance and the blue route line at the next `L4` boundary.
 
 ## Parcel
 
@@ -59,10 +65,10 @@ PDMDH -> level record (LMR) -> block set record -> block table -> parcel table -
 | 20 | u16 × 2 | Real parcel size, per level (**inferred** meaning) |
 | 24 | u16 × 2 | 0 |
 | 28 | u32, u16 | [Route guidance (RG) signpost frame](HIGHWAY_AND_SIGNPOSTS.md) `(DSA, sz32)` on L0 (`FFFFFFFF, 0` if none) |
-| 34 | u16 | Region count 1 |
-| 36 | u32 | `max(level,2) << 26 \| region index`, see [REGION.KWI](REGION_KWI.md) |
-| 40 | 6 × (u32, u16) | Frame table: word offset from parcel start, size in words |
-| 76 | 8 × (u32, u16) | Neighbour parcels, all `FFFFFFFF, 0` |
+| 34 | u16 | Region count (`1+` on L0–L8 where `nrsize_words > 0`; `0` on L10/L12) |
+| 36 | u32 × nreg | `max(level,2) << 26 \| region index`, see [REGION.KWI](REGION_KWI.md) (omitted when `nreg = 0`) |
+| 36 + 4·nreg | 6 × (u32, u16) | Frame table: word offset from parcel start, size in words (`FFFFFFFF, 0` for omitted frames, e.g. frame 0 on L10/L12) |
+| 72 + 4·nreg | 8 × (u32, u16) | Neighbour parcels (clockwise from north), `FFFFFFFF, 0` where absent |
 
 Frames 0..2 are road, background and name data; frame 3 is the TMC location-to-link table (documented in
 [TMC.md](TMC.md), not yet emitted by `kiwi_writer.py`); frame 4 (`EXT[1]`, magic `0xAF540100`) links L0 motorway

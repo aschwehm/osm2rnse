@@ -7,7 +7,8 @@
 osm2rnse has passed **live real-car road tests** on a physical Audi RNS-E 193 (`pcbbc 0310` firmware,
 SD Slot 2 `0x96` image): boot, 2D/3D maps, city/street/house-number search, POIs, routing, roundabout
 exit announcements, one-way icons, 3–4 s rerouting, and **spoken `VOICEDAT.KWI` voice guidance** over the
-car speakers all worked. Through **`v0.1.0`**, osm2rnse adds clean-room SDS speech spelling lists
+car speakers all worked. Through **`v0.1.1`**, osm2rnse fixes long-distance `L8 → L10` route-parcel dropouts
+(emitting `L10`/`L12` overview parcels with exact per-level `PARMAN` tables) on top of clean-room SDS speech spelling lists
 (`/SDS/SML/`), Highway Mode splitscreen (upcoming exits, parking, rest areas & live `Xmin` timers) plus
 spoken motorway refs & `RG` signposts, Custom POIs with custom coloured icons (`.csv`/`.gpx`/`.geojson` +
 `.png`/`.bmp`), Europe-wide district-under-city search, left/right house-number arrival announcements,

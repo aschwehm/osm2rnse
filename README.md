@@ -2,7 +2,7 @@
 
 [English](README.md) | [Deutsch](README.de.md)
 
-![Version 0.1.0](https://img.shields.io/badge/version-0.1.0-blue)
+![Version 0.1.1](https://img.shields.io/badge/version-0.1.1-blue)
 [![CI](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml)
 [![Release](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
@@ -36,16 +36,15 @@ On-screen menus and controls belong to that firmware and its rights holders.*
 > `v0.0.3b` passed a **live real-car road test on an Audi RNS-E 193** (`pcbbc 0310` firmware, SD Slot 2 `0x96`):
 > 2D/3D maps, search, routing, roundabout exit announcements, one-way icons, 3–4 s rerouting, clean zoomed-out
 > overview labels, and **spoken `VOICEDAT.KWI` voice guidance over car speakers** all worked.
-> **`v0.1.0`** completes the first full feature milestone driven by real-car Audi RNS-E 193 road testing —
-> adding **clean-room SDS (Speech Dialogue System) spelling lists (`/SDS/SML/`)** so spoken commands like
-> *"Zielort eingeben"* and *"Straße eingeben"* load the unit's flash-resident letter-by-letter speller cleanly
-> instead of aborting with *"Abbruch"* (`SMLFILE.CSV`, per-country `CT_<PLATE>.SML`, and prebuilt large-city
-> `ST_*.SML`, uncompressed, zero proprietary acoustic models).
-> Built on top of **Highway Mode splitscreen** (upcoming exits with numbers, `P` parking, rest/service areas,
-> live `Xmin` timers, spoken motorway refs & `RG` signposts), **Custom POIs with custom coloured icons**
-> (`.csv`/`.gpx`/`.geojson` + 14 presets or `.png`/`.bmp` quantized into `VERPARA.KWI`), **Europe-wide
-> district-under-city search**, **left/right house-number arrival announcements**, **5-platform standalone
-> apps**, **Geofabrik downloads**, **non-destructive SD Partition 2 updates**, and **clean-room RDS-TMC**.
+> **`v0.1.1`** fixes a critical real-car long-distance routing bug where active voice guidance, roundabout
+> announcements, and the blue route line disappeared on regional/highway routes (e.g. B50 Kommen → Belginum):
+> `ALLDATA.KWI` now emits `L10`/`L12` overview parcels with exact per-level `PARMAN` tables and guarantees
+> `REGION R → ALLDATA R+2` (`L8 → L10`) ancestor parcel coverage for every `L0` parcel.
+> Built on **`v0.1.0`** (**clean-room SDS speech spelling lists `/SDS/SML/`** for *"Zielort eingeben"* /
+> *"Straße eingeben"*, **Highway Mode splitscreen** with upcoming exits, `P` parking, rest/service areas,
+> live `Xmin` timers, spoken motorway refs & `RG` signposts, **Custom POIs with custom coloured icons**,
+> **Europe-wide district-under-city search**, **left/right house-number arrival announcements**, **5-platform
+> standalone apps**, **Geofabrik downloads**, **non-destructive SD Partition 2 updates**, and **clean-room RDS-TMC**).
 > Use at your own risk and do **not** modify the unit's firmware.
 
 If you own an RNS-E 193 and want to try a disc, please
