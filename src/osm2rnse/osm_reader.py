@@ -2129,3 +2129,167 @@ def read_osm(path: str | Path, bbox: BBox | None = None, pool: WorkerPool | None
     ds.roads = cut_at_barriers(ds.roads, ds.barriers)
     ds.pois = drop_customer_parking(dedupe_pois(ds.pois))
     return ds
+
+
+def merge_datasets(datasets: Sequence[OsmDataset], bbox: BBox | None = None) -> OsmDataset:
+    """Merge multiple OsmDatasets (e.g. adjacent Geofabrik country extracts) with border-overlap deduplication."""
+    if not datasets:
+        return OsmDataset(bbox=bbox)
+    if len(datasets) == 1:
+        return datasets[0] if bbox is None else replace(datasets[0], bbox=bbox)
+
+    merged = OsmDataset()
+
+    # 1. Roads: deduplicate identical border ways (endpoints + symmetric midpoint + highway/name/ref/oneway)
+    seen_roads: set[tuple[Any, ...]] = set()
+    for ds in datasets:
+        for road in ds.roads:
+            pts = road.coords
+            if len(pts) < 2:
+                continue
+            p0 = _point_key(pts[0][0], pts[0][1])
+            p1 = _point_key(pts[-1][0], pts[-1][1])
+            mid_idx = len(pts) // 2
+            # Normalize undirected signature for two-way roads so reversed copies (including even-length ways) dedupe
+            if road.oneway == 0 and p1 < p0:
+                p0, p1 = p1, p0
+                mid_idx = len(pts) - 1 - mid_idx
+            pm = _point_key(pts[mid_idx][0], pts[mid_idx][1])
+            rkey = (p0, pm, p1, len(pts), road.highway, road.name or "", road.ref or "", road.oneway, road.routable)
+            if rkey in seen_roads:
+                continue
+            seen_roads.add(rkey)
+            merged.roads.append(road)
+
+    # 2. Background lines
+    seen_bg: set[tuple[Any, ...]] = set()
+    for ds in datasets:
+        for bl in ds.bg_lines:
+            pts = bl.coords
+            if len(pts) < 2:
+                continue
+            bkey = (
+                bl.kind,
+                _point_key(pts[0][0], pts[0][1]),
+                _point_key(pts[-1][0], pts[-1][1]),
+                len(pts),
+                bl.name or "",
+            )
+            if bkey in seen_bg:
+                continue
+            seen_bg.add(bkey)
+            merged.bg_lines.append(bl)
+
+    # 3. Polygons
+    seen_poly: set[tuple[Any, ...]] = set()
+    for ds in datasets:
+        for poly in ds.polygons:
+            if not poly.rings or not poly.rings[0]:
+                continue
+            r0 = poly.rings[0]
+            pkey = (
+                poly.kind,
+                len(poly.rings),
+                len(r0),
+                _point_key(r0[0][0], r0[0][1]),
+                _point_key(r0[len(r0) // 2][0], r0[len(r0) // 2][1]),
+            )
+            if pkey in seen_poly:
+                continue
+            seen_poly.add(pkey)
+            merged.polygons.append(poly)
+
+    # 4. Places: deduplicate by (name, place, ~100m grid), keeping largest population
+    places_by_key: dict[tuple[str, str, int, int], PlaceFeature] = {}
+    for ds in datasets:
+        for pl in ds.places:
+            key = (pl.name.strip().lower(), pl.place, round(pl.lon * 1000), round(pl.lat * 1000))
+            prev = places_by_key.get(key)
+            if prev is None or pl.population > prev.population:
+                places_by_key[key] = pl
+    merged.places = list(places_by_key.values())
+
+    # 5. Addresses
+    seen_addr: set[tuple[str, str, str, int, int]] = set()
+    for ds in datasets:
+        for addr in ds.addresses:
+            akey = (
+                addr.street.strip().lower(),
+                addr.housenumber.strip().lower(),
+                (addr.city or "").strip().lower(),
+                round(addr.lon * 10_000),
+                round(addr.lat * 10_000),
+            )
+            if akey in seen_addr:
+                continue
+            seen_addr.add(akey)
+            merged.addresses.append(addr)
+
+    # 6. POIs
+    all_pois = [poi for ds in datasets for poi in ds.pois]
+    merged.pois = drop_customer_parking(dedupe_pois(all_pois))
+
+    # 7. Barriers (re-apply across merged border roads so a barrier present in only one extract cuts border ways)
+    seen_barriers: set[int] = set()
+    for ds in datasets:
+        for lon, lat in ds.barriers:
+            bk = _point_key(lon, lat)
+            if bk not in seen_barriers:
+                seen_barriers.add(bk)
+                merged.barriers.append((lon, lat))
+    if merged.barriers:
+        merged.roads = cut_at_barriers(merged.roads, merged.barriers)
+
+    # 8. TMC locations (keep all; tmc_writer._merged merges duplicate codes cleanly)
+    for ds in datasets:
+        merged.tmc.extend(ds.tmc)
+
+    # 9. City areas (municipal polygons for district-under-city search)
+    seen_areas: set[tuple[str, int, int]] = set()
+    for ds in datasets:
+        for area in ds.city_areas:
+            if not area.rings or not area.rings[0]:
+                continue
+            r0 = area.rings[0]
+            akey = ((area.name or "").strip().lower(), len(r0), _point_key(r0[0][0], r0[0][1]))
+            if akey in seen_areas:
+                continue
+            seen_areas.add(akey)
+            merged.city_areas.append(area)
+
+    # 10. Highway facilities
+    seen_facs: set[tuple[str, int, int, str]] = set()
+    for ds in datasets:
+        for fac in ds.highway_facilities:
+            fkey = (fac.kind, round(fac.lon * 10_000), round(fac.lat * 10_000), (fac.ref or fac.name or "").lower())
+            if fkey in seen_facs:
+                continue
+            seen_facs.add(fkey)
+            merged.highway_facilities.append(fac)
+
+    # 11. Overall bounding box (union of sub-datasets, constrained by explicit bbox if given)
+    boxes = [ds.bbox for ds in datasets if ds.bbox is not None]
+    if bbox is not None:
+        merged.bbox = bbox
+    elif boxes:
+        merged.bbox = (
+            min(b[0] for b in boxes),
+            min(b[1] for b in boxes),
+            max(b[2] for b in boxes),
+            max(b[3] for b in boxes),
+        )
+    return merged
+
+
+def read_osm_multi(
+    paths: Sequence[str | Path],
+    bbox: BBox | None = None,
+    pool: WorkerPool | None = None,
+) -> OsmDataset:
+    """Read one or more .osm.pbf / .gpkg files and merge them into a single OsmDataset."""
+    if not paths:
+        raise ValueError("At least one input file is required.")
+    if len(paths) == 1:
+        return read_osm(paths[0], bbox=bbox, pool=pool)
+    datasets = [read_osm(p, bbox=bbox, pool=pool) for p in paths]
+    return merge_datasets(datasets, bbox=bbox)

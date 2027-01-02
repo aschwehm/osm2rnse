@@ -2,7 +2,7 @@
 
 [English](README.md) | [Deutsch](README.de.md)
 
-![Version 0.1.2](https://img.shields.io/badge/version-0.1.2-blue)
+![Version 0.1.3](https://img.shields.io/badge/version-0.1.3-blue)
 [![CI](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/ci.yml)
 [![Release](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml/badge.svg)](https://github.com/aschwehm/osm2rnse/actions/workflows/release.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
@@ -36,14 +36,15 @@ On-screen menus and controls belong to that firmware and its rights holders.*
 > `v0.0.3b` passed a **live real-car road test on an Audi RNS-E 193** (`pcbbc 0310` firmware, SD Slot 2 `0x96`):
 > 2D/3D maps, search, routing, roundabout exit announcements, one-way icons, 3–4 s rerouting, clean zoomed-out
 > overview labels, and **spoken `VOICEDAT.KWI` voice guidance over car speakers** all worked.
-> **`v0.1.2`** adds **Live-TMC map overlay & dynamic route detour tables (`ALLDATA.KWI` parcel Frame 3)** across
-> `L0`, `L2`, `L4`, and `L6`: directed TMC location stretches are traced onto opposing motorway carriageways and
-> regional roads (supporting single- and multi-country border parcels) so received RDS-TMC traffic events can be
-> shown directly on the 2D/3D map and factored into dynamic rerouting.
-> Built on **`v0.1.1`** (full `L10`/`L12` overview parcels & `L8→L10` guidance fix) and **`v0.1.0`** (**clean-room
-> SDS speech spelling lists `/SDS/SML/`**, **Highway Mode splitscreen**, **Custom POIs with custom coloured icons**,
-> **Europe-wide district-under-city search**, **left/right arrival announcements**, **5-platform standalone apps**,
-> **Geofabrik downloads**, **non-destructive SD Partition 2 updates**, and **clean-room RDS-TMC**).
+> **`v0.1.3`** adds **seamless Multi-Country Europe Builds** (merge multiple `.osm.pbf`/`.gpkg` extracts or
+> repeatable/comma-separated `--download` Geofabrik regions with automatic border deduplication & cross-border
+> `country=auto` indexing) and **Saved Build Profiles & 1-Click SD Partition 2 Refresh** (`--save-profile` /
+> `--profile` / `--list-profiles` in CLI + Profiles & 1-Click SD Refresh bar in the GUI, keeping Partition 1
+> MP3s bit-identical).
+> Built on **`v0.1.2`** (Live-TMC parcel Frame 3 map overlay & dynamic detours across L0–L6), **`v0.1.1`**
+> (`L10`/`L12` overview parcels & `L8→L10` guidance fix), and **`v0.1.0`** (**clean-room SDS `/SDS/SML/`**,
+> **Highway Mode splitscreen**, **Custom POIs with custom coloured icons**, **Europe-wide district search**,
+> **left/right arrival announcements**, **5-platform apps**, **Geofabrik downloads**, and **clean-room RDS-TMC**).
 > Use at your own risk and do **not** modify the unit's firmware.
 
 If you own an RNS-E 193 and want to try a disc, please

@@ -9,7 +9,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from osm2rnse import geofabrik, sd_updater, voice_tts
+from osm2rnse import geofabrik, profiles, sd_updater, voice_tts
 from osm2rnse.countries import COUNTRIES
 from osm2rnse.custom_pois import (
     ALL_ICON_PRESETS,
@@ -21,7 +21,7 @@ from osm2rnse.highway_writer import collect_signpost_names
 from osm2rnse.iso_builder import MIN_DVD_SECTORS, build_iso, compress_disc_files
 from osm2rnse.kiwi_geo import tile_dataset
 from osm2rnse.kiwi_writer import build_kiwi_disc_files
-from osm2rnse.osm_reader import BBox, read_osm
+from osm2rnse.osm_reader import BBox, read_osm, read_osm_multi
 from osm2rnse.parallel import WorkerPool
 from osm2rnse.sd_builder import CARD_GB_CHOICES, build_sd_image, check_sd_options
 from osm2rnse.tmc_writer import read_location_list
@@ -45,7 +45,12 @@ def main(argv: list[str] | None = None) -> int:
         prog="osm2rnse",
         description="Compile OpenStreetMap (.osm.pbf or .gpkg) into an Audi RNS-E 193 KIWI DVD-ISO.",
     )
-    parser.add_argument("input", type=Path, nargs="?", help="Input .osm.pbf or .gpkg file")
+    parser.add_argument(
+        "input",
+        type=Path,
+        nargs="*",
+        help="Input .osm.pbf or .gpkg file(s) — pass multiple extracts for seamless cross-border multi-country maps",
+    )
     parser.add_argument("-o", "--output", type=Path, help="Output .iso or .img path")
     parser.add_argument(
         "--format",
@@ -178,10 +183,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     geo.add_argument(
         "--download",
+        action="append",
+        default=None,
         metavar="REGION",
-        help="Download a region (e.g. rheinland-pfalz) or reuse the verified copy; with -o it is also built",
+        help=(
+            "Download one or more Geofabrik regions (repeatable or comma-separated, e.g. "
+            "--download austria --download switzerland or --download austria,switzerland,liechtenstein); "
+            "with -o or --update-sd they are merged and built"
+        ),
     )
     geo.add_argument("--download-dir", type=Path, metavar="DIR", help="Folder for downloads (default: user cache)")
+    prof = parser.add_argument_group("saved build profiles (repeatable builds & 1-click SD refresh)")
+    prof.add_argument("--list-profiles", action="store_true", help="List saved build profiles and exit")
+    prof.add_argument("--profile", metavar="NAME", help="Load a saved build profile (explicit CLI flags override)")
+    prof.add_argument("--save-profile", metavar="NAME", help="Save the current build configuration under NAME")
     card = parser.add_argument_group("update an existing SD card (partition 1 with your music stays untouched)")
     card.add_argument("--list-sd-devices", action="store_true", help="List removable SD cards and USB sticks, and exit")
     card.add_argument(
@@ -219,22 +234,50 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.list_regions is not None:
         return _list_regions(args.list_regions)
+    if args.list_profiles:
+        return _list_profiles()
     if args.list_sd_devices:
         try:
             return _list_sd_devices()
         except sd_updater.SdUpdateError as exc:
             parser.exit(1, f"osm2rnse: {exc}\n")
+
+    # Apply saved profile defaults if --profile NAME was requested
+    if args.profile:
+        loaded = profiles.get_profile(args.profile)
+        if loaded is None:
+            parser.exit(1, f"osm2rnse: saved profile not found: {args.profile!r}\n")
+        _apply_profile_to_args(args, loaded)
+
+    # Expand repeatable / comma-separated --download regions
+    download_regions: list[str] = []
+    for raw_r in args.download or []:
+        for part in str(raw_r).split(","):
+            part = part.strip()
+            if part and part not in download_regions:
+                download_regions.append(part)
+
+    # Save profile if requested
+    if args.save_profile:
+        try:
+            saved = profiles.save_profile(args.save_profile, _args_to_profile_dict(args, download_regions))
+            print(f"[profile] Saved {saved['name']!r}")
+        except ValueError as exc:
+            parser.exit(1, f"osm2rnse: {exc}\n")
+        if not args.input and not download_regions and args.output is None and args.update_sd is None:
+            return 0
+
     if args.update_sd is None and (args.iso or args.dry_run or args.yes):
         parser.error("--iso, --dry-run and --yes need --update-sd")
-    if args.input is not None and args.download is not None:
-        parser.error("give either an input file or --download, not both")
+    if args.input and download_regions:
+        parser.error("give either input file(s) or --download, not both")
     if args.iso is not None:
-        if args.input is not None or args.download is not None or args.output is not None:
+        if args.input or download_regions or args.output is not None:
             parser.error("--iso updates the card from an existing ISO; drop the input, --download and -o")
         card_info = _card_ready(args)
         return _update_sd(args, args.iso, card_info.mbr_fingerprint) if card_info is not None else 1
     build = args.output is not None or args.update_sd is not None
-    if (args.input is None and args.download is None) or (args.input is not None and not build):
+    if (not args.input and not download_regions) or (args.input and not build):
         parser.error("the following arguments are required: input, -o/--output")
     if args.update_sd is not None:
         if args.format == "sd" or (args.output is not None and args.output.suffix.lower() == ".img"):
@@ -275,9 +318,9 @@ def main(argv: list[str] | None = None) -> int:
         card_info = _card_ready(args)
         if card_info is None:
             return 1
-    if args.download is not None:
+    if download_regions:
         try:
-            args.input = _download(args.download, args.download_dir)
+            args.input = [_download(reg, args.download_dir) for reg in download_regions]
         except geofabrik.GeofabrikError as exc:
             parser.exit(1, f"osm2rnse: {exc}\n")
         if not build:
@@ -306,15 +349,126 @@ def main(argv: list[str] | None = None) -> int:
         voicedat = pack.data
         print(f"[voice] {pack.path.name}: {pack.info['phrase_count']} clips, {len(voicedat):,} B")
 
-    input_bytes = args.input.stat().st_size if args.input.is_file() else None
+    input_bytes = sum(p.stat().st_size for p in args.input if p.is_file()) or None
     if args.update_sd is None:
         with WorkerPool(args.workers, input_bytes) as pool:
             return _build(args, pool, voicedat, custom_sets=custom_sets, voice_cfg=voice_cfg)
-    with work_dir((args.output or args.input).parent) as tmpdir:
+    with work_dir((args.output or args.input[0]).parent) as tmpdir:
         card_iso = tmpdir / "map.iso" if args.output is None or args.sd_fit_data else args.output
         with WorkerPool(args.workers, input_bytes) as pool:
             _build(args, pool, voicedat, card_iso, custom_sets=custom_sets, voice_cfg=voice_cfg)
         return _update_sd(args, card_iso, card_info.mbr_fingerprint if card_info else None)
+
+
+def _list_profiles() -> int:
+    saved = profiles.list_profiles()
+    if not saved:
+        print("No saved profiles yet. Save one with --save-profile NAME or in the GUI.")
+        return 0
+    for prof in saved:
+        src = ", ".join(prof.get("geofabrik_regions") or prof.get("input_paths") or ["-"])
+        sd = prof.get("sd_target") or "-"
+        print(f"{prof['name']}  sources=[{src}]  country={prof.get('country', 'auto')}  sd={sd}  updated={prof.get('updated_at', '')}")
+    return 0
+
+
+def _apply_profile_to_args(args: argparse.Namespace, prof: dict) -> None:
+    if args.iso is not None:
+        if args.update_sd is None and prof.get("sd_target"):
+            args.update_sd = str(prof["sd_target"])
+        return
+    if not args.input and not args.download:
+        if prof.get("geofabrik_regions"):
+            args.download = list(prof["geofabrik_regions"])
+        elif prof.get("input_paths"):
+            args.input = [Path(p).expanduser() for p in prof["input_paths"]]
+    if args.output is None and prof.get("output_path"):
+        args.output = Path(prof["output_path"]).expanduser()
+    # Only inherit sd_target when the user did not explicitly request a file output (-o)
+    if args.update_sd is None and args.output is None and prof.get("sd_target"):
+        args.update_sd = str(prof["sd_target"])
+    if args.format == "auto" and prof.get("output_format") in ("iso", "sd"):
+        args.format = str(prof["output_format"])
+    if args.title == "OSM2RNSE" and prof.get("title"):
+        args.title = str(prof["title"])
+    if args.country == "auto" and prof.get("country"):
+        args.country = str(prof["country"])
+    if args.bbox is None and prof.get("bbox"):
+        args.bbox = tuple(float(x) for x in prof["bbox"])
+    if not args.no_routing and prof.get("routing") is False:
+        args.no_routing = True
+    if not args.no_pois and prof.get("pois") is False:
+        args.no_pois = True
+    if not args.no_tmc and prof.get("tmc") is False:
+        args.no_tmc = True
+    if args.tmc_lcl is None and prof.get("tmc_lcl_path"):
+        args.tmc_lcl = Path(prof["tmc_lcl_path"]).expanduser()
+    if not args.no_sds and prof.get("sds") is False:
+        args.no_sds = True
+    if not args.compress and prof.get("compress"):
+        args.compress = True
+    if not args.sd_fit_data and prof.get("sd_fit_data"):
+        args.sd_fit_data = True
+    if args.sd_fat_mb == 16 and prof.get("sd_fat_mb") not in (None, 16):
+        args.sd_fat_mb = int(prof["sd_fat_mb"])
+    if args.sd_fs == "auto" and prof.get("sd_fs") in ("fat16", "fat32"):
+        args.sd_fs = str(prof["sd_fs"])
+    if args.sd_card_gb is None and prof.get("sd_card_gb"):
+        args.sd_card_gb = int(prof["sd_card_gb"])
+    if not args.custom_poi and prof.get("custom_pois"):
+        for cp in prof["custom_pois"]:
+            spec = str(cp.get("path", "")).strip()
+            if spec:
+                if cp.get("name"):
+                    spec += f":{cp['name']}"
+                    if cp.get("icon"):
+                        spec += f":{cp['icon']}"
+                elif cp.get("icon"):
+                    spec += f"::{cp['icon']}"
+                args.custom_poi.append(spec)
+
+
+def _args_to_profile_dict(args: argparse.Namespace, download_regions: list[str]) -> dict:
+    cpois: list[dict[str, str]] = []
+    for raw in args.custom_poi or []:
+        parts = str(raw).split(":")
+        if parts and parts[0].strip():
+            cpois.append(
+                {
+                    "path": parts[0].strip(),
+                    "name": parts[1].strip() if len(parts) > 1 else "",
+                    "icon": ":".join(parts[2:]).strip() if len(parts) > 2 else "",
+                }
+            )
+    if args.custom_pois is not None:
+        cpois.append(
+            {
+                "path": str(args.custom_pois),
+                "name": str(args.custom_poi_name or ""),
+                "icon": str(args.custom_poi_icon or ""),
+            }
+        )
+    return {
+        "input_paths": [str(p) for p in (args.input or [])],
+        "geofabrik_regions": list(download_regions),
+        "output_path": str(args.output) if args.output else "",
+        "output_format": args.format if args.format != "auto" else ("sd" if args.output and args.output.suffix.lower() == ".img" else "iso"),
+        "title": args.title,
+        "country": args.country,
+        "bbox": list(args.bbox) if args.bbox else None,
+        "routing": not args.no_routing,
+        "pois": not args.no_pois,
+        "tmc": not args.no_tmc,
+        "tmc_lcl_path": str(args.tmc_lcl) if args.tmc_lcl else "",
+        "sds": not args.no_sds,
+        "compress": bool(args.compress),
+        "sd_fat_mb": args.sd_fat_mb,
+        "sd_fs": args.sd_fs,
+        "sd_card_gb": args.sd_card_gb,
+        "sd_fit_data": bool(args.sd_fit_data),
+        "sd_target": str(args.update_sd) if args.update_sd else "",
+        "custom_pois": cpois,
+    }
 
 
 def _list_regions(query: str) -> int:
@@ -424,7 +578,8 @@ def _build(
     voice_cfg: voice_tts.VoiceConfig | None = None,
 ) -> int:
     t0 = time.perf_counter()
-    dataset = read_osm(args.input, bbox=args.bbox, pool=pool)
+    inputs = list(args.input) if isinstance(args.input, (list, tuple)) else [args.input]
+    dataset = read_osm(inputs[0], bbox=args.bbox, pool=pool) if len(inputs) == 1 else read_osm_multi(inputs, bbox=args.bbox, pool=pool)
     assigned_custom: list[CustomPoiSet] = []
     if custom_sets:
         assigned_custom = merge_custom_pois(dataset, custom_sets)
@@ -434,8 +589,9 @@ def _build(
         if assigned_custom
         else ""
     )
+    src_label = inputs[0].name if len(inputs) == 1 else f"{len(inputs)} files ({', '.join(p.name for p in inputs)})"
     print(
-        f"[1/4] Read {args.input.name} in {t1 - t0:.2f}s: "
+        f"[1/4] Read {src_label} in {t1 - t0:.2f}s: "
         f"roads={len(dataset.roads)}, bg_lines={len(dataset.bg_lines)}, "
         f"polygons={len(dataset.polygons)}, places={len(dataset.places)}, pois={len(dataset.pois)}{custom_msg}"
     )

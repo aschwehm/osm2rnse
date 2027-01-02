@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from osm2rnse import geofabrik, sd_updater, voice_tts
+from osm2rnse import geofabrik, profiles, sd_updater, voice_tts
 from osm2rnse.countries import COUNTRIES
 from osm2rnse.cli import parse_bbox
 from osm2rnse.custom_pois import (
@@ -43,7 +43,7 @@ from osm2rnse.highway_writer import collect_signpost_names
 from osm2rnse.iso_builder import MIN_DVD_SECTORS, build_iso, compress_disc_files, resolve_iso_backend
 from osm2rnse.kiwi_geo import tile_dataset
 from osm2rnse.kiwi_writer import build_kiwi_disc_files
-from osm2rnse.osm_reader import BBox, read_osm
+from osm2rnse.osm_reader import BBox, read_osm_multi
 from osm2rnse.parallel import WorkerPool
 from osm2rnse.sd_builder import build_sd_image, check_sd_options
 from osm2rnse.tmc_writer import read_location_list
@@ -140,6 +140,7 @@ class GuiState:
         self.geo_status: dict[str, Any] = {"status": "idle"}  # the one Geofabrik download
         self.geo_cancel = threading.Event()
         self.sd_lock = threading.Lock()  # one card at a time
+        self.profiles_path: Path | None = None
         remove_stale(self.default_output_dir())
 
     def default_output_dir(self) -> Path:
@@ -494,7 +495,11 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
             job.status = "running"
             job.cond.notify_all()
 
-        input_path = Path(cfg["input_path"])
+        raw_inputs = cfg.get("input_paths") or ([cfg["input_path"]] if cfg.get("input_path") else [])
+        geo_regions: list[str] = list(cfg.get("geofabrik_regions") or [])
+        sd_refresh_target: str = str(cfg.get("sd_refresh_target") or "").strip()
+        sd_refresh_fp: str | None = cfg.get("sd_refresh_fingerprint")
+        sd_refresh_dry: bool = bool(cfg.get("sd_refresh_dry_run", False))
         out_dir = Path(cfg["output_dir"])
         out_dir.mkdir(parents=True, exist_ok=True)
         out_base = cfg["output_base"]
@@ -516,25 +521,48 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
 
         voice_cfg: voice_tts.VoiceConfig | None = cfg.get("voice")
         total_stages = 5 if compress else 4
+        if geo_regions:
+            total_stages += 1
         if voice_cfg is not None:
             total_stages += 1
-        if out_fmt in ("sd", "both"):
+        if out_fmt in ("sd", "both") or sd_refresh_target:
             total_stages += 1
+
+        # Optional Stage 0: Refresh Geofabrik regions (used by 1-Click SD Refresh / multi-region profile)
+        stage_offset = 0
+        if geo_regions:
+            stage_offset = 1
+            job.set_progress("Refreshing Geofabrik regions", 1, total_stages, 5)
+            dl_paths: list[Path] = []
+            dl_dir = Path(cfg["download_dir"]).expanduser() if cfg.get("download_dir") else None
+            for idx_r, reg in enumerate(geo_regions, 1):
+                _check_cancel(job)
+                job.log(f"[download {idx_r}/{len(geo_regions)}] Checking/downloading {reg}...")
+                res = geofabrik.download_region(reg, dl_dir, cancel=job.cancel_event.is_set)
+                dl_paths.append(res.path)
+                job.log(f"[download {idx_r}/{len(geo_regions)}] Ready: {res.path.name} ({res.size_bytes:,} B)")
+            input_paths = dl_paths
+        else:
+            input_paths = [Path(p) for p in raw_inputs]
+        input_path = input_paths[0]
+        src_label = input_path.name if len(input_paths) == 1 else f"{len(input_paths)} files ({', '.join(p.name for p in input_paths)})"
 
         resolved_backend = resolve_iso_backend(iso_backend)
         job.log(
-            f"Starting build: input={input_path.name}, format={out_fmt}, "
+            f"Starting build: input={src_label}, format={out_fmt}, "
             f"routing={routing}, search={address_search}, sds={sds}, pois={pois}, tmc={tmc}, compress={compress}, "
             f"iso_backend={resolved_backend}"
         )
 
         # Stage 1: Read OSM
-        pool = WorkerPool(state.workers, input_path.stat().st_size)
+        total_input_bytes = sum(p.stat().st_size for p in input_paths if p.is_file())
+        pool = WorkerPool(state.workers, total_input_bytes)
         _check_cancel(job)
-        job.set_progress("Reading OSM data", 1, total_stages, 10)
+        job.set_progress("Reading OSM data", 1 + stage_offset, total_stages, 10)
         ts1 = time.perf_counter()
-        dataset = read_osm(input_path, bbox=bbox, pool=pool)
-        state.drop_upload(cfg["upload_id"])  # not needed any more
+        dataset = read_osm_multi(input_paths, bbox=bbox, pool=pool)
+        if cfg.get("upload_id"):
+            state.drop_upload(cfg["upload_id"])  # not needed any more
         assigned_custom: list[CustomPoiSet] = []
         if pois and custom_poi_raw:
             custom_sets = _parse_gui_custom_pois(custom_poi_raw, state)
@@ -551,25 +579,25 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
             else ""
         )
         job.log(
-            f"[1/{total_stages}] Read {input_path.name} in {te1 - ts1:.2f}s: "
+            f"[{1 + stage_offset}/{total_stages}] Read {src_label} in {te1 - ts1:.2f}s: "
             f"roads={len(dataset.roads):,}, bg_lines={len(dataset.bg_lines):,}, "
             f"polygons={len(dataset.polygons):,}, places={len(dataset.places):,}, pois={len(dataset.pois):,}{custom_log}"
         )
         _check_cancel(job)
 
         # Stage 2: Tile parcels
-        job.set_progress("Tiling KIWI parcels", 2, total_stages, 30)
+        job.set_progress("Tiling KIWI parcels", 2 + stage_offset, total_stages, 30)
         ts2 = time.perf_counter()
         n_polygons = len(dataset.polygons)
         tiled = tile_dataset(dataset, split_junctions=routing, pool=pool)
         dataset.bg_lines, dataset.polygons = [], []  # the parcels have their own copies
         te2 = time.perf_counter()
         lvl_summary = ", ".join(f"L{lvl}={len(pmap)}" for lvl, pmap in sorted(tiled.items()))
-        job.log(f"[2/{total_stages}] Tiled parcels in {te2 - ts2:.2f}s: {lvl_summary}")
+        job.log(f"[{2 + stage_offset}/{total_stages}] Tiled parcels in {te2 - ts2:.2f}s: {lvl_summary}")
         _check_cancel(job)
 
         # Optional Voice Guidance (before KIWI binaries so regional highway signpost clips can be linked into RG frames)
-        stage_idx = 2
+        stage_idx = 2 + stage_offset
         voicedat: bytes | None = None
         voice_stats: dict[str, Any] | None = None
         signpost_voice_map: dict[str, tuple[int, int]] | None = None
@@ -731,6 +759,7 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
                 extra_files=extra_files or None,
                 backend=resolved_backend,
                 voicedat_bytes=voicedat,
+                min_sectors=0 if (sd_refresh_target and sd_fit_data) else MIN_DVD_SECTORS,
             )
             ti1 = time.perf_counter()
             artifacts["iso"] = str(iso_path)
@@ -765,6 +794,23 @@ def _run_build_job(job: BuildJob, state: GuiState) -> None:
                     f"({sd_stats.image_bytes:,} B; P1 {sd_stats.fat_sectors // 2048} MiB, "
                     f"P2 0x96 {sd_stats.iso_bytes / (1024 * 1024):.1f} MiB) in {tsd1 - tsd0:.2f}s"
                 )
+            if sd_refresh_target:
+                _check_cancel(job)
+                stage_idx += 1
+                job.set_progress("Refreshing SD Partition 2 (0x96)", stage_idx, total_stages, 95)
+                with state.sd_lock:
+                    sd_res = sd_updater.update_sd_partition2(
+                        sd_refresh_target,
+                        iso_path,
+                        dry_run=sd_refresh_dry,
+                        expected_fingerprint=sd_refresh_fp,
+                    )
+                if sd_res.dry_run:
+                    job.log(f"[{stage_idx}/{total_stages}] SD dry-run ok ({sd_res.iso_bytes:,} B fits Partition 2)")
+                else:
+                    job.log(
+                        f"[{stage_idx}/{total_stages}] Refreshed SD Partition 2 ({sd_res.bytes_written:,} B written & verified; Partition 1 untouched)"
+                    )
 
         duration = round(time.perf_counter() - t0, 2)
         summary_stats: dict[str, Any] = {
@@ -1045,6 +1091,10 @@ def _make_handler(state: GuiState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.OK, {"presets": _get_icon_presets_payload()})
                 return
 
+            if path == "/api/profiles":
+                self._send_json(HTTPStatus.OK, {"profiles": profiles.list_profiles(state.profiles_path)})
+                return
+
             if path.startswith("/api/jobs/"):
                 jid = path[len("/api/jobs/") :].strip("/")
                 job = state.get_job(jid)
@@ -1278,32 +1328,148 @@ def _make_handler(state: GuiState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
 
+            if path == "/api/profiles":
+                if not self._is_json_request():
+                    return
+                try:
+                    body = self._read_json_body()
+                    name = str(body.get("name") or "").strip()
+                    saved = profiles.save_profile(name, body, state.profiles_path)
+                    self._send_json(HTTPStatus.OK, {"profile": saved, "profiles": profiles.list_profiles(state.profiles_path)})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            if path == "/api/profiles/delete":
+                if not self._is_json_request():
+                    return
+                try:
+                    body = self._read_json_body()
+                    name = str(body.get("name") or "").strip()
+                    removed = profiles.delete_profile(name, state.profiles_path)
+                    if not removed:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Profile not found: {name}"})
+                        return
+                    self._send_json(HTTPStatus.OK, {"deleted": name, "profiles": profiles.list_profiles(state.profiles_path)})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            if path == "/api/profiles/refresh-sd":
+                if not self._is_json_request():
+                    return
+                try:
+                    body = self._read_json_body()
+                    name = str(body.get("name") or "").strip()
+                    prof = profiles.get_profile(name, state.profiles_path)
+                    if prof is None:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Profile not found: {name}"})
+                        return
+                    target = str(body.get("sd_target") or prof.get("sd_target") or "").strip()
+                    if not target:
+                        raise ValueError("Set an SD target device or .img file first.")
+                    dry_run = bool(body.get("dry_run", False))
+                    if not dry_run and body.get("confirm") is not True:
+                        raise ValueError("Tick the confirmation box before writing to partition 2.")
+                    card_info = sd_updater.inspect_sd_target(target)
+                    geo_regions = list(prof.get("geofabrik_regions") or []) if body.get("redownload", True) else []
+                    in_paths = [str(Path(p).expanduser()) for p in (prof.get("input_paths") or [])]
+                    if not geo_regions:
+                        if not in_paths:
+                            raise ValueError("Profile has neither Geofabrik regions nor input files.")
+                        for p in in_paths:
+                            if not Path(p).is_file():
+                                raise ValueError(f"Profile input file not found: {p}")
+                    out_dir_str = str(body.get("output_dir") or "").strip()
+                    out_dir = Path(out_dir_str).expanduser() if out_dir_str else state.default_output_dir()
+                    out_base = _sanitize_basename(prof["name"], default="osm2rnse_refresh")
+                    bbox_list = prof.get("bbox")
+                    bbox = tuple(float(x) for x in bbox_list) if isinstance(bbox_list, list) and len(bbox_list) == 4 else None
+                    country = str(prof.get("country") or "auto")
+                    voice_cfg = None
+                    if isinstance(prof.get("voice"), dict) and prof["voice"].get("mode") not in (None, "", "none"):
+                        voice_cfg = _voice_config(dict(prof["voice"]), state)
+                        voice_tts.check_ready(voice_cfg, state.voice_packs_dir)
+                    job = state.create_job(
+                        {
+                            "voice": voice_cfg,
+                            "input_path": in_paths[0] if in_paths else "",
+                            "input_paths": in_paths,
+                            "geofabrik_regions": geo_regions,
+                            "upload_id": "",
+                            "output_format": "iso",
+                            "output_dir": str(out_dir),
+                            "output_base": out_base,
+                            "title": str(prof.get("title") or "OSM2RNSE"),
+                            "country": "auto" if country.lower() == "auto" else country.upper(),
+                            "bbox": bbox,
+                            "routing": bool(prof.get("routing", True)),
+                            "address_search": bool(prof.get("routing", True)),
+                            "sds": bool(prof.get("sds", True)),
+                            "pois": bool(prof.get("pois", True)),
+                            "custom_pois": list(prof.get("custom_pois") or []),
+                            "tmc": bool(prof.get("tmc", True)),
+                            "tmc_lcl_path": str(prof.get("tmc_lcl_path") or ""),
+                            "compress": bool(prof.get("compress", False)),
+                            "iso_backend": "auto",
+                            "sd_fat_mb": int(prof.get("sd_fat_mb") or 16),
+                            "sd_card_gb": prof.get("sd_card_gb"),
+                            "sd_fs": str(prof.get("sd_fs") or "auto"),
+                            "sd_fit_data": bool(prof.get("sd_fit_data", False)),
+                            "sd_refresh_target": target,
+                            "sd_refresh_fingerprint": card_info.mbr_fingerprint,
+                            "sd_refresh_dry_run": dry_run,
+                        }
+                    )
+                    threading.Thread(target=_run_build_job, args=(job, state), daemon=True).start()
+                    self._send_json(HTTPStatus.ACCEPTED, {"job_id": job.job_id, "status": job.status})
+                except sd_updater.SdPermissionError as exc:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc), "needs_elevation": True})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
             if path == "/api/build":
                 try:
                     body = self._read_json_body()
                     upload_id = str(body.get("upload_id") or "").strip()
+                    raw_inputs = body.get("input_paths")
                     raw_input = str(body.get("input_path") or "").strip()
+                    input_paths: list[Path] = []
                     if upload_id:
                         up_path = state.get_upload(upload_id)
                         if up_path is None or not up_path.is_file():
                             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Uploaded file not found"})
                             return
-                        input_path = up_path
+                        input_paths = [up_path]
+                    elif isinstance(raw_inputs, list) and any(str(x).strip() for x in raw_inputs):
+                        for item in raw_inputs:
+                            s = str(item).strip()
+                            if not s:
+                                continue
+                            p = Path(s).expanduser()
+                            if not p.is_file():
+                                self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Input file not found: {p}"})
+                                return
+                            input_paths.append(p)
                     elif raw_input:
-                        input_path = Path(raw_input).expanduser()
-                        if not input_path.is_file():
-                            self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Input file not found: {input_path}"})
+                        p = Path(raw_input).expanduser()
+                        if not p.is_file():
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Input file not found: {p}"})
                             return
+                        input_paths = [p]
                     else:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Select an input file or upload one first"})
                         return
 
-                    if not input_path.name.lower().endswith((".pbf", ".gpkg")):
-                        self._send_json(
-                            HTTPStatus.BAD_REQUEST,
-                            {"error": f"Unsupported input format (expected .osm.pbf or .gpkg): {input_path.name}"},
-                        )
-                        return
+                    for ip in input_paths:
+                        if not ip.name.lower().endswith((".pbf", ".gpkg")):
+                            self._send_json(
+                                HTTPStatus.BAD_REQUEST,
+                                {"error": f"Unsupported input format (expected .osm.pbf or .gpkg): {ip.name}"},
+                            )
+                            return
+                    input_path = input_paths[0]
 
                     out_fmt = str(body.get("output_format") or "iso").lower()
                     if out_fmt not in ("iso", "sd", "both"):
@@ -1358,6 +1524,7 @@ def _make_handler(state: GuiState) -> type[BaseHTTPRequestHandler]:
                         {
                             "voice": voice_cfg,
                             "input_path": str(input_path),
+                            "input_paths": [str(p) for p in input_paths],
                             "upload_id": upload_id,
                             "output_format": out_fmt,
                             "output_dir": str(out_dir),
@@ -2900,6 +3067,22 @@ _INDEX_HTML = r"""<!DOCTYPE html>
 
     <main class="deck-body">
       <section class="col-left" aria-label="Build Configuration">
+        <div class="geo-zone" role="group" aria-labelledby="prof-title" id="profiles-zone">
+          <div class="source-top">
+            <span class="label-left">
+              <span class="group-label" id="prof-title" style="margin:0;">Saved Profiles &amp; 1-Click SD Refresh</span>
+            </span>
+            <span class="job-note" id="profile-note" aria-live="polite"></span>
+          </div>
+          <div class="path-row">
+            <select id="profile-select" aria-label="Saved profile" style="flex:1;"><option value="">— Saved profiles —</option></select>
+            <button type="button" class="btn-browse" id="profile-load">Load</button>
+            <button type="button" class="btn-browse" id="profile-save">Save…</button>
+            <button type="button" class="btn-browse" id="profile-del">Delete</button>
+            <button type="button" class="btn-browse" id="profile-refresh-sd" title="Rebuild saved profile &amp; update SD Partition 2">1-Click SD Refresh</button>
+          </div>
+        </div>
+
         <div class="geo-zone" role="group" aria-labelledby="geo-title">
           <div class="source-top">
             <span class="label-left">
@@ -2941,7 +3124,9 @@ _INDEX_HTML = r"""<!DOCTYPE html>
           <div class="path-row">
             <input type="text" id="input-path" class="mono" placeholder="/path/to/region.osm.pbf or C:\maps\region.gpkg" aria-label="Local File Path">
             <button type="button" class="btn-browse" id="browse-btn" data-i18n="browse">Browse…</button>
+            <button type="button" class="btn-browse" id="add-extra-input" title="Add another .osm.pbf/.gpkg for multi-country cross-border builds">+ Multi</button>
           </div>
+          <div class="fixture-strip hidden" id="extra-inputs-list" aria-label="Extra input extracts"></div>
           <div class="upload-note" id="upload-status" data-i18n="drop_hint">Browse… reads the file where it is. Dropped or uploaded files are copied first.</div>
           <button type="button" class="upload-trigger hidden" id="upload-anyway" data-i18n="upload_anyway">Copy it anyway</button>
         </div>
@@ -4929,9 +5114,11 @@ async function startBuild() {
     $("elapsed-text").textContent = sec.toFixed(2).padStart(5, "0") + " s";
   }, 80);
 
+  const allInputPaths = uploadedFile ? [] : collectInputPaths();
   const payload = {
     upload_id: uploadedFile ? uploadedFile.upload_id : "",
-    input_path: uploadedFile ? "" : $("input-path").value.trim(),
+    input_path: uploadedFile ? "" : (allInputPaths[0] || $("input-path").value.trim()),
+    input_paths: allInputPaths,
     output_format: selectedFormat,
     title: $("disc-title").value.trim() || "OSM2RNSE",
     country: $("country").value,
@@ -5273,7 +5460,188 @@ document.addEventListener("DOMContentLoaded", () => {
   $("bbox-input").addEventListener("input", renderPresets);
   $("start-btn").addEventListener("click", startBuild);
   $("cancel-btn").addEventListener("click", cancelBuild);
+  initProfilesAndMulti();
 });
+
+let extraInputPaths = [];
+let savedProfiles = [];
+
+function collectInputPaths() {
+  const main = $("input-path").value.trim();
+  const out = [];
+  if (main) out.push(main);
+  extraInputPaths.forEach((p) => { if (p && !out.includes(p)) out.push(p); });
+  return out;
+}
+
+function renderExtraInputs() {
+  const box = $("extra-inputs-list");
+  if (!box) return;
+  box.innerHTML = "";
+  box.classList.toggle("hidden", extraInputPaths.length === 0);
+  extraInputPaths.forEach((p, idx) => {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "fixture-chip";
+    const base = p.split(/[\\/]/).pop() || p;
+    chip.textContent = `+ ${base} ×`;
+    chip.title = p;
+    chip.addEventListener("click", () => {
+      extraInputPaths.splice(idx, 1);
+      renderExtraInputs();
+    });
+    box.appendChild(chip);
+  });
+}
+
+function currentProfilePayload(name) {
+  const rawBbox = $("bbox-input").value.trim();
+  let parsedBbox = null;
+  if (rawBbox) {
+    const nums = rawBbox.split(",").map((s) => Number(s.trim()));
+    if (nums.length === 4 && nums.every((n) => Number.isFinite(n)) && nums[0] < nums[2] && nums[1] < nums[3]) {
+      parsedBbox = nums;
+    }
+  }
+  return {
+    name,
+    input_paths: collectInputPaths(),
+    output_format: selectedFormat,
+    title: $("disc-title").value.trim() || "OSM2RNSE",
+    country: $("country").value,
+    bbox: parsedBbox,
+    routing: $("opt-routing").checked,
+    pois: $("opt-pois").checked,
+    tmc: $("opt-tmc").checked,
+    tmc_lcl_path: $("tmc-lcl-path").value.trim(),
+    sds: $("opt-sds").checked,
+    compress: $("opt-compress").checked,
+    ...sdPayload(),
+    sd_target: sdTarget(),
+    custom_pois: customPoisPayload(),
+    voice: $("opt-voice").checked ? voicePayload() : { mode: "none" }
+  };
+}
+
+function applyProfile(prof) {
+  if (!prof) return;
+  uploadedFile = null;
+  const paths = prof.input_paths || [];
+  $("input-path").value = paths[0] || "";
+  extraInputPaths = paths.slice(1);
+  renderExtraInputs();
+  if (prof.output_format && typeof setFormat === "function") setFormat(prof.output_format);
+  if (prof.title) $("disc-title").value = prof.title;
+  if (prof.country) $("country").value = prof.country;
+  $("bbox-input").value = Array.isArray(prof.bbox) ? prof.bbox.join(",") : "";
+  $("opt-routing").checked = prof.routing !== false;
+  $("opt-pois").checked = prof.pois !== false;
+  $("opt-tmc").checked = prof.tmc !== false;
+  $("tmc-lcl-path").value = prof.tmc_lcl_path || "";
+  $("opt-sds").checked = prof.sds !== false;
+  $("opt-compress").checked = Boolean(prof.compress);
+  if ($("opt-sd-fit-data")) $("opt-sd-fit-data").checked = Boolean(prof.sd_fit_data);
+  if (prof.sd_fat_mb && $("sd-fat-mb")) $("sd-fat-mb").value = String(prof.sd_fat_mb);
+  if (prof.sd_target) {
+    if ($("sdu-device")) $("sdu-device").value = "";
+    if ($("sdu-img")) $("sdu-img").value = prof.sd_target;
+  }
+  $("profile-note").textContent = `Loaded "${prof.name}"`;
+  updateReadyPreview();
+}
+
+async function refreshProfileList(selectName) {
+  try {
+    const data = await api("/api/profiles");
+    savedProfiles = data.profiles || [];
+    const sel = $("profile-select");
+    if (!sel) return;
+    sel.innerHTML = '<option value="">— Saved profiles —</option>';
+    savedProfiles.forEach((p) => {
+      const opt = document.createElement("option");
+      opt.value = p.name;
+      opt.textContent = p.name + (p.input_paths && p.input_paths.length > 1 ? ` (${p.input_paths.length} maps)` : "");
+      sel.appendChild(opt);
+    });
+    if (selectName) sel.value = selectName;
+  } catch (_err) {}
+}
+
+function initProfilesAndMulti() {
+  refreshProfileList();
+  const addBtn = $("add-extra-input");
+  if (addBtn) {
+    addBtn.addEventListener("click", async () => {
+      try {
+        const data = await api("/api/browse", { kind: "osm" });
+        if (data.path && !extraInputPaths.includes(data.path) && data.path !== $("input-path").value.trim()) {
+          extraInputPaths.push(data.path);
+          renderExtraInputs();
+        }
+      } catch (err) {
+        $("error-box").style.display = "block";
+        $("error-box").textContent = err.message;
+      }
+    });
+  }
+  const loadBtn = $("profile-load");
+  if (loadBtn) loadBtn.addEventListener("click", () => {
+    const p = savedProfiles.find((x) => x.name === $("profile-select").value);
+    if (p) applyProfile(p);
+  });
+  const saveBtn = $("profile-save");
+  if (saveBtn) saveBtn.addEventListener("click", async () => {
+    const defName = $("profile-select").value || $("disc-title").value.trim() || "My Map";
+    const name = window.prompt("Profile name:", defName);
+    if (!name || !name.trim()) return;
+    try {
+      const res = await api("/api/profiles", currentProfilePayload(name.trim()));
+      await refreshProfileList(res.profile.name);
+      $("profile-note").textContent = `Saved "${res.profile.name}"`;
+    } catch (err) {
+      $("profile-note").textContent = err.message;
+    }
+  });
+  const delBtn = $("profile-del");
+  if (delBtn) delBtn.addEventListener("click", async () => {
+    const name = $("profile-select").value;
+    if (!name) return;
+    try {
+      await api("/api/profiles/delete", { name });
+      await refreshProfileList("");
+      $("profile-note").textContent = `Deleted "${name}"`;
+    } catch (err) {
+      $("profile-note").textContent = err.message;
+    }
+  });
+  const refBtn = $("profile-refresh-sd");
+  if (refBtn) refBtn.addEventListener("click", async () => {
+    const name = $("profile-select").value;
+    if (!name) { $("profile-note").textContent = "Select a saved profile first."; return; }
+    const prof = savedProfiles.find((x) => x.name === name);
+    const target = (prof && prof.sd_target) || sdTarget();
+    if (!target) { $("profile-note").textContent = "Set an SD device or .img target first."; return; }
+    if (!window.confirm(`Rebuild profile "${name}" and replace Partition 2 on:\n${target}\n\nPartition 1 (your MP3s) stays untouched.`)) return;
+    $("error-box").style.display = "none";
+    hasCompletedResult = false;
+    jobStartedAt = performance.now();
+    stopTicker();
+    tickTimer = setInterval(() => {
+      const sec = (performance.now() - jobStartedAt) / 1000;
+      $("elapsed-text").textContent = sec.toFixed(2).padStart(5, "0") + " s";
+    }, 80);
+    try {
+      const res = await api("/api/profiles/refresh-sd", { name, sd_target: target, confirm: true });
+      activeJobId = res.job_id;
+      $("start-btn").disabled = true;
+      $("cancel-btn").disabled = false;
+      pollJob(activeJobId);
+    } catch (err) {
+      stopTicker();
+      $("profile-note").textContent = err.message;
+    }
+  });
+}
 </script>
 </body>
 </html>
