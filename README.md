@@ -14,7 +14,7 @@ no runtime dependencies, Linux, macOS (Apple Silicon & Intel), and Windows (x64 
 
 **[Project website](https://aschwehm.github.io/osm2rnse/)** · **[Releases](https://github.com/aschwehm/osm2rnse/releases)**
 
-![3D birdview with active route, ETA and calibrated labels](docs/images/map-3d-birdview.png)
+![3D birdview on A60 motorway cloverleaf with blue shield, turn-by-turn splitscreen, roundabout icon, POIs & ETA](docs/images/map-3d-birdview.png)
 
 *Emulator screenshot of an OpenStreetMap-derived map (© OpenStreetMap contributors) in
 [jroark/rnse](https://github.com/jroark/rnse) with user-supplied firmware, which is not included.
@@ -26,8 +26,8 @@ On-screen menus and controls belong to that firmware and its rights holders.*
 </p>
 
 <p>
-  <img src="docs/images/gui-cockpit.png" alt="osm2rnse browser GUI with Geofabrik downloader, Custom POIs, TMC and Build Summary" width="49%">
-  <img src="docs/images/gui-bbox-map.png" alt="Map area selection with live OpenStreetMap tiles" width="49%">
+  <img src="docs/images/gui-cockpit.png" alt="osm2rnse v0.1.4 browser GUI with Saved Profiles, 1-Click SD Refresh, Multi-Country queue, Geofabrik downloader &amp; Pre-Flash Check PASS (8/8)" width="49%">
+  <img src="docs/images/gui-bbox-map.png" alt="Europe-wide map area selector with live OpenStreetMap tiles (DACH / 24 EU countries)" width="49%">
 </p>
 
 ## Real-hardware road-tested: more testers wanted

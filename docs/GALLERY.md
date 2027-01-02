@@ -6,9 +6,9 @@ All maps are built from OpenStreetMap data (© OpenStreetMap contributors). Navi
 [jroark/rnse](https://github.com/jroark/rnse) emulator with user-supplied firmware, which is not included;
 on-screen menus and controls belong to that firmware and its rights holders. The last three show the osm2rnse GUI.
 
-## 3D birdview with active route, ETA & calibrated labels
+## 3D birdview on A60 motorway cloverleaf with blue shield, turn-by-turn splitscreen & POIs
 
-![3D birdview with active route, ETA and calibrated labels](images/map-3d-birdview.png)
+![3D birdview on A60 motorway cloverleaf with blue shield, turn-by-turn splitscreen, roundabout icon, POIs and ETA](images/map-3d-birdview.png)
 
 ## Highway Mode splitscreen on A61 (exits, parking, 1min timer & 130 sign)
 
@@ -58,14 +58,14 @@ on-screen menus and controls belong to that firmware and its rights holders. The
 
 ![Points of interest in a city](images/poi-in-city.png)
 
-## Browser GUI with Geofabrik downloader, TMC & Build Summary
+## Browser GUI (v0.1.4): Saved Profiles, 1-Click SD Refresh, Multi-Country & Pre-Flash Check
 
-![Browser GUI with Geofabrik downloader, TMC and Build Summary](images/gui-cockpit.png)
+![Browser GUI with Saved Profiles, 1-Click SD Refresh, Multi-Country queue, Geofabrik downloader and Pre-Flash Check PASS (8/8)](images/gui-cockpit.png)
 
 ## Non-destructive SD Partition 2 updater (keeps MP3s)
 
-![Non-destructive SD Partition 2 updater](images/gui-sd-updater.png)
+![Non-destructive SD Partition 2 updater checking an 8 GB FAT32 + 0x96 SD card](images/gui-sd-updater.png)
 
-## Map area selection with live OpenStreetMap tiles
+## Europe-wide map area selection with live OpenStreetMap tiles
 
-![Map area selection with live OpenStreetMap tiles](images/gui-bbox-map.png)
+![Europe-wide map area selection with live OpenStreetMap tiles (DACH preset)](images/gui-bbox-map.png)

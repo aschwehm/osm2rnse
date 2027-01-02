@@ -14,7 +14,7 @@ reines Python ohne Laufzeitabhängigkeiten, Linux, macOS (Apple Silicon & Intel)
 
 **[Projekt-Website](https://aschwehm.github.io/osm2rnse/)** · **[Releases](https://github.com/aschwehm/osm2rnse/releases)**
 
-![3D-Ansicht mit aktiver Route, Ankunftszeit und kalibrierten Ortsnamen](docs/images/map-3d-birdview.png)
+![3D-Ansicht am Autobahnkreuz A60 mit blauem Schild, 3-Box-Splitscreen, Kreisverkehr-Symbol, POIs & Ankunftszeit](docs/images/map-3d-birdview.png)
 
 *Emulator-Screenshot einer aus OpenStreetMap abgeleiteten Karte (© OpenStreetMap-Mitwirkende) in
 [jroark/rnse](https://github.com/jroark/rnse) mit selbst bereitgestellter Firmware, die nicht enthalten ist.
@@ -26,8 +26,8 @@ Menüs und Bedienelemente gehören zu dieser Firmware und ihren Rechteinhabern.*
 </p>
 
 <p>
-  <img src="docs/images/gui-cockpit.png" alt="osm2rnse Browser-GUI mit Geofabrik-Downloader, eigenen POIs, TMC und Build-Zusammenfassung" width="49%">
-  <img src="docs/images/gui-bbox-map.png" alt="Ausschnittwahl mit Live-OpenStreetMap-Kacheln" width="49%">
+  <img src="docs/images/gui-cockpit.png" alt="osm2rnse v0.1.4 Browser-GUI mit gespeicherten Profilen, 1-Klick-SD-Refresh, Multi-Länder-Warteschlange, Geofabrik-Downloader &amp; Pre-Flash Check PASS (8/8)" width="49%">
+  <img src="docs/images/gui-bbox-map.png" alt="Europaweite Ausschnittwahl mit Live-OpenStreetMap-Kacheln (DACH / 24 EU-Länder)" width="49%">
 </p>
 
 ## Im echten Auto straßenerprobt: weitere Tester gesucht
